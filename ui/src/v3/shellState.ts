@@ -30,6 +30,10 @@ export type V3ContextMenu =
   | { kind: "arrange"; x: number; y: number; trackId?: string }
   | { kind: "plugin"; x: number; y: number; chain: V3PluginChain; index: number; prevIndex?: number; nextIndex?: number };
 
+/** Where the file (or sample-browser row) being dragged would land right now (fileDrop.ts):
+ *  a track id, "new" for a new audio track, or "refuse". label is the veil's words. */
+export interface V3DropHover { target: string; label: string }
+
 interface V3ShellState {
   pane: V3Pane;
   posture: V3Posture;
@@ -45,6 +49,8 @@ interface V3ShellState {
   /** The "Add AI tools" setup card as a dialog (AiToolsLauncher), opened from the dock. */
   aiToolsOpen: boolean;
   context: V3ContextMenu | null;
+  dropHover: V3DropHover | null;
+  setDropHover: (hover: V3DropHover | null) => void;
   setPane: (pane: V3Pane) => void;
   togglePane: (pane: Exclude<V3Pane, "none">) => void;
   setPosture: (posture: V3Posture) => void;
@@ -71,6 +77,13 @@ export const useV3 = create<V3ShellState>((set, get) => ({
   trainingOpen: false,
   aiToolsOpen: false,
   context: null,
+  dropHover: null,
+  // Called on every dragover: write only when the answer changed.
+  setDropHover: (dropHover) => {
+    const now = get().dropHover;
+    if (now === dropHover || (now && dropHover && now.target === dropHover.target && now.label === dropHover.label)) return;
+    set({ dropHover });
+  },
   setPane: (pane) => set({ pane }),
   togglePane: (pane) => set({ pane: get().pane === pane ? "none" : pane }),
   setPosture: (posture) => set({ posture, fileOpen: false }),

@@ -33,6 +33,7 @@ import { MoshTipProvider } from "../chrome/Tooltip";
 import { ContextMenu } from "./ContextMenu";
 import { StartChecklist } from "./StartChecklist";
 import { RecordingSetup } from "./RecordingSetup";
+import { useV3FileDrop } from "./fileDrop";
 import "./shell.css";
 
 export function AppV3() {
@@ -49,6 +50,10 @@ export function AppV3() {
   useNativeContextMenuGuard();
   useQwertyMidi();
   const dragging = useFileDrop();
+  // Where a dropped file lands is decided by what it is dropped on (fileDrop.ts); the veil
+  // says which track, or that a new one will be made.
+  useV3FileDrop();
+  const dropHover = useV3((s) => s.dropHover);
 
   if (!isNative()) {
     return (
@@ -95,7 +100,8 @@ export function AppV3() {
       {snapshot && <RecordingSetup snapshot={snapshot} />}
       {snapshot && posture === "studio" && <StartChecklist snapshot={snapshot} />}
       {dragging && (
-        <div className="drop-veil" data-testid="v3-drop-veil" aria-hidden="true"><span>Drop to add audio</span></div>
+        <div className="drop-veil" data-testid="v3-drop-veil" aria-hidden="true"
+          data-drop-target={dropHover?.target}><span>{dropHover?.label ?? "Drop to add audio"}</span></div>
       )}
       <HistoryFlyout />
       {snapshot && <SettingsModal snapshot={snapshot} />}

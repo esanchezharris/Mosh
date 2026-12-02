@@ -986,7 +986,12 @@ private:
                                            const juce::String& clipName,
                                            const juce::String& trackId,
                                            double startSeconds,
-                                           const juce::var& logArgs);
+                                           const juce::var& logArgs,
+                                           bool newTrack = false);
+    // Strict target check for import_clip / import_clip_data, run before any file write and
+    // before beginTxn: an unresolved trackId, or newTrack together with a trackId, is an
+    // error. Returns the error text, or empty when the target is fine.
+    juce::String    importTargetError (const juce::String& trackId, bool newTrack);
     te::VolumeAndPanPlugin* ensureVolumePlugin (te::AudioTrack&);
     te::AudioTrack* findTrack (const juce::String& id);
     // MP-003 — cross-peer lookup: scans for the track carrying this moshLogicalId

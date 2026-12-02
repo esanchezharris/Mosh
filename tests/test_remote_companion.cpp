@@ -366,6 +366,91 @@ TEST_CASE ("remote companion server accepts standard Base64 phone take chunks", 
     server.stopServer();
 }
 
+TEST_CASE ("a phone take whose track is gone lands on a new track instead of being lost", "[remote][takes]")
+{
+    juce::ScopedJuceInitialiser_GUI juce;
+
+    auto root = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                    .getChildFile ("mosh-remote-server-take-retry-test");
+    root.deleteRecursively();
+
+    // import_clip is strict about trackId: a stale id is "no track: <id>". The finish
+    // endpoint retries exactly that error once, with newTrack and no trackId. Any other
+    // failure is reported as it is and not retried.
+    RemoteCompanionServer server (root);
+    juce::Array<juce::var> seenArgs;
+    juce::String firstError = "no track: track-gone";
+    server.setCommandHandler ([&] (const juce::var& command) {
+        REQUIRE (command.getProperty ("command", {}).toString() == "import_clip");
+        const auto args = command.getProperty ("args", {});
+        seenArgs.add (args);
+        auto* result = new juce::DynamicObject();
+        result->setProperty ("command", "import_clip");
+        if (seenArgs.size() == 1)
+        {
+            result->setProperty ("ok", false);
+            result->setProperty ("error", firstError);
+        }
+        else
+        {
+            result->setProperty ("ok", true);
+        }
+        return juce::var (result);
+    });
+
+    auto pairingResult = startPairingOnFreePort (server);
+    REQUIRE ((bool) pairingResult.getProperty ("ok", false));
+    const auto token = pairingResult.getProperty ("data", {})
+                           .getProperty ("pairing", {})
+                           .getProperty ("token", {})
+                           .toString();
+
+    auto recordAndFinish = [&] {
+        auto* takeStart = new juce::DynamicObject();
+        takeStart->setProperty ("token", token);
+        takeStart->setProperty ("trackId", "track-gone");
+        takeStart->setProperty ("name", "Phone Retry");
+        takeStart->setProperty ("sampleRate", 44100.0);
+        takeStart->setProperty ("channels", 1);
+        auto started = server.handleTestRequest ("POST", "/take/start", juce::var (takeStart));
+        REQUIRE ((bool) started.getProperty ("ok", false));
+        const auto takeId = started.getProperty ("data", {}).getProperty ("takeId", {}).toString();
+
+        auto* chunk0 = new juce::DynamicObject();
+        chunk0->setProperty ("token", token);
+        chunk0->setProperty ("takeId", takeId);
+        chunk0->setProperty ("sequence", 0);
+        chunk0->setProperty ("pcm16Base64", "6APoA+gD6APoA+gD6APoAw==");
+        REQUIRE ((bool) server.handleTestRequest ("POST", "/take/chunk", juce::var (chunk0)).getProperty ("ok", false));
+
+        auto* finish = new juce::DynamicObject();
+        finish->setProperty ("token", token);
+        finish->setProperty ("takeId", takeId);
+        finish->setProperty ("startSeconds", 3.5);
+        return server.handleTestRequest ("POST", "/take/finish", juce::var (finish));
+    };
+
+    auto finished = recordAndFinish();
+    REQUIRE ((bool) finished.getProperty ("ok", false));
+    REQUIRE (seenArgs.size() == 2);
+    CHECK (seenArgs[0].getProperty ("trackId", {}).toString() == "track-gone");
+    CHECK_FALSE ((bool) seenArgs[0].getProperty ("newTrack", false));
+    CHECK ((bool) seenArgs[1].getProperty ("newTrack", false));
+    CHECK_FALSE (seenArgs[1].hasProperty ("trackId"));
+    CHECK (seenArgs[1].getProperty ("file", {}).toString() == seenArgs[0].getProperty ("file", {}).toString());
+    CHECK (seenArgs[1].getProperty ("name", {}).toString() == "Phone Retry");
+    CHECK ((double) seenArgs[1].getProperty ("startSeconds", 0.0) == 3.5);
+    CHECK ((bool) finished.getProperty ("data", {}).getProperty ("import", {}).getProperty ("ok", false));
+
+    // A different failure is not retried.
+    seenArgs.clear();
+    firstError = "invalid audio file";
+    finished = recordAndFinish();
+    REQUIRE (seenArgs.size() == 1);
+    CHECK_FALSE ((bool) finished.getProperty ("data", {}).getProperty ("import", {}).getProperty ("ok", true));
+    server.stopServer();
+}
+
 TEST_CASE ("remote health status does not expose pairing secrets", "[remote][server]")
 {
     juce::ScopedJuceInitialiser_GUI juce;

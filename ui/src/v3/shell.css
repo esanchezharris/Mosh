@@ -1139,6 +1139,11 @@
   position: absolute; inset: 0; z-index: 40; pointer-events: none; display: flex; align-items: center; justify-content: center;
   background: color-mix(in srgb, var(--bg) 55%, transparent); border: 2px dashed var(--accent);
 }
+/* The veil stays light enough to see which row is marked underneath it. */
+.v3-shell .drop-veil[data-drop-target] { background: color-mix(in srgb, var(--bg) 30%, transparent); }
+.v3-shell .trk[data-drop-target] { outline: 2px solid var(--accent); outline-offset: -2px; }
+.v3-shell .trk[data-drop-target] .lane { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.v3-shell .tracks[data-drop-target="new"] { box-shadow: inset 0 -3px 0 var(--accent); }
 .v3-shell .drop-veil span { padding: 8px 14px; border-radius: 999px; background: var(--glass); border: 1px solid var(--glass-border); color: var(--text); font-size: 12px; }
 
 /* "Add AI tools" (AiToolsCard.tsx): the Start page offer, the dock's dialog, the Settings row. */

@@ -61,7 +61,7 @@ export const AGENT_COMMANDS: AgentCommand[] = [
 
   // ── clips ───────────────────────────────────────────────────────────────
   { command: "add_test_tone_clip", desc: "Drop a test-tone clip on a track (lands at 0)", args: [S("trackId", false), N("seconds", false, "duration in seconds"), N("freq", false, "Hz")] },
-  { command: "import_clip", desc: "Import an audio file onto a track at a given time", args: [S("file"), S("trackId", false), S("name", false), N("startSeconds", false, "seconds on the timeline")] },
+  { command: "import_clip", desc: "Import an audio file onto a track at a given time — trackId must be an existing track (an unknown id is an error, not a fallback); newTrack:true puts it on a new audio track instead; with neither it lands on the first audio track", args: [S("file"), S("trackId", false), B("newTrack", false, "create a new audio track for the clip (one undo removes both); cannot be combined with trackId"), S("name", false), N("startSeconds", false, "seconds on the timeline")] },
   { command: "add_midi_clip", desc: "Add an empty MIDI clip", args: [S("trackId"), N("start", false, "seconds"), N("length", false, "seconds")] },
   { command: "move_clip", desc: "Move a clip to a new start time (and optionally another track) — ripple:true makes same-track neighbors follow by the same distance", args: [S("clipId"), S("trackId", false), N("start", true, "seconds"), B("ripple", false, "shift later clips on the SAME track by the move distance; cannot be combined with trackId")] },
   // `offset` was read by cmdTrimClip (MoshOps.Clips.cpp) and sent by the drag layer

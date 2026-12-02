@@ -14,6 +14,7 @@ import { SketchBeatboxDialog } from "./SketchBeatboxDialog";
 import { aiToolsOf } from "../aiTools";
 import { AddSampleFolderButton, SamplePlaces } from "./SampleBrowserPlaces";
 import { SampleThumb } from "./SampleThumb";
+import { importTargetForSelection } from "../v3/fileDrop";
 
 const baseName = (p: string) => p.split("/").pop() ?? p;
 
@@ -25,7 +26,6 @@ export type SampleBrowserProps = { hidePaths?: boolean };
 export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
   const exec = useStore((s) => s.exec);
   const refresh = useStore((s) => s.refresh);
-  const selectedTrackId = useStore((s) => s.selectedTrackId);
   const sketching = useStore((s) => s.sketchingBeatbox);
   // Beatbox → beat needs the optional AI tools; without them the button is not offered.
   const canSketch = useStore((s) => aiToolsOf(s.snapshot).on);
@@ -60,7 +60,11 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
   useEffect(() => () => { void exec("stop_audition"); }, [exec]);
 
   const onImport = async (file: string) => {
-    const result = await exec("import_clip", { file, trackId: selectedTrackId ?? undefined });
+    // The selected track when it can take audio, else a new audio track: never a MIDI or
+    // instrument track, and never "whichever audio track is first" (the workspace's drop
+    // rule, v3/fileDrop.ts).
+    const result = await exec("import_clip", { file, ...importTargetForSelection() });
+    if (!result?.ok) useStore.getState().setLastError(`${baseName(file)} wasn't added: ${result?.error ?? "the import failed"}`);
     const imported = importedFilePath(result);
     if (imported) setRecents(addRecentSample(imported));
     await refresh();

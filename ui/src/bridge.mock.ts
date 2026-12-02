@@ -1415,27 +1415,39 @@ const MOCK_BEAT_BARS = 8;
  *  sourceBpm while warp is on. */
 const mockClipTempo = new Map<string, number>();
 
-/** importWaveFileToTrack (MoshOps.Clips.cpp): the named track when it resolves, else the
- *  FIRST audio track, else a new one, all in one undo step; data {clipId, trackId, file}. */
+/** importTargetError (MoshOps.Clips.cpp): the strict target check import_clip and
+ *  import_clip_data both run before anything is written. Null when the target is fine. */
+function mockImportTargetError(trackId: string, newTrack: boolean): string | null {
+  if (newTrack && trackId) return "newTrack cannot be combined with trackId";
+  if (trackId && !findTrack(trackId)) return `no track: ${trackId}`;
+  return null;
+}
+
+/** importWaveFileToTrack (MoshOps.Clips.cpp), one undo step. `newTrack` creates an audio
+ *  track named after the clip and lands there. Otherwise the named track (the callers have
+ *  already refused one that does not resolve); with no trackId the FIRST audio track, else
+ *  a new one. data {clipId, trackId, file, createdTrack}. */
 function mockImportWave(command: string, file: string, name: string, trackId: string,
-  startSeconds: number, tempo: number | undefined): CommandResult {
-  let t = trackId ? findTrack(trackId) : null;
-  if (!t) t = snapshot.tracks.find((x) => !x.isGroup && x.type !== "group") ?? null;
+  startSeconds: number, tempo: number | undefined, newTrack = false): CommandResult {
+  const clipName = name.replace(/\.[^.]+$/, "");
+  let t = newTrack ? null : trackId ? findTrack(trackId) : null;
+  if (!t && !newTrack) t = snapshot.tracks.find((x) => !x.isGroup && x.type !== "group") ?? null;
   pushUndo();
+  const createdTrack = !t;
   if (!t) {
     const wasInBatch = inBatch;
     inBatch = true;                 // the auto-created track belongs to THIS undo step
-    const created = dispatch("create_track", { type: "audio" });
+    const created = dispatch("create_track", newTrack ? { type: "audio", name: clipName } : { type: "audio" });
     inBatch = wasInBatch;
     t = findTrack((created.data as { trackId?: string } | undefined)?.trackId ?? "");
     if (!t) return err(command, "no track");
   }
   const length = tempo ? (MOCK_BEAT_BARS * 4 * 60) / tempo : 4;
-  const c = waveClip(name.replace(/\.[^.]+$/, ""), Math.max(0, startSeconds), length);
+  const c = waveClip(clipName, Math.max(0, startSeconds), length);
   if (tempo) mockClipTempo.set(c.id, tempo);
   t.clips.push(c);
   invalidate();
-  return ok(command, { clipId: c.id, trackId: t.id, file });
+  return ok(command, { clipId: c.id, trackId: t.id, file, createdTrack });
 }
 
 /** The native file picker, outside the WebView: "Open project" answers a fixture project;
@@ -3219,9 +3231,11 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // trim, so use a fixed placeholder length here rather than an args.length the
       // engine would ignore (matching cmdImportClip, not faking a trimmed clip). The
       // fixture beats under /mock/beats/ have a real duration and tempo (see MOCK_BEATS).
+      const targetError = mockImportTargetError(str(args.trackId), args.newTrack === true);
+      if (targetError) return err(command, targetError);
       const beatBpm = file.startsWith(MOCK_BEAT_DIR) ? MOCK_BEAT_BPM : undefined;
       return mockImportWave(command, file, name, str(args.trackId),
-        num(args.startSeconds, num(args.start, 0)), beatBpm);
+        num(args.startSeconds, num(args.start, 0)), beatBpm, args.newTrack === true);
     }
     // Bytes over the bridge (a drop). Native writes the bytes into the session's imports
     // and runs the SAME importWaveFileToTrack as import_clip. Without bytes it keeps its old
@@ -3231,12 +3245,14 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const data = str(args.dataBase64);
       if (!data) return ok(command);
       if (!name) return err(command, "missing 'name'");
+      const targetError = mockImportTargetError(str(args.trackId), args.newTrack === true);
+      if (targetError) return err(command, targetError);
       // No audio to analyse in the mock: a tempo in the file name stands in for what the
       // engine would hear in a real "88bpm" loop; otherwise detect falls back to its stub.
       const named = /(\d{2,3})\s?bpm/i.exec(name);
       const nameBpm = named && Number(named[1]) >= 40 && Number(named[1]) <= 240 ? Number(named[1]) : undefined;
       return mockImportWave(command, `/mock/imports/${name}`, name, str(args.trackId),
-        num(args.startSeconds, num(args.start, 0)), nameBpm);
+        num(args.startSeconds, num(args.start, 0)), nameBpm, args.newTrack === true);
     }
     case "move_clip": {
       const f = findClip(str(args.clipId)); if (!f) return err(command, "clip not found");

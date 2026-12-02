@@ -2032,6 +2032,148 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "import_clip_data rejects missing dataBase64");
     }
 
+    // ─── DROP-TARGET: an import lands where it was told, or not at all ───
+    // The V3 drop router names the lane under the pointer (trackId) or asks for a fresh
+    // audio track (newTrack). A trackId that does not resolve used to land the clip on the
+    // first audio track without a word; it is now an error raised before any file is
+    // written and before a transaction opens. Omitting both keeps the legacy rule.
+    section ("DROP-TARGET: import lands where told (trackId / newTrack)");
+    {
+        File wav (firstTrack (ops)["clips"][0].getProperty ("sourceFile", var()).toString());
+        check (wav.existsAsFile(), "DROP-TARGET: have a real source WAV");
+        MemoryBlock raw;
+        wav.loadFileAsData (raw);
+        const auto wavB64 = juce::Base64::toBase64 (raw.getData(), raw.getSize());
+
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth   = [&] { return um.getUndoDescriptions().size(); };
+        auto audioTracks = [&] { return (int) te::getAudioTracks (eng.edit()).size(); };
+        auto clipsOn = [&] (const String& id) {
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == id) return (int) t->getClips().size();
+            return -1;
+        };
+        const auto importsDir = eng.sessionDir().getChildFile ("imports");
+        auto importFiles = [&] { return importsDir.getNumberOfChildFiles (File::findFiles); };
+        auto journalTail = [&] () -> var {
+            const auto lines = juce::StringArray::fromLines (
+                eng.sessionDir().getChildFile ("recovery-journal.jsonl").loadFileAsString());
+            for (int i = lines.size(); --i >= 0;)
+                if (lines[i].trim().isNotEmpty()) return JSON::parse (lines[i]);
+            return {};
+        };
+
+        // A second audio track, so "the first audio track" and "the track I named" differ.
+        const auto made = cmd (ops, "create_track", args1 ("name", "Drop Lane"));
+        const auto lane = made["data"].getProperty ("trackId", var()).toString();
+        check (ok (made) && lane.isNotEmpty() && lane != tid, "DROP-TARGET: a second audio track exists");
+
+        // (1) trackId: the clip lands on that track, at the start asked for.
+        {
+            const int firstBefore = clipsOn (tid), laneBefore = clipsOn (lane);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "onlane.wav" }, { "dataBase64", wavB64 },
+                                                                 { "trackId", lane }, { "start", 2.0 } }));
+            check (ok (r), "DROP-TARGET: import_clip_data {trackId} ok");
+            check (r["data"].getProperty ("trackId", var()).toString() == lane && clipsOn (lane) == laneBefore + 1
+                       && clipsOn (tid) == firstBefore,
+                   "DROP-TARGET: the clip is on the named track and not on the first audio track");
+            check (! (bool) r["data"].getProperty ("createdTrack", true), "DROP-TARGET: createdTrack is false for an existing track");
+            double start = -1.0;
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == lane)
+                    for (auto* c : t->getClips())
+                        if (c->itemID.toString() == r["data"].getProperty ("clipId", var()).toString())
+                            start = c->getPosition().getStart().inSeconds();
+            check (std::abs (start - 2.0) < 1.0e-6, "DROP-TARGET: the clip starts where the drop said (2.0 s, got " + String (start) + ")");
+
+            // The drop is journaled as the import_clip it amounts to: the file on disk, never the bytes.
+            const auto tail = journalTail();
+            const auto ja = tail.getProperty ("a", var());
+            check (tail.getProperty ("c", var()).toString() == "import_clip"
+                       && ja.getProperty ("file", var()).toString() == r["data"].getProperty ("file", var()).toString()
+                       && ja.getProperty ("trackId", var()).toString() == lane
+                       && std::abs ((double) ja.getProperty ("startSeconds", -1.0) - 2.0) < 1.0e-6
+                       && ! ja.hasProperty ("dataBase64"),
+                   "DROP-TARGET: the data drop is journaled as a replayable import_clip of the written file (same track and start, no bytes)");
+            // ...and that journaled command does replay onto the same lane.
+            const auto replay = cmd (ops, "import_clip", ja);
+            check (ok (replay) && replay["data"].getProperty ("trackId", var()).toString() == lane && clipsOn (lane) == laneBefore + 2
+                       && replay["data"].getProperty ("file", var()).toString() == ja.getProperty ("file", var()).toString(),
+                   "DROP-TARGET: replaying the journaled entry lands the same file on the same track");
+            cmd (ops, "undo");
+            cmd (ops, "undo");
+            check (clipsOn (lane) == laneBefore, "DROP-TARGET: both imports undone");
+        }
+
+        // (2) newTrack: one transaction creates the track and the clip; one undo removes both.
+        {
+            const int tracksBefore = audioTracks(), depthBefore = undoDepth(), firstBefore = clipsOn (tid);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "fresh loop.wav" }, { "dataBase64", wavB64 },
+                                                                 { "newTrack", true }, { "start", 1.0 } }));
+            check (ok (r), "DROP-TARGET: import_clip_data {newTrack} ok");
+            const auto fresh = r["data"].getProperty ("trackId", var()).toString();
+            check ((bool) r["data"].getProperty ("createdTrack", false) && audioTracks() == tracksBefore + 1
+                       && fresh != tid && fresh != lane && clipsOn (fresh) == 1 && clipsOn (tid) == firstBefore,
+                   "DROP-TARGET: newTrack made one new audio track holding the clip (createdTrack true)");
+            String freshName;
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == fresh) freshName = t->getName();
+            check (freshName == "fresh loop", "DROP-TARGET: the new track is named after the file without its extension (" + freshName + ")");
+            check (undoDepth() == depthBefore + 1, "DROP-TARGET: newTrack import is ONE undo step ("
+                       + String (undoDepth() - depthBefore) + ")");
+            check ((bool) journalTail().getProperty ("a", var()).getProperty ("newTrack", false),
+                   "DROP-TARGET: the journaled entry keeps newTrack");
+            check (ok (cmd (ops, "undo")) && audioTracks() == tracksBefore && clipsOn (fresh) == -1,
+                   "DROP-TARGET: ONE undo removes the clip and the track");
+            check (ok (cmd (ops, "redo")) && audioTracks() == tracksBefore + 1, "DROP-TARGET: redo brings both back");
+            cmd (ops, "undo");
+            check (audioTracks() == tracksBefore, "DROP-TARGET: left as it was");
+
+            // The path-based command takes the same flag.
+            const auto p = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "newTrack", true } }));
+            check (ok (p) && (bool) p["data"].getProperty ("createdTrack", false) && audioTracks() == tracksBefore + 1,
+                   "DROP-TARGET: import_clip {newTrack} creates a track too");
+            check (ok (cmd (ops, "undo")) && audioTracks() == tracksBefore, "DROP-TARGET: ...and one undo removes it");
+        }
+
+        // (3) An unresolved trackId is an error: no clip anywhere, no file written, no transaction.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const int filesBefore = importFiles(), firstBefore = clipsOn (tid), tracksBefore = audioTracks();
+            const auto d = cmd (ops, "import_clip_data", objN ({ { "name", "stray.wav" }, { "dataBase64", wavB64 },
+                                                                 { "trackId", "no-such-track" } }));
+            check (! ok (d) && d.getProperty ("error", var()).toString() == "no track: no-such-track",
+                   "DROP-TARGET: import_clip_data with an unresolved trackId is 'no track: <id>' (" + d.getProperty ("error", var()).toString() + ")");
+            const auto f = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", "no-such-track" } }));
+            check (! ok (f) && f.getProperty ("error", var()).toString() == "no track: no-such-track",
+                   "DROP-TARGET: import_clip with an unresolved trackId is 'no track: <id>'");
+            check (clipsOn (tid) == firstBefore && audioTracks() == tracksBefore,
+                   "DROP-TARGET: the refused imports landed nothing (no silent first-track fallback)");
+            check (importFiles() == filesBefore, "DROP-TARGET: the refused imports wrote no file into imports/");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "DROP-TARGET: the refused imports opened no transaction (undo depth unchanged)");
+
+            const auto both = cmd (ops, "import_clip_data", objN ({ { "name", "both.wav" }, { "dataBase64", wavB64 },
+                                                                    { "trackId", lane }, { "newTrack", true } }));
+            check (! ok (both) && both.getProperty ("error", var()).toString() == "newTrack cannot be combined with trackId"
+                       && undoDepth() == depthBefore && importFiles() == filesBefore && audioTracks() == tracksBefore,
+                   "DROP-TARGET: newTrack with a trackId is refused before anything is written");
+        }
+
+        // (4) No trackId and no newTrack: the legacy rule stands (first audio track).
+        {
+            const int firstBefore = clipsOn (tid);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "legacy.wav" }, { "dataBase64", wavB64 } }));
+            check (ok (r) && r["data"].getProperty ("trackId", var()).toString() == tid && clipsOn (tid) == firstBefore + 1
+                       && ! (bool) r["data"].getProperty ("createdTrack", true),
+                   "DROP-TARGET: with no trackId and no newTrack the clip lands on the first audio track (legacy)");
+            cmd (ops, "undo");
+            check (clipsOn (tid) == firstBefore, "DROP-TARGET: legacy import undone");
+        }
+
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", lane))), "DROP-TARGET: tidy (second track removed)");
+    }
+
     // ─── Stage 3: VST3 hosting + MIDI ───
     section ("Stage 3: VST3 hosting + MIDI");
     auto trackById = [&] (const String& id) -> var {

@@ -132,6 +132,8 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec }: { track: Track; 
   const selfPeer = useStore((s) => s.mp.selfPeer);
   const peers = useStore((s) => s.peers);
   const setContext = useV3((s) => s.setContext);
+  // A file dragged over the window lands HERE if it were dropped now (fileDrop.ts).
+  const dropTarget = useV3((s) => s.dropHover?.target === track.id);
   // Multiplayer: a track a PEER holds is read-only here (the backend lock guard is the
   // authority; this is the badge and the disabled controls, same as ui/Arrange.tsx).
   const lockOwner = lockOwnerOfTrack(track, locks);
@@ -148,7 +150,8 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec }: { track: Track; 
 
   return (
     <div className={`trk${sel ? " sel" : ""}`} data-testid="v3-track" data-track-id={track.id}
-      data-locked-by={lockedByOther ? lockOwner : undefined} data-mute={track.mute || undefined}>
+      data-locked-by={lockedByOther ? lockOwner : undefined} data-mute={track.mute || undefined}
+      data-drop-target={dropTarget || undefined}>
       {/* The whole header box selects the track, not just the name: the name is a small
           target and the padding around it looked clickable. The buttons inside (the name, R,
           HEAR, M, S) keep their own action and nothing else. */}
@@ -320,6 +323,8 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
   const taskLive = useAgentTaskLive();
   const agentBusy = useStore((s) => s.agentBusy);
   const editLocked = taskLive || agentBusy;
+  // A dragged file would make a new audio track if dropped now (fileDrop.ts).
+  const dropNew = useV3((s) => s.dropHover?.target === "new");
   const locked = (what: string) => `Moshi is working — ${what} when it finishes`;
   const beatWidth = beatPx(snapshot.session.tempo, pxPerSec);
   const tracks = snapshot.tracks.filter((t) => !t.isReturn && t.active !== false);
@@ -397,7 +402,7 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
       {/* ONE contextmenu handler for the whole arrangement body: track headers, lanes and the
           empty space under the rows. A clip opens its own menu and prevents the event first,
           so this stands down for it. */}
-      <div className="tracks" ref={scrollerRef} onScroll={onScroll} onContextMenu={(e) => {
+      <div className="tracks" ref={scrollerRef} onScroll={onScroll} data-drop-target={dropNew ? "new" : undefined} onContextMenu={(e) => {
         const target = e.target as Element;
         if (e.defaultPrevented || target.closest('[data-testid="v3-clip"]')) return;
         e.preventDefault();

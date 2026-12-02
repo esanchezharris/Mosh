@@ -4734,6 +4734,26 @@ bool MoshOps::isReplayableCommand (const juce::String& name) const
 void MoshOps::appendRecoveryJournal (const juce::String& name, const juce::var& args, const juce::var& result)
 {
     if (! (bool) result.getProperty ("ok", false)) return;     // only successful commands
+
+    // A dropped file (import_clip_data) is journaled as the import_clip it amounts to once
+    // its bytes are on disk: the file the engine wrote under imports/ (never the base64),
+    // with the same target (trackId or newTrack), start and name. Replay re-inserts that
+    // file where the drop put it; copyIntoImports leaves a file already in imports/ alone.
+    if (name == "import_clip_data")
+    {
+        const auto file = result.getProperty ("data", var()).getProperty ("file", var()).toString();
+        if (file.isEmpty()) return;
+        auto* a = new DynamicObject();
+        a->setProperty ("file", file);
+        a->setProperty ("name", args.getProperty ("name", var()));
+        const auto trackId = args.getProperty ("trackId", var()).toString();
+        if (trackId.isNotEmpty()) a->setProperty ("trackId", trackId);
+        if ((bool) args.getProperty ("newTrack", false)) a->setProperty ("newTrack", true);
+        a->setProperty ("startSeconds", (double) args.getProperty ("start", 0.0));
+        appendRecoveryJournal ("import_clip", var (a), result);
+        return;
+    }
+
     if (! isReplayableCommand (name)) return;
     auto* o = new DynamicObject();
     o->setProperty ("c", name);

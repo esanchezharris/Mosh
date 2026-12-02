@@ -14,6 +14,9 @@ import { useStore } from "../store";
 //
 // Mounted once from App. Returns whether a file drag is currently over the
 // window so App can paint a "drop to import" affordance.
+//
+// The import at the bottom of onDrop (selected track, playhead) is the LEGACY path: it
+// runs only when no intercept and no router is registered. V3 registers a router.
 
 const AUDIO_EXTENSIONS = [".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg"];
 
@@ -29,6 +32,61 @@ let dropIntercept: FileDropIntercept | null = null;
 export function setFileDropIntercept(handler: FileDropIntercept | null): () => void {
   dropIntercept = handler;
   return () => { if (dropIntercept === handler) dropIntercept = null; };
+}
+
+// A shell that places a drop by WHERE it was dropped (V3: the lane or header under the
+// pointer, else a new track; see v3/fileDrop.ts) registers a router. Order on a drop:
+// the intercept if one is set, else the router if one is set, else the legacy import below
+// (the selected track at the playhead). The router gets every dropped file, non-audio
+// included, so it can say so in plain words.
+export interface FileDropPoint {
+  /** Viewport px of the pointer. */
+  x: number;
+  y: number;
+  /** The element under the pointer, or null when there is none. */
+  target: Element | null;
+}
+export type FileDropRouter = (files: File[], point: FileDropPoint) => void;
+let dropRouter: FileDropRouter | null = null;
+
+/** Set (or clear with null) the drop router. Returns a cleanup that clears it only if it
+ *  is still the one set. */
+export function setFileDropRouter(handler: FileDropRouter | null): () => void {
+  dropRouter = handler;
+  return () => { if (dropRouter === handler) dropRouter = null; };
+}
+
+// Hover feedback for the router's owner: where a file drag is right now (each dragover),
+// and null when it leaves the window, is dropped, or an intercept owns the drop.
+export type FileDragHover = (point: FileDropPoint | null) => void;
+let dragHover: FileDragHover | null = null;
+let lastDragPoint: FileDropPoint | null = null;
+
+/** Set (or clear with null) the hover listener. Returns a cleanup, as the setters above. */
+export function setFileDragHover(handler: FileDragHover | null): () => void {
+  dragHover = handler;
+  return () => { if (dragHover === handler) dragHover = null; };
+}
+
+/** The last dragover point of the file drag in progress, null when none is. */
+export function lastFileDragPoint(): FileDropPoint | null {
+  return lastDragPoint;
+}
+
+function reportHover(point: FileDropPoint | null): void {
+  lastDragPoint = point;
+  dragHover?.(point);
+}
+
+/** Where a drag event is: its coordinates and the element under them. A real drag targets
+ *  that element; an event dispatched on window (tests) is resolved from its point. */
+export function dropPointOf(e: { clientX: number; clientY: number; target: EventTarget | null }): FileDropPoint {
+  const x = e.clientX, y = e.clientY;
+  let target: Element | null = typeof Element !== "undefined" && e.target instanceof Element ? e.target : null;
+  if (!target && typeof document !== "undefined" && typeof document.elementFromPoint === "function") {
+    target = document.elementFromPoint(x, y);
+  }
+  return { x, y, target };
 }
 
 export function looksLikeAudio(file: File): boolean {
@@ -71,6 +129,7 @@ export function useFileDrop(): boolean {
       // URL, and is what enables the subsequent 'drop' event to fire.
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      reportHover(dropIntercept ? null : dropPointOf(e));
     };
 
     const onDragEnter = (e: DragEvent) => {
@@ -86,6 +145,7 @@ export function useFileDrop(): boolean {
       if (depth <= 0) {
         depth = 0;
         setDragging(false);
+        reportHover(null);
       }
     };
 
@@ -94,12 +154,18 @@ export function useFileDrop(): boolean {
       e.preventDefault();
       depth = 0;
       setDragging(false);
+      reportHover(null);
 
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
 
       if (dropIntercept) {
         dropIntercept(Array.from(files));
+        return;
+      }
+
+      if (dropRouter) {
+        dropRouter(Array.from(files), dropPointOf(e));
         return;
       }
 
