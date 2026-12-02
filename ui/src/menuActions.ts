@@ -14,6 +14,7 @@ import { meterAt, snapStep, snapStepBeats, tempoMapFrom, barSeconds, SNAP_DIVISI
 // empty-lane drag) lives in this UI-local slice; loop_toggle reads it. Reading it
 // here never crosses the bridge — it only shapes the set_transport args.
 import { useShell } from "./shellState";
+import { targetTrackId } from "./store";
 // The loop toggle's argument shaping is shared with the live shell's control bar
 // (one rule: re-arm the existing range, default the first four bars when collapsed).
 import { loopToggleArgs } from "./transportBar";
@@ -87,6 +88,8 @@ export interface ActionStore {
   // track. Optional — a fake without them makes those actions no-ops.
   select?: (ids: string[]) => void;
   selectedTrackId?: string | null;
+  // V3's Master row is selected: there is no target track (store.targetTrackId).
+  masterSelected?: boolean;
   reconcileTransport?: (transport: Partial<ActionStore["transport"]>) => void;
   projectTransitioning?: boolean;
   currentMode?: () => "idle" | "recording" | "reviewing";
@@ -420,11 +423,11 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
         .map((track) => track.id) ?? [];
       // Live groups the selected TRACKS: with no clips selected, the track-header
       // selection is the target (the clips path above stays the primary).
+      const target = targetTrackId(store);
       const effective = trackIds.length > 0
         ? trackIds
-        : store.selectedTrackId &&
-            !(store.snapshot?.tracks.find((t) => t.id === store.selectedTrackId)?.isGroup)
-          ? [store.selectedTrackId!]
+        : target && !(store.snapshot?.tracks.find((t) => t.id === target)?.isGroup)
+          ? [target]
           : [];
       if (effective.length) await store.exec("create_group_track", { trackIds: effective });
       return;
@@ -488,7 +491,7 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
     // group track itself, else the selected track's parent group.
     case "ungroup": {
       const tracks = store.snapshot?.tracks ?? [];
-      const selected = tracks.find((t) => t.id === store.selectedTrackId);
+      const selected = tracks.find((t) => t.id === targetTrackId(store));
       const group = selected?.isGroup
         ? selected
         : tracks.find((t) => t.isGroup && t.id === selected?.parentId);
@@ -606,7 +609,7 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
     // the render + the honest refusals (empty / group / return / master).
     case "bounce_track": {
       const mode = opts.mode === "inPlace" ? "inPlace" : "newTrack";
-      const trackId = opts.trackId ?? store.selectedTrackId;
+      const trackId = opts.trackId ?? targetTrackId(store);
       if (!trackId) { store.setLastError?.("Bounce: no track selected"); return; }
       const res = await store.exec("bounce_track", { trackId, mode });
       if (!res.ok) store.setLastError?.(res.error ?? "Bounce failed");
@@ -618,7 +621,7 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
     // frozen track (Live's toggle) — the engine owns both honest refusals and the
     // frozen-editing lock; undo(freeze) is how the original clips return.
     case "freeze_track": {
-      const trackId = opts.trackId ?? store.selectedTrackId;
+      const trackId = opts.trackId ?? targetTrackId(store);
       if (!trackId) { store.setLastError?.("Freeze: no track selected"); return; }
       const frozen = store.snapshot?.tracks.find((t) => t.id === trackId)?.frozen === true;
       const res = await store.exec(frozen ? "unfreeze_track" : "freeze_track", { trackId });
@@ -663,9 +666,11 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
     // playhead, on the selected (else first) lane-track.
     case "insert_midi_clip": {
       const tracks = (store.snapshot?.tracks ?? []).filter((t) => !t.isGroup && !t.isReturn);
-      const trackId = tracks.some((t) => t.id === store.selectedTrackId)
-        ? store.selectedTrackId!
-        : tracks[0]?.id;
+      // With the Master row selected there is no track to put it on (V3 disables the
+      // "+ MIDI clip" button the same way); the first-track fallback is for no selection.
+      if (store.masterSelected) return;
+      const target = targetTrackId(store);
+      const trackId = tracks.some((t) => t.id === target) ? target! : tracks[0]?.id;
       if (!trackId) return;
       const span = useShell.getState().timeRange ?? store.timeRange ?? null;
       const map = tempoMapFrom(store.snapshot?.session);

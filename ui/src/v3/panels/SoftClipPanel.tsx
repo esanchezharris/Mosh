@@ -147,4 +147,5 @@ export const softClipPanelDef: PanelDef = {
   Panel: SoftClipPanel,
   summary: clipSummary,
   Mini: SoftClipMini,
+  needsTrack: true,   // the live clip meter
 };

@@ -87,8 +87,27 @@ describe("SampleBrowser — bounded native listings", () => {
       filters: "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg",
       title: "Choose audio files",
     });
-    expect(useStore.getState().exec).toHaveBeenCalledWith("import_clip", { file: "/picked/kick.wav", trackId: undefined });
-    expect(useStore.getState().exec).toHaveBeenCalledWith("import_clip", { file: "/picked/snare.aif", trackId: undefined });
+    // With no track selected each lands on a new audio track, never "the first audio track".
+    expect(useStore.getState().exec).toHaveBeenCalledWith("import_clip", { file: "/picked/kick.wav", newTrack: true });
+    expect(useStore.getState().exec).toHaveBeenCalledWith("import_clip", { file: "/picked/snare.aif", newTrack: true });
+  });
+
+  it("Import lands on the selected track only when it can take audio; a MIDI or instrument track gets a new audio track instead", async () => {
+    const track = (id: string, extra: Record<string, unknown> = {}) => ({ id, index: 0, name: id, type: "audio", clips: [], plugins: [], ...extra });
+    const tracks = [track("aud"), track("keys", { plugins: [{ isInstrument: true }] }), track("drums", { type: "drum" })];
+    const importWith = async (selectedTrackId: string | null) => {
+      useStore.setState({ selectedTrackId, snapshot: { tracks } as never });
+      bridge.pickFiles.mockResolvedValueOnce({ ok: true, files: ["/picked/kick.wav"] });
+      await act(async () => { root.render(React.createElement(SampleBrowser)); });
+      await act(async () => {});
+      (useStore.getState().exec as ReturnType<typeof vi.fn>).mockClear();
+      await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="sample-browser-choose-files"]')?.click(); });
+      return (useStore.getState().exec as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0] === "import_clip").map((c) => c[1]);
+    };
+    expect(await importWith("aud")).toEqual([{ file: "/picked/kick.wav", trackId: "aud" }]);
+    expect(await importWith("keys")).toEqual([{ file: "/picked/kick.wav", newTrack: true }]);
+    expect(await importWith("drums")).toEqual([{ file: "/picked/kick.wav", newTrack: true }]);
+    useStore.setState({ snapshot: null });
   });
 
   it("adds a persistent sample folder only after an explicit click", async () => {

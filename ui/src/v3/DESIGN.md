@@ -29,6 +29,19 @@ Reuse the existing Mixer and PianoRoll, with the same V3 tokens. Mixer is a reve
 
 Native acceptance covers empty start, added audio/MIDI tracks, MIDI editing and undo, mixer level/mute changes and undo, Browser/Plugins reachability, Booth/count-in, Settings/Escape, save/reopen and exported scratch content. Capture the repaired states at the built Release identity; browser fixtures additionally check narrow containment and colorways.
 
+**Friends-feedback pass (2026-12-01).** Same layout and tokens; these are the rules the workspace now answers to.
+
+- *Selection.* The whole track header box selects its track and clears the clip selection, not only the name; a click on a button inside it (M, S, R, HEAR) does its own job and selects nothing.
+- *Master row.* One way to the master chain: a Master row under the tracks (`v3-master-row`). While it is selected no track row shows `.sel`, and the inspector shows Master levels (level, pan) and Master plugins (bypass, drag reorder, Alt+Up / Alt+Down, "+ Add plugin"; four at most) with no Out, In, Sends, Re-Imagine or Preset. Selecting any track, or replacing the project, leaves it. A panel whose own drawing needs a track (`PanelDef.needsTrack`: plugin state or live meters) shows one plain control per parameter on the master, with a one-line hint.
+- *Menus.* Right-click opens one of three small menus and nothing else: the clip menu on a clip; Add audio track / Add MIDI track on a track header or the empty arrangement; Move up / Move down / Remove on a plugin row's title bar (not its body), track or master. They close on Escape, a press outside, mouse-leave and after an item runs, are clamped inside the window, and size to their longest item. The webview's own menu (Reload) is suppressed everywhere except text fields.
+- *Space.* Space is the transport's from every control that is not a text field: a focused button, menu, checkbox or slider neither clicks nor opens. Shift+Space plays on. Text fields, and the Moshi field once it holds text, keep their spaces; so does the key recorder in Settings.
+- *Drops.* A dropped audio file lands where it is dropped, never on the selected track (`fileDrop.ts`): a lane at the pointer's time, a header at the playhead, a new audio track for a MIDI, drum or instrument row, the empty arrangement and the rest of the window; refused in words over a dialog or floating window. The landing row carries `data-drop-target` and the veil names it before the drop. Samples dragged from the Browser follow the same rule.
+- *Clips between tracks.* Dragging a clip up or down moves it to the row under the pointer (`clipTrackDrag.ts`); a ghost draws on the destination row and the source dims. A row of the wrong kind shows no ghost and takes nothing.
+- *Readouts.* A fader's dB readout is a fixed 8.5ch, `nowrap`, tabular numerals, so the slider beside it never changes length as the value does; send and strip readouts are `nowrap` and tabular only.
+- *Wording.* The track preset picker reads "Preset…".
+
+Verification: `ui/e2e/v3-context`, `v3-drop`, `v3-master`, and the added cases in `v3-keys-dock`, `v3-timeline`, `v3-plugins`, `v3-mix`, `v3-workspace`, on the mock in Chromium. The packaged-app half is the owner's: `docs/VERIFICATION.md` WS-drop, WS-clip-track, WS-space, WS-context, WS-master.
+
 ## 10. First-run checklist (2026-11-16; was the Start page, 2026-10-30)
 The friends-first way in ([brief](../../../docs/LAUNCH-PAGE-BRIEF-2026-10-30.md)). Not a posture and not a modal: a 360px panel pinned to the workspace's lower right (`.start-check`), no scrim, the arrangement live behind it. Three items (Beat, Voice, Phone), one open at a time; each row shows a dot (empty, ✓, –), a one-line hint and To do / Done / Skipped. The song it works on (Beat, Lead vocal with its Takes lane, Ad-libs) is made at launch by `RecordingSetup.tsx`. The Booth is never shown from here.
 

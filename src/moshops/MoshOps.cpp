@@ -714,14 +714,16 @@ juce::var MoshOps::execute (const juce::var& command)
             return early;   // refused or replayed: no dispatch, no mutation, no journal
     }
 
-    // A panel drag's undo window (set_plugin_param / set_plugin_state with a `gesture`)
+    // A panel drag's undo window (set_plugin_param / set_plugin_state /
+    // set_master_plugin_param with a `gesture`)
     // ends at the next command that is not a read, and its step is closed then: some
     // commands open no transaction of their own (stop_recording lands its take through
     // the Edit's UndoManager), and their writes must not join the drag's step.
     if (outermost)
     {
         const auto name = command.getProperty ("command", var()).toString();
-        if (name != "set_plugin_param" && name != "set_plugin_state" && ! txnsafe::isReadOnlyDuringTransaction (name))
+        if (name != "set_plugin_param" && name != "set_plugin_state" && name != "set_master_plugin_param"
+            && ! txnsafe::isReadOnlyDuringTransaction (name))
             endGestureWindow (true);
     }
 
@@ -1153,6 +1155,23 @@ std::vector<juce::String> MoshOps::lockKeysFor (LockManager::Scope scope,
 
     if (scope == Scope::Track)
     {
+        // import_clip / import_clip_data {newTrack:true} create a track: structural, so
+        // the peer's session lock decides it, exactly as it decides create_track.
+        if (LockManager::createsTrack (command, args))
+        {
+            keys.push_back (LockManager::sessionKey());
+            return keys;
+        }
+        // The same two commands with NO trackId (legacy) land on the first audio track,
+        // or create one when there is none: guard what they will actually touch.
+        if ((command == "import_clip" || command == "import_clip_data")
+            && args.getProperty ("trackId", var()).toString().isEmpty())
+        {
+            auto tracks = te::getAudioTracks (eng.edit());
+            if (tracks.isEmpty()) keys.push_back (LockManager::sessionKey());
+            else                  addTrackKey (tracks.getFirst());
+            return keys;
+        }
         if (auto* trackIds = args.getProperty ("trackIds", var()).getArray())
             for (const auto& trackId : *trackIds)
                 addTrackKey (findTrack (trackId.toString()));
@@ -1177,6 +1196,10 @@ std::vector<juce::String> MoshOps::lockKeysFor (LockManager::Scope scope,
         };
         if (auto* c = findClip (args.getProperty ("clipId", var()).toString()))
             addTrackKey (c->getTrack());
+        // move_clip {trackId} lands the clip on ANOTHER track: that track's lock guards
+        // it too (an unresolved trackId adds nothing; the handler refuses it).
+        if (command == "move_clip")
+            addTrackKey (findTrack (args.getProperty ("trackId", var()).toString()));
         if (auto* clipIds = args.getProperty ("clipIds", var()).getArray())
             for (auto& clipId : *clipIds)
                 addClipTrack (clipId);
@@ -4734,6 +4757,26 @@ bool MoshOps::isReplayableCommand (const juce::String& name) const
 void MoshOps::appendRecoveryJournal (const juce::String& name, const juce::var& args, const juce::var& result)
 {
     if (! (bool) result.getProperty ("ok", false)) return;     // only successful commands
+
+    // A dropped file (import_clip_data) is journaled as the import_clip it amounts to once
+    // its bytes are on disk: the file the engine wrote under imports/ (never the base64),
+    // with the same target (trackId or newTrack), start and name. Replay re-inserts that
+    // file where the drop put it; copyIntoImports leaves a file already in imports/ alone.
+    if (name == "import_clip_data")
+    {
+        const auto file = result.getProperty ("data", var()).getProperty ("file", var()).toString();
+        if (file.isEmpty()) return;
+        auto* a = new DynamicObject();
+        a->setProperty ("file", file);
+        a->setProperty ("name", args.getProperty ("name", var()));
+        const auto trackId = args.getProperty ("trackId", var()).toString();
+        if (trackId.isNotEmpty()) a->setProperty ("trackId", trackId);
+        if ((bool) args.getProperty ("newTrack", false)) a->setProperty ("newTrack", true);
+        a->setProperty ("startSeconds", (double) args.getProperty ("start", 0.0));
+        appendRecoveryJournal ("import_clip", var (a), result);
+        return;
+    }
+
     if (! isReplayableCommand (name)) return;
     auto* o = new DynamicObject();
     o->setProperty ("c", name);

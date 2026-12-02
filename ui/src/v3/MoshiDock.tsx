@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useStore } from "../store";
+import { targetTrackId, useStore } from "../store";
 import { AI_TOOLS_NEEDED, aiToolsRefusal } from "../aiTools";
 import { AiToolsOfferButton } from "./AiToolsCard";
 import { runAgentBatch, logAgentTurn, undoAgentBatch } from "../agent/executor";
@@ -110,7 +110,7 @@ export function MoshiDock() {
       const current = useStore.getState();
       return {
         projectEpoch: current.projectEpoch,
-        selectedTrackId: current.selectedTrackId,
+        selectedTrackId: targetTrackId(current),
         tracks: (current.snapshot?.tracks ?? []).map((track) => ({ id: track.id, name: track.name })),
       };
     },
@@ -177,7 +177,7 @@ export function MoshiDock() {
       const issue = matchIssueReport(text);
       if (issue) {
         const result = await st.exec("report_issue", {
-          ...issue, source, activeShell: "v3", selectedTrackId: st.selectedTrackId,
+          ...issue, source, activeShell: "v3", selectedTrackId: targetTrackId(st),
           selectedClipIds: Array.from(st.selection), runtimeModelIdentity: brainRuntime?.model ?? null,
         }) as { ok: boolean; data?: { issueId?: string }; error?: string };
         if (!result.ok) throw new Error(result.error ?? "issue report failed");

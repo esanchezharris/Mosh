@@ -5,7 +5,7 @@
 //   START-FLOW      template -> beat on Beat -> BPM -> tempo + loop -> loop_setup (the
 //                   phone remote) -> Takes mirrors the Lead's Tuned Lead -> Clean Lead on
 //                   both lanes -> Clean->Tuned as ONE undo step ->
-//                   the import_clip fallback beatImport.ts undoes.
+//                   import_clip refuses a trackId that does not resolve.
 //   START-RELAUNCH  Tuned Lead survives a save and a cold load exactly once per lane.
 //   START-PHONE     the phone remote's commands work on the template's Lead vocal from the
 //                   plain workspace: no Booth, never Ad-libs or the Beat.
@@ -407,21 +407,21 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
                        + String (presetStages (ops, lane, kCleanId)) + ", tuned " + String (presetStages (ops, lane, kTunedId))
                        + ", AutoTune " + String (pluginsOfType (ops, lane, "moshAutoTune")) + ")");
 
-        // The fallback beatImport.ts undoes: a trackId that does not resolve is not an error,
-        // the clip lands on the first audio track, and data.trackId says which.
+        // A trackId that does not resolve is an error (strict since 2026-12-01): nothing lands,
+        // so there is no stray clip for beatImport.ts to take back off. It maps the error to
+        // its "Backing track went missing" sentence instead.
         String firstAudio;
         if (auto* track = te::getAudioTracks (eng.edit()).getFirst())
             firstAudio = track->itemID.toString();
         const int before = clipCount (ops, firstAudio);
+        const int depthBefore = eng.edit().getUndoManager().getUndoDescriptions().size();
         const auto stray = command (ops, "import_clip", object ({ { "file", beat.getFullPathName() },
                                                                   { "trackId", "no-such-track" }, { "startSeconds", 0 } }));
-        check (ok (stray), "import_clip with an unresolvable trackId still succeeds (the fallback)" + why (stray));
-        check (firstAudio.isNotEmpty() && dataOf (stray).getProperty ("trackId", var()).toString() == firstAudio
-                   && clipCount (ops, firstAudio) == before + 1,
-               "...it lands on the first audio track and data.trackId names that track ("
-                   + dataOf (stray).getProperty ("trackId", var()).toString() + ")");
-        check (ok (command (ops, "undo")) && clipCount (ops, firstAudio) == before,
-               "...and one undo takes the stray clip back off, as beatImport.ts does");
+        check (! ok (stray) && stray.getProperty ("error", var()).toString() == "no track: no-such-track",
+               "import_clip with an unresolvable trackId is refused with 'no track: <id>'" + why (stray));
+        check (firstAudio.isNotEmpty() && clipCount (ops, firstAudio) == before
+                   && eng.edit().getUndoManager().getUndoDescriptions().size() == depthBefore,
+               "...nothing lands on the first audio track and no undo step is recorded");
     }
 
     // ── START-RELAUNCH ───────────────────────────────────────────────────────────────

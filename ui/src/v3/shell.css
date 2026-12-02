@@ -95,6 +95,7 @@
 .v3-shell .mi .check { color: var(--accent); }
 .v3-shell .mi.muted { color: var(--muted); }
 .v3-shell .mi.danger { color: #FF8B7A; }
+.v3-shell .mi:disabled { opacity: .45; cursor: default; background: transparent; }
 .v3-shell .sep { height: 1px; margin: 4px 6px; background: var(--fog-line); }
 .v3-shell .mi-sub { position: relative; }
 .v3-shell .menu-sub {
@@ -193,7 +194,9 @@
   opacity: 1; transform: scale(1);
   transition: opacity .18s var(--ease-menu), transform .18s var(--ease-menu);
 }
-.v3-shell .ctx-menu { transform-origin: top left; }
+/* max-content: an absolutely placed box near the right edge would otherwise be squeezed to
+   the space left of the edge, wrap its labels, and measure wrong for the viewport clamp. */
+.v3-shell .ctx-menu { transform-origin: top left; width: max-content; }
 .v3-shell .hist-flyout {
   top: 44px; right: 12px; width: 300px; max-height: 70%; overflow: auto;
   transform-origin: top right; z-index: 42;
@@ -269,6 +272,8 @@
   position: sticky; left: 0; z-index: 2;
   padding: 7px 8px; border-radius: 6px; background: #121414; border: 1px solid var(--fog-line);
 }
+/* The whole header box selects its track (Arrangement.tsx). */
+.v3-shell .trk .hd { cursor: pointer; }
 .v3-shell .trk .hd b { font-size: 11px; font-weight: 500; }
 .v3-shell .midi-tag {
   font-size: 8px; letter-spacing: .4px; color: #8C8F8B; padding: 1px 4px;
@@ -294,6 +299,19 @@
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .v3-shell .trk.sel .hd b { color: var(--accent); font-weight: 600; }
+/* The Master row: a track header's box with no lane, under the last track. It stays put
+   while the lanes scroll sideways, as the headers do. */
+.v3-shell .master-row {
+  position: sticky; left: 0; z-index: 2; width: 154px; flex-shrink: 0; box-sizing: border-box;
+  display: flex; align-items: center; padding: 7px 8px; border-radius: 6px;
+  background: #121414; border: 1px solid var(--fog-line); cursor: pointer;
+}
+.v3-shell .master-row b { font-size: 11px; font-weight: 500; }
+.v3-shell .master-row.sel {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.v3-shell .master-row.sel b { color: var(--accent); font-weight: 600; }
 .v3-shell .trk .lane {
   /* height: auto — the classic shell's global `.lane { height: var(--lane-h) }` (ui/mosh.css) leaked
      in and made lanes 4 px taller than their row, so grid marks peeked into the row gap. */
@@ -303,6 +321,15 @@
   border: 1px solid transparent; overflow: hidden; box-sizing: border-box;
 }
 .v3-shell .clip.dragging { cursor: grabbing; }
+/* A clip dragged to another track: lanes clip their overflow, so the destination row draws a
+   ghost and the clip dims where it is. A row that will not take the clip shows no ghost. */
+.v3-shell .clip.lifted { opacity: .35; }
+.v3-shell .clip.ghost {
+  pointer-events: none; z-index: 2; border: 1px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.v3-shell .trk[data-clip-drop="ok"] .lane { background: color-mix(in srgb, var(--accent) 8%, var(--lane)); }
+.v3-shell .trk[data-clip-drop="refused"] .lane { opacity: .5; }
 .v3-shell .workspace-empty { position: sticky; left: 0; }
 
 /* The one grid: 1 px marks at device-pixel-snapped x (gridMarks), behind opaque clips. */
@@ -347,7 +374,14 @@
 .v3-shell .fader, .v3-shell .send { display: flex; align-items: center; gap: 6px; font-size: 10px; }
 .v3-shell .fader .nm { width: 44px; color: var(--text); }
 .v3-shell .fader input[type="range"] { flex: 1; accent-color: var(--accent); }
-.v3-shell .fader .v { font-family: var(--mono); width: 48px; text-align: right; }
+/* Readouts hold still while the value changes: one line, every digit the same width, and
+   (for the fader column) a box that neither grows nor is squeezed by the slider beside it.
+   "-10.0 dB" used to wrap or push the slider where "-9.5 dB" did not. */
+.v3-shell .fader .v {
+  font-family: var(--mono); width: 8.5ch; flex: 0 0 auto; text-align: right;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.v3-shell .send .v, .v3-shell .strip-db { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .v3-shell .chip {
   padding: 3px 8px; border-radius: 999px; border: 1px solid var(--fog-line);
   background: #101212; font-size: 9px; color: var(--fog-label); cursor: pointer;
@@ -1127,6 +1161,11 @@
   position: absolute; inset: 0; z-index: 40; pointer-events: none; display: flex; align-items: center; justify-content: center;
   background: color-mix(in srgb, var(--bg) 55%, transparent); border: 2px dashed var(--accent);
 }
+/* The veil stays light enough to see which row is marked underneath it. */
+.v3-shell .drop-veil[data-drop-target] { background: color-mix(in srgb, var(--bg) 30%, transparent); }
+.v3-shell .trk[data-drop-target] { outline: 2px solid var(--accent); outline-offset: -2px; }
+.v3-shell .trk[data-drop-target] .lane { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.v3-shell .tracks[data-drop-target="new"] { box-shadow: inset 0 -3px 0 var(--accent); }
 .v3-shell .drop-veil span { padding: 8px 14px; border-radius: 999px; background: var(--glass); border: 1px solid var(--glass-border); color: var(--text); font-size: 12px; }
 
 /* "Add AI tools" (AiToolsCard.tsx): the Start page offer, the dock's dialog, the Settings row. */

@@ -4,9 +4,10 @@ import { bootV3, expectDispatched } from "./helpers";
 // Ported from master-bus, record-arm, uireach-input-monitor and uireach-remove-track
 // (v2 shell, retired).
 //
-//   master-bus       master fader/pan: PORT (V3 Mixer view). Master plugin chain: NO-V3-UI (the
-//                    V3 Mixer has a master volume/pan strip but no master rack) — kept through
-//                    the store. Sends: ALREADY COVERED by v3-mix.spec.ts ("+ Bus creates a
+//   master-bus       master fader/pan: PORT (V3 Mixer view). Master plugin chain: by mouse in
+//                    v3-master.spec.ts (the Master row under the tracks and its inspector);
+//                    the bridge-level test below stays as the command contract.
+//                    Sends: ALREADY COVERED by v3-mix.spec.ts ("+ Bus creates a
 //                    return, Add routes a send ..." — create_bus / add_send / set_send_level).
 //                    Meters: V3's Mixer draws no meters; the only V3 meter is the Booth input
 //                    meter (v3-keys-dock / v3-record), so the v2 ".v2-meter" check has no home.
@@ -56,8 +57,9 @@ test("master fader and pan: set_master_volume / set_master_pan read back through
   expect((await snap(page)).master?.pan).toBe(0);
 });
 
-// NO-V3-UI — no master rack in V3; the commands the v2 RightRail MasterCard sent.
-test("master plugin chain: add builtin + VST3, reorder, bypass, set a param, remove, undo (NO-V3-UI)", async ({ page }) => {
+// The master-chain commands through the bridge (a hosted VST3 included). The mouse path is
+// the Master row: e2e/v3-master.spec.ts.
+test("master plugin chain: add builtin + VST3, reorder, bypass, set a param, remove, undo (bridge)", async ({ page }) => {
   await bootV3(page);
   const masterPlugins = async () => (await snap(page)).master?.plugins ?? [];
   expect(await masterPlugins()).toHaveLength(0);

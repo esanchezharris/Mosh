@@ -309,3 +309,127 @@ test("the header column meets the lanes and the ruler: no dead strip between the
   expect(ruler.x).toBeCloseTo(lane.x + 1, 1);               // the ruler starts where lane content does
   expect(ruler.x - right(corner)).toBeLessThanOrEqual(1.01); // …with at most the lane's 1 px edge between
 });
+
+// ── dragging a clip to another track (friends feedback, 2026-12-01) ────────────────────
+// Up and down is the track, sideways is time; one move_clip carries both, so it is one undo.
+type TrackWindow = Window & { __moshStore?: { getState: () => {
+  lastError: string | null; selectedTrackId: string | null;
+  snapshot?: { tracks: { id: string; name: string; type: string; clips: { id: string; type: string; start: number }[] }[] };
+} } };
+const sessionTracks = (page: Parameters<typeof bootV3>[0]) =>
+  page.evaluate(() => (window as unknown as TrackWindow).__moshStore!.getState().snapshot!.tracks
+    .map((t) => ({ id: t.id, name: t.name, type: t.type, clips: t.clips.map((c) => ({ id: c.id, type: c.type, start: c.start })) })));
+const trackOfClip = async (page: Parameters<typeof bootV3>[0], clipId: string) =>
+  (await sessionTracks(page)).find((t) => t.clips.some((c) => c.id === clipId))?.name ?? null;
+/** Press a clip, drag it to the vertical middle of `row` (and dxPx sideways), stop there. */
+async function dragClipOverRow(page: Parameters<typeof bootV3>[0], clip: ReturnType<typeof chords>, row: ReturnType<typeof chords>, dxPx = 0) {
+  const b = (await clip.boundingBox())!;
+  const r = (await row.boundingBox())!;
+  const x = b.x + b.width / 2, y = b.y + b.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + dxPx, r.y + r.height / 2, { steps: 12 });
+}
+
+test("a clip dragged straight down lands on the other audio track at the same time; one undo puts it back", async ({ page }) => {
+  await bootV3(page);
+  // A second audio track to drag onto, made the way a user makes one.
+  await page.getByTestId("v3-add-audio").click();
+  const before = await sessionTracks(page);
+  const from = before.find((t) => t.clips.some((c) => c.type === "wave"))!;
+  const wave = from.clips.find((c) => c.type === "wave")!;
+  const dest = before[before.length - 1];
+  expect(dest.type).toBe("audio");
+  expect(dest.clips).toHaveLength(0);                                       // anti-vacuity: it starts empty
+  expect(dest.id).not.toBe(from.id);
+
+  const clip = page.locator(`[data-testid="v3-clip"][data-clip-id="${wave.id}"]`);
+  const destRow = page.locator(`[data-testid="v3-track"][data-track-id="${dest.id}"]`);
+  await dragClipOverRow(page, clip, destRow);
+  // Mid-drag: the ghost is in the destination row at the clip's own start, the clip dims in place.
+  const ghost = destRow.getByTestId("v3-clip-ghost");
+  await expect(ghost).toBeVisible();
+  expect(Number(await ghost.getAttribute("data-clip-start"))).toBe(wave.start);
+  await expect(destRow).toHaveAttribute("data-clip-drop", "ok");
+  await expect(clip).toHaveClass(/lifted/);
+  await page.mouse.up();
+
+  await expect.poll(() => trackOfClip(page, wave.id)).toBe(dest.name);
+  await expect(destRow.locator(`[data-testid="v3-clip"][data-clip-id="${wave.id}"]`)).toBeVisible();
+  expect(await clipNum(destRow.locator(`[data-clip-id="${wave.id}"]`).first(), "data-clip-start")).toBe(wave.start);
+  await expect(page.getByTestId("v3-clip-ghost")).toHaveCount(0);
+  await expect(destRow).toHaveClass(/sel/);                                 // the selection follows the clip
+
+  await page.keyboard.press("ControlOrMeta+z");                             // ONE undo: track and time together
+  await expect.poll(() => trackOfClip(page, wave.id)).toBe(from.name);
+  expect((await sessionTracks(page)).find((t) => t.id === from.id)!.clips.find((c) => c.id === wave.id)!.start).toBe(wave.start);
+  expect(await sessionTracks(page)).toHaveLength(before.length);            // …and it did not also undo the new track
+});
+
+test("a diagonal drag moves the clip to the other track AND in time, as one undo step", async ({ page }) => {
+  await bootV3(page);
+  await page.getByTestId("v3-add-audio").click();
+  const before = await sessionTracks(page);
+  const from = before.find((t) => t.clips.some((c) => c.type === "wave"))!;
+  const wave = from.clips.find((c) => c.type === "wave")!;
+  const dest = before[before.length - 1];
+  const clip = page.locator(`[data-testid="v3-clip"][data-clip-id="${wave.id}"]`);
+  const destRow = page.locator(`[data-testid="v3-track"][data-track-id="${dest.id}"]`);
+  await dragClipOverRow(page, clip, destRow, 80);                           // +1 s at the default zoom
+  await page.mouse.up();
+  await expect.poll(() => trackOfClip(page, wave.id)).toBe(dest.name);
+  expect((await sessionTracks(page)).find((t) => t.id === dest.id)!.clips[0].start).toBe(wave.start + 1);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(() => trackOfClip(page, wave.id)).toBe(from.name);
+  expect((await sessionTracks(page)).find((t) => t.id === from.id)!.clips.find((c) => c.id === wave.id)!.start).toBe(wave.start);
+});
+
+test("an audio clip dropped on a MIDI row is refused: nothing moves, no undo step, and it says why", async ({ page }) => {
+  await bootV3(page);
+  const before = await sessionTracks(page);
+  const from = before.find((t) => t.clips.some((c) => c.type === "wave"))!;
+  const wave = from.clips.find((c) => c.type === "wave")!;
+  const drums = before.find((t) => t.name === "Drums")!;
+  expect(drums.type).toBe("drum");                                           // anti-vacuity: Drums is a MIDI row…
+  expect(drums.clips.length > 0 && drums.clips.every((c) => c.type === "midi")).toBe(true);
+  expect(drums.id).not.toBe(from.id);                                        // …and not the clip's own
+  const clip = page.locator(`[data-testid="v3-clip"][data-clip-id="${wave.id}"]`);
+  const drumsRow = page.locator(`[data-testid="v3-track"][data-track-id="${drums.id}"]`);
+
+  await dragClipOverRow(page, clip, drumsRow, 80);                           // sideways too: the time must not move either
+  await expect(drumsRow).toHaveAttribute("data-clip-drop", "refused");
+  await expect(page.getByTestId("v3-clip-ghost")).toHaveCount(0);           // no ghost in a row that will not take it
+  await page.mouse.up();
+
+  await expect(drumsRow).not.toHaveAttribute("data-clip-drop", /.+/);
+  await expect.poll(() => page.evaluate(() => (window as unknown as TrackWindow).__moshStore!.getState().lastError))
+    .toBe("Audio clips go on audio tracks.");
+  expect(await sessionTracks(page)).toEqual(before);                        // same track, same start, everything
+  expect(await clipNum(clip, "data-clip-start")).toBe(wave.start);         // the preview snapped back
+
+  // No undo step was made: the next undo is not a move of this clip. Move it for real, then
+  // one undo must return it to exactly where it began (a phantom step would need two).
+  await dragClipBy(page, clip, 80);
+  await expect.poll(() => clipNum(clip, "data-clip-start")).toBe(wave.start + 1);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(() => clipNum(clip, "data-clip-start")).toBe(wave.start);
+  expect(await sessionTracks(page)).toEqual(before);
+});
+
+test("with ripple on, a vertical drag keeps the clip on its own track", async ({ page }) => {
+  await bootV3(page);
+  await page.getByTestId("v3-add-audio").click();
+  await page.evaluate(() => (window as unknown as { __moshStore: { setState: (s: object) => void } }).__moshStore.setState({ ripple: true }));
+  const before = await sessionTracks(page);
+  const from = before.find((t) => t.clips.some((c) => c.type === "wave"))!;
+  const wave = from.clips.find((c) => c.type === "wave")!;
+  const dest = before[before.length - 1];
+  const clip = page.locator(`[data-testid="v3-clip"][data-clip-id="${wave.id}"]`);
+  const destRow = page.locator(`[data-testid="v3-track"][data-track-id="${dest.id}"]`);
+  await dragClipOverRow(page, clip, destRow);
+  await expect(page.getByTestId("v3-clip-ghost")).toHaveCount(0);
+  await expect(destRow).not.toHaveAttribute("data-clip-drop", /.+/);
+  await page.mouse.up();
+  expect(await trackOfClip(page, wave.id)).toBe(from.name);
+  expect(await sessionTracks(page)).toEqual(before);
+});

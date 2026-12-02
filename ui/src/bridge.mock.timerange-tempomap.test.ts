@@ -309,6 +309,49 @@ describe("move_clip ripple via the mock bridge", () => {
   });
 });
 
+describe("move_clip to another track via the mock bridge (strict trackId)", () => {
+  beforeEach(() => __resetMockForTests());
+
+  async function clipAndTwoTracks() {
+    const from = ((await exec<CommandResult>("create_track", { name: "From" })).data as { trackId: string }).trackId;
+    const to = ((await exec<CommandResult>("create_track", { name: "To" })).data as { trackId: string }).trackId;
+    const made = await exec<CommandResult>("add_test_tone_clip", { trackId: from, start: 1, seconds: 1 });
+    return { from, to, clipId: (made.data as { clipId: string }).clipId };
+  }
+  const where = async (clipId: string) => {
+    for (const t of (await snap()).tracks) {
+      const c = t.clips.find((x) => x.id === clipId);
+      if (c) return { trackId: t.id, start: c.start };
+    }
+    return null;
+  };
+
+  it("moves the clip to the named track and the time in one step; one undo puts both back", async () => {
+    const { from, to, clipId } = await clipAndTwoTracks();
+    expect((await exec("move_clip", { clipId, start: 3, trackId: to })).ok).toBe(true);
+    expect(await where(clipId)).toEqual({ trackId: to, start: 3 });
+    expect((await exec("undo")).ok).toBe(true);
+    expect(await where(clipId)).toEqual({ trackId: from, start: 1 });
+  });
+
+  it("refuses a trackId that names no track, and moves nothing (not even in time)", async () => {
+    const { from, clipId } = await clipAndTwoTracks();
+    const r = await exec("move_clip", { clipId, start: 5, trackId: "no-such-track" });
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe("no track: no-such-track");
+    expect(await where(clipId)).toEqual({ trackId: from, start: 1 });
+    // No undo step was opened: the next undo removes the clip itself, not a phantom move.
+    await exec("undo");
+    expect(await where(clipId)).toBeNull();
+  });
+
+  it("with no trackId the clip stays on its track", async () => {
+    const { from, clipId } = await clipAndTwoTracks();
+    expect((await exec("move_clip", { clipId, start: 2 })).ok).toBe(true);
+    expect(await where(clipId)).toEqual({ trackId: from, start: 2 });
+  });
+});
+
 describe("trim_clip ripple via the mock bridge", () => {
   beforeEach(() => __resetMockForTests());
 

@@ -14,6 +14,10 @@ import { useStore } from "../store";
 //
 // Mounted once from App. Returns whether a file drag is currently over the
 // window so App can paint a "drop to import" affordance.
+//
+// This hook only receives the drop. WHERE it lands is the registered router's decision
+// (V3: v3/fileDrop.ts), or an intercept's. With neither registered the drop is refused
+// with a plain note: it never falls back to the selected track.
 
 const AUDIO_EXTENSIONS = [".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg"];
 
@@ -29,6 +33,57 @@ let dropIntercept: FileDropIntercept | null = null;
 export function setFileDropIntercept(handler: FileDropIntercept | null): () => void {
   dropIntercept = handler;
   return () => { if (dropIntercept === handler) dropIntercept = null; };
+}
+
+// A shell that places a drop by WHERE it was dropped (V3: the lane or header under the
+// pointer, else a new track; see v3/fileDrop.ts) registers a router. Order on a drop:
+// the intercept if one is set, else the router if one is set, else the drop is refused
+// (NO_DROP_TARGET_NOTE). The router gets every dropped file, non-audio included, so it
+// can say so in plain words.
+export interface FileDropPoint {
+  /** Viewport px of the pointer. */
+  x: number;
+  y: number;
+  /** The element under the pointer, or null when there is none. */
+  target: Element | null;
+}
+export type FileDropRouter = (files: File[], point: FileDropPoint) => void;
+let dropRouter: FileDropRouter | null = null;
+
+/** Said when files are dropped and nothing is registered to place them. */
+export const NO_DROP_TARGET_NOTE = "Files can't be dropped here.";
+
+/** Set (or clear with null) the drop router. Returns a cleanup that clears it only if it
+ *  is still the one set. */
+export function setFileDropRouter(handler: FileDropRouter | null): () => void {
+  dropRouter = handler;
+  return () => { if (dropRouter === handler) dropRouter = null; };
+}
+
+// Hover feedback for the router's owner: where a file drag is right now (each dragover),
+// and null when it leaves the window, is dropped, or an intercept owns the drop.
+export type FileDragHover = (point: FileDropPoint | null) => void;
+let dragHover: FileDragHover | null = null;
+
+/** Set (or clear with null) the hover listener. Returns a cleanup, as the setters above. */
+export function setFileDragHover(handler: FileDragHover | null): () => void {
+  dragHover = handler;
+  return () => { if (dragHover === handler) dragHover = null; };
+}
+
+function reportHover(point: FileDropPoint | null): void {
+  dragHover?.(point);
+}
+
+/** Where a drag event is: its coordinates and the element under them. A real drag targets
+ *  that element; an event dispatched on window (tests) is resolved from its point. */
+export function dropPointOf(e: { clientX: number; clientY: number; target: EventTarget | null }): FileDropPoint {
+  const x = e.clientX, y = e.clientY;
+  let target: Element | null = typeof Element !== "undefined" && e.target instanceof Element ? e.target : null;
+  if (!target && typeof document !== "undefined" && typeof document.elementFromPoint === "function") {
+    target = document.elementFromPoint(x, y);
+  }
+  return { x, y, target };
 }
 
 export function looksLikeAudio(file: File): boolean {
@@ -71,6 +126,7 @@ export function useFileDrop(): boolean {
       // URL, and is what enables the subsequent 'drop' event to fire.
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      reportHover(dropIntercept ? null : dropPointOf(e));
     };
 
     const onDragEnter = (e: DragEvent) => {
@@ -86,14 +142,16 @@ export function useFileDrop(): boolean {
       if (depth <= 0) {
         depth = 0;
         setDragging(false);
+        reportHover(null);
       }
     };
 
     const onDrop = (e: DragEvent) => {
-      // Guard navigation even for non-audio drops; only import audio files.
+      // Guard navigation for every drop, whatever was dropped.
       e.preventDefault();
       depth = 0;
       setDragging(false);
+      reportHover(null);
 
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
@@ -103,28 +161,13 @@ export function useFileDrop(): boolean {
         return;
       }
 
-      void (async () => {
-        const store = useStore.getState();
-        let imported = 0;
-        for (let i = 0; i < files.length; i += 1) {
-          const file = files[i];
-          if (!looksLikeAudio(file)) continue; // ignore non-audio silently
-          try {
-            const buf = await file.arrayBuffer();
-            const dataBase64 = toBase64(new Uint8Array(buf));
-            await store.exec("import_clip_data", {
-              name: file.name,
-              dataBase64,
-              trackId: useStore.getState().selectedTrackId ?? undefined,
-              start: useStore.getState().transport.position,
-            });
-            imported += 1;
-          } catch (err) {
-            useStore.setState({ lastError: `drop import failed: ${String(err)}` });
-          }
-        }
-        if (imported > 0) await useStore.getState().refresh();
-      })();
+      if (dropRouter) {
+        dropRouter(Array.from(files), dropPointOf(e));
+        return;
+      }
+
+      // Nothing is registered to place the files: say so. Never the selected track.
+      useStore.getState().setLastError(NO_DROP_TARGET_NOTE);
     };
 
     window.addEventListener("dragover", onDragOver);

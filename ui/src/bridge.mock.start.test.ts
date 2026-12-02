@@ -361,10 +361,67 @@ describe("the Start page's commands (default seed)", () => {
     expect(await run("remove_clip", { clipId: d.clipId })).toMatchObject({ ok: false, error: "no clip" });
   });
 
-  it("an unresolved trackId falls back to the first audio track, exactly like native", async () => {
+  it("an unresolved trackId is 'no track: <id>' with nothing landed and no undo step, exactly like native", async () => {
     const tpl = (await run("new_project", { template: "vocal" })).data as { backingTrackId: string };
-    const r = await run("import_clip", { file: "/mock/beats/night-drive.wav", trackId: "gone", startSeconds: 0 });
-    expect((r.data as { trackId: string }).trackId).toBe(tpl.backingTrackId);
+    // A marker step: if a refused import recorded an undo step, the undo below would take
+    // that (empty) step back instead of this track.
+    await run("create_track", { name: "Marker" });
+    const clipsBefore = (await snap()).tracks.map((t) => t.clips.length);
+    for (const [command, args] of [
+      ["import_clip", { file: "/mock/beats/night-drive.wav", trackId: "gone", startSeconds: 0 }],
+      ["import_clip_data", { name: "drop.wav", dataBase64: "UklGRg==", trackId: "gone", start: 0 }],
+    ] as const) {
+      expect(await run(command, args)).toMatchObject({ ok: false, error: "no track: gone" });
+    }
+    const after = await snap();
+    expect(after.tracks.map((t) => t.clips.length)).toEqual(clipsBefore);
+    await run("undo");
+    expect((await snap()).tracks.some((t) => t.name === "Marker")).toBe(false);
+    // …and the track that does exist still takes it.
+    expect((await run("import_clip", { file: "/mock/beats/night-drive.wav", trackId: tpl.backingTrackId })).ok).toBe(true);
+  });
+
+  it("newTrack lands the clip on a new audio track named after the file; one undo removes both", async () => {
+    await run("new_project", { template: "vocal" });
+    const before = (await snap()).tracks.length;
+    const r = await run("import_clip_data", { name: "fresh loop.wav", dataBase64: "UklGRg==", newTrack: true, start: 3 });
+    expect(r.ok).toBe(true);
+    const d = r.data as { clipId: string; trackId: string; createdTrack: boolean };
+    expect(d.createdTrack).toBe(true);
+    let s = await snap();
+    expect(s.tracks).toHaveLength(before + 1);
+    const made = s.tracks.find((t) => t.id === d.trackId)!;
+    expect(made).toMatchObject({ name: "fresh loop", type: "audio" });
+    expect(made.clips.map((c) => [c.id, c.start])).toEqual([[d.clipId, 3]]);
+    await run("undo");
+    s = await snap();
+    expect(s.tracks).toHaveLength(before);
+    expect(s.tracks.some((t) => t.clips.some((c) => c.id === d.clipId))).toBe(false);
+
+    // the path-based command takes the same flag
+    const byPath = await run("import_clip", { file: "/mock/beats/night-drive.wav", newTrack: true });
+    expect(byPath.data).toMatchObject({ createdTrack: true });
+    expect((await snap()).tracks).toHaveLength(before + 1);
+    await run("undo");
+    expect((await snap()).tracks).toHaveLength(before);
+  });
+
+  it("newTrack with a trackId is refused; an existing track reports createdTrack false", async () => {
+    const tpl = (await run("new_project", { template: "vocal" })).data as { backingTrackId: string };
+    const before = (await snap()).tracks.length;
+    for (const command of ["import_clip", "import_clip_data"]) {
+      expect(await run(command, { file: "/mock/beats/night-drive.wav", name: "a.wav", dataBase64: "UklGRg==", trackId: tpl.backingTrackId, newTrack: true }))
+        .toMatchObject({ ok: false, error: "newTrack cannot be combined with trackId" });
+    }
+    expect((await snap()).tracks).toHaveLength(before);
+    const onTrack = await run("import_clip_data", { name: "a.wav", dataBase64: "UklGRg==", trackId: tpl.backingTrackId });
+    expect(onTrack.data).toMatchObject({ trackId: tpl.backingTrackId, createdTrack: false });
+  });
+
+  it("with no trackId and no newTrack the clip still lands on the first audio track (legacy)", async () => {
+    const tpl = (await run("new_project", { template: "vocal" })).data as { backingTrackId: string };
+    const r = await run("import_clip", { file: "/mock/beats/night-drive.wav", startSeconds: 0 });
+    expect(r.data).toMatchObject({ trackId: tpl.backingTrackId, createdTrack: false });
   });
 
   it("an import into an empty session creates the track, in the same undo step", async () => {

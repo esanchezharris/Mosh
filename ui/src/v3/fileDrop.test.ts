@@ -1,0 +1,523 @@
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  acceptsAudioDrop, dropLabel, dropLanding, dropRefusal, importTargetArgs, importTargetForSelection, planFileDrop,
+  resolveDropHit, routeFileDrop, routeSampleDrop, sampleDragInFlight, useV3FileDrop,
+  MOSHI_REFUSAL, OVERLAY_REFUSAL, RECORDING_REFUSAL, type DropContext, type DropHit,
+} from "./fileDrop";
+import { activeSampleDrag, beginSampleDrag, endSampleDrag } from "../ui/sampleBrowserUtil";
+import { useV3 } from "./shellState";
+import { DROP_CAP_BYTES } from "./beatImport";
+import { useStore } from "../store";
+import { useTaskStore } from "../agent/loop/taskStore";
+import type { CommandResult, Track } from "../types";
+
+// jsdom's File has no arrayBuffer(); the WebView's does. Read through FileReader instead.
+if (typeof File.prototype.arrayBuffer !== "function") {
+  File.prototype.arrayBuffer = function arrayBuffer(this: File): Promise<ArrayBuffer> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(this);
+    });
+  };
+}
+
+// Where a dropped audio file lands in the V3 workspace: the place it is dropped decides,
+// never the selected track.
+
+const track = (id: string, extra: Partial<Track> = {}): Track =>
+  ({ id, index: 0, name: id, type: "audio", clips: [], plugins: [], ...extra } as Track);
+const midiClip = { id: "m1", name: "m", type: "midi", start: 0, length: 1, offset: 0 } as Track["clips"][number];
+const waveClip = { id: "w1", name: "w", type: "wave", start: 0, length: 1, offset: 0 } as Track["clips"][number];
+
+const TRACKS: Track[] = [
+  track("beat", { name: "Beat", clips: [waveClip] }),
+  track("vox", { name: "Lead vocal" }),
+  track("keys", { name: "Keys", plugins: [{ isInstrument: true } as never] }),
+  track("drums", { name: "Drums", type: "drum" }),
+  track("midi", { name: "Bassline", type: "midi" }),
+];
+// A half-second grid, so snapping is visible in every expectation.
+const snapHalf = (t: number) => Math.round(t * 2) / 2;
+const ctx = (extra: Partial<DropContext> = {}): DropContext => ({ tracks: TRACKS, playhead: 4.2, snapTime: snapHalf, ...extra });
+const wav = (name = "loop.wav", size = 1000) => ({ name, size, audio: true });
+
+describe("acceptsAudioDrop", () => {
+  it("takes a plain audio track, empty or holding audio", () => {
+    expect(acceptsAudioDrop(TRACKS[0])).toBe(true);
+    expect(acceptsAudioDrop(TRACKS[1])).toBe(true);
+  });
+  it.each([
+    ["an instrument track (a plugin that is an instrument)", track("k", { plugins: [{ isInstrument: true } as never] })],
+    ["an instrument track (isInstrument)", track("k", { isInstrument: true })],
+    ["a drum track", track("d", { type: "drum" })],
+    ["a MIDI track", track("m", { type: "midi" })],
+    ["an audio track that already holds a MIDI clip", track("a", { clips: [midiClip] })],
+    ["a group", track("g", { type: "group", isGroup: true })],
+    ["a return", track("r", { isReturn: true })],
+    ["a frozen track", track("f", { frozen: true })],
+    ["an inactive track", track("i", { active: false })],
+  ])("refuses %s", (_what, t) => {
+    expect(acceptsAudioDrop(t)).toBe(false);
+  });
+  it("refuses a track another peer holds, and no track at all", () => {
+    expect(acceptsAudioDrop(TRACKS[1], true)).toBe(false);
+    expect(acceptsAudioDrop(null)).toBe(false);
+    expect(acceptsAudioDrop(undefined)).toBe(false);
+  });
+});
+
+describe("dropLanding", () => {
+  it("a lane of an audio track: that track, at the pointer's time, snapped", () => {
+    expect(dropLanding({ kind: "track", trackId: "vox", zone: "lane", time: 7.3 }, ctx()))
+      .toEqual({ kind: "track", trackId: "vox", trackName: "Lead vocal", start: 7.5 });
+  });
+  it("the header of an audio track: that track, at the playhead, snapped", () => {
+    expect(dropLanding({ kind: "track", trackId: "vox", zone: "header", time: null }, ctx()))
+      .toEqual({ kind: "track", trackId: "vox", trackName: "Lead vocal", start: 4 });
+  });
+  it.each(["keys", "drums", "midi"])("a %s row: a new audio track, at the pointer's time over its lane and bar 1 over its header", (id) => {
+    expect(dropLanding({ kind: "track", trackId: id, zone: "lane", time: 2.2 }, ctx())).toEqual({ kind: "new", start: 2 });
+    expect(dropLanding({ kind: "track", trackId: id, zone: "header", time: null }, ctx())).toEqual({ kind: "new", start: 0 });
+  });
+  it("a track another peer holds, or a row that is gone: a new audio track", () => {
+    expect(dropLanding({ kind: "track", trackId: "vox", zone: "lane", time: 1 }, ctx({ lockedTrackIds: new Set(["vox"]) })))
+      .toEqual({ kind: "new", start: 1 });
+    expect(dropLanding({ kind: "track", trackId: "gone", zone: "lane", time: 1 }, ctx())).toEqual({ kind: "new", start: 1 });
+  });
+  it("empty arrangement space: a new audio track at the pointer's time over the lane area, else bar 1", () => {
+    expect(dropLanding({ kind: "empty", time: 9.8 }, ctx())).toEqual({ kind: "new", start: 10 });
+    expect(dropLanding({ kind: "empty", time: null }, ctx())).toEqual({ kind: "new", start: 0 });
+  });
+  it("outside the arrangement: a new audio track at bar 1, whatever the playhead says", () => {
+    expect(dropLanding({ kind: "outside" }, ctx({ playhead: 33 }))).toEqual({ kind: "new", start: 0 });
+  });
+  it("a dialog or floating window: refused in plain words", () => {
+    expect(dropLanding({ kind: "overlay" }, ctx())).toEqual({ kind: "refuse", reason: OVERLAY_REFUSAL });
+  });
+  it("never lands before the start of the song", () => {
+    expect(dropLanding({ kind: "track", trackId: "vox", zone: "lane", time: -3 }, ctx({ snapTime: (t) => t - 1 })).kind).toBe("track");
+    expect((dropLanding({ kind: "empty", time: 0.1 }, ctx({ snapTime: (t) => t - 1 })) as { start: number }).start).toBe(0);
+  });
+  it("labels the veil", () => {
+    expect(dropLabel({ kind: "track", trackId: "vox", trackName: "Lead vocal", start: 0 })).toBe("Add to Lead vocal");
+    expect(dropLabel({ kind: "new", start: 0 })).toBe("New audio track");
+    expect(dropLabel({ kind: "refuse", reason: OVERLAY_REFUSAL })).toBe(OVERLAY_REFUSAL);
+  });
+});
+
+describe("planFileDrop", () => {
+  const lane: DropHit = { kind: "track", trackId: "vox", zone: "lane", time: 3 };
+
+  it("one file on a lane is one import onto that track", () => {
+    expect(planFileDrop({ files: [wav()], hit: lane, ...ctx() }))
+      .toEqual({ ok: true, imports: [{ file: 0, trackId: "vox", start: 3 }], notes: [] });
+  });
+  it("several files: the first on the target, each further one on its own new track at the same start", () => {
+    expect(planFileDrop({ files: [wav("a.wav"), wav("b.wav"), wav("c.wav")], hit: lane, ...ctx() })).toEqual({
+      ok: true, notes: [],
+      imports: [{ file: 0, trackId: "vox", start: 3 }, { file: 1, newTrack: true, start: 3 }, { file: 2, newTrack: true, start: 3 }],
+    });
+  });
+  it("several files on empty space: every one on its own new track", () => {
+    const plan = planFileDrop({ files: [wav("a.wav"), wav("b.wav")], hit: { kind: "empty", time: 1 }, ...ctx() });
+    expect(plan).toMatchObject({ ok: true, imports: [{ file: 0, newTrack: true, start: 1 }, { file: 1, newTrack: true, start: 1 }] });
+  });
+  it("a bad file is skipped with a note and the rest land; the first GOOD file takes the target", () => {
+    const plan = planFileDrop({
+      files: [{ name: "notes.txt", size: 10, audio: false }, wav("a.wav"), wav("huge.wav", DROP_CAP_BYTES + 1), wav("b.wav")],
+      hit: lane, ...ctx(),
+    });
+    expect(plan).toEqual({
+      ok: true,
+      imports: [{ file: 1, trackId: "vox", start: 3 }, { file: 3, newTrack: true, start: 3 }],
+      notes: [
+        "notes.txt isn't an audio file. Mosh takes .wav, .mp3, .aiff, .flac or .ogg.",
+        "huge.wav is too big to drop. Use Import audio… and Choose files instead.",
+      ],
+    });
+  });
+  it("uses the checklist's size cap, inclusive", () => {
+    expect(planFileDrop({ files: [wav("edge.wav", DROP_CAP_BYTES)], hit: lane, ...ctx() }).ok).toBe(true);
+    expect(planFileDrop({ files: [wav("over.wav", DROP_CAP_BYTES + 1)], hit: lane, ...ctx() }))
+      .toEqual({ ok: false, reason: "over.wav is too big to drop. Use Import audio… and Choose files instead." });
+  });
+  it("nothing usable: a refusal that names the one file, or sums up several", () => {
+    expect(planFileDrop({ files: [{ name: "a.txt", size: 1, audio: false }], hit: lane, ...ctx() }))
+      .toEqual({ ok: false, reason: "a.txt isn't an audio file. Mosh takes .wav, .mp3, .aiff, .flac or .ogg." });
+    const many = planFileDrop({ files: [{ name: "a.txt", size: 1, audio: false }, { name: "b.pdf", size: 1, audio: false }], hit: lane, ...ctx() });
+    expect(many).toEqual({ ok: false, reason: "None of those files could be added. Mosh takes .wav, .mp3, .aiff, .flac or .ogg." });
+    expect(planFileDrop({ files: [], hit: lane, ...ctx() })).toEqual({ ok: false, reason: "Nothing to add." });
+  });
+  it("on an overlay nothing is planned, good files or not", () => {
+    expect(planFileDrop({ files: [wav()], hit: { kind: "overlay" }, ...ctx() })).toEqual({ ok: false, reason: OVERLAY_REFUSAL });
+  });
+  it("importTargetArgs is exactly one of trackId / newTrack", () => {
+    expect(importTargetArgs({ trackId: "vox" })).toEqual({ trackId: "vox" });
+    expect(importTargetArgs({ newTrack: true })).toEqual({ newTrack: true });
+  });
+});
+
+// ── the DOM hit-test and the router, against a hand-built arrangement ────────────────────
+
+/** jsdom has no layout: give every lane the same left edge (header 160 px wide). */
+function buildArrangement(): HTMLElement {
+  document.body.innerHTML = `
+    <div id="top">top bar</div>
+    <div data-testid="v3-arrangement">
+      <div class="workspace-head" id="toolbar"></div>
+      <div class="tracks" id="tracks">
+        <div class="rows">
+          <div class="trk" data-track-id="vox"><div class="hd" id="vox-hd"><button id="vox-name">Lead</button></div><div class="lane" id="vox-lane"><div data-testid="v3-clip" id="vox-clip"></div></div></div>
+          <div class="trk" data-track-id="keys"><div class="hd" id="keys-hd"></div><div class="lane" id="keys-lane"></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-root"><div role="dialog" id="dialog"><button id="dialog-btn">x</button></div></div>
+    <div class="ctx-menu" role="menu" id="menu"></div>`;
+  for (const lane of Array.from(document.querySelectorAll(".lane"))) {
+    (lane as HTMLElement).getBoundingClientRect = () => ({ left: 160, top: 0, right: 1160, bottom: 72, width: 1000, height: 72, x: 160, y: 0, toJSON: () => ({}) });
+  }
+  return document.body;
+}
+const el = (id: string) => document.getElementById(id)!;
+
+describe("resolveDropHit", () => {
+  beforeEach(() => { buildArrangement(); });
+  afterEach(() => { document.body.innerHTML = ""; });
+
+  it("a lane: the track, and the time under the pointer at this zoom", () => {
+    expect(resolveDropHit({ x: 360, y: 10, target: el("vox-lane") }, 100)).toEqual({ kind: "track", trackId: "vox", zone: "lane", time: 2 });
+    expect(resolveDropHit({ x: 260, y: 10, target: el("vox-lane") }, 50)).toEqual({ kind: "track", trackId: "vox", zone: "lane", time: 2 });
+  });
+  it("a clip on the lane is still the lane", () => {
+    expect(resolveDropHit({ x: 460, y: 10, target: el("vox-clip") }, 100)).toMatchObject({ trackId: "vox", zone: "lane", time: 3 });
+  });
+  it("the header, or a button inside it: the track's header zone, no time", () => {
+    expect(resolveDropHit({ x: 40, y: 10, target: el("vox-hd") }, 100)).toEqual({ kind: "track", trackId: "vox", zone: "header", time: null });
+    expect(resolveDropHit({ x: 40, y: 10, target: el("vox-name") }, 100)).toEqual({ kind: "track", trackId: "vox", zone: "header", time: null });
+  });
+  it("the space under the rows: empty, with the pointer's time over the lane area and none left of it", () => {
+    expect(resolveDropHit({ x: 660, y: 300, target: el("tracks") }, 100)).toEqual({ kind: "empty", time: 5 });
+    expect(resolveDropHit({ x: 80, y: 300, target: el("tracks") }, 100)).toEqual({ kind: "empty", time: null });
+  });
+  it("the arrangement's toolbar: empty, bar 1", () => {
+    expect(resolveDropHit({ x: 660, y: 5, target: el("toolbar") }, 100)).toEqual({ kind: "empty", time: null });
+  });
+  it("elsewhere in the window, or nowhere: outside", () => {
+    expect(resolveDropHit({ x: 5, y: 5, target: el("top") }, 100)).toEqual({ kind: "outside" });
+    expect(resolveDropHit({ x: 5, y: 5, target: null }, 100)).toEqual({ kind: "outside" });
+  });
+  it("a dialog or a menu: overlay", () => {
+    expect(resolveDropHit({ x: 5, y: 5, target: el("dialog-btn") }, 100)).toEqual({ kind: "overlay" });
+    expect(resolveDropHit({ x: 5, y: 5, target: el("menu") }, 100)).toEqual({ kind: "overlay" });
+  });
+});
+
+describe("routeFileDrop / routeSampleDrop", () => {
+  let calls: { command: string; args: Record<string, unknown> }[];
+  let answers: Record<string, CommandResult>;
+  const file = (name: string, type = "audio/wav") => new File([new Uint8Array([82, 73, 70, 70])], name, { type });
+
+  beforeEach(() => {
+    buildArrangement();
+    calls = [];
+    answers = {};
+    const exec = vi.fn(async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
+      calls.push({ command, args });
+      return answers[command] ?? { ok: true, command, data: { file: "/imports/x.wav" } };
+    });
+    useStore.setState({
+      exec: exec as never,
+      refresh: vi.fn(async () => {}),
+      snapshot: { tracks: [track("vox", { name: "Lead vocal" }), track("keys", { plugins: [{ isInstrument: true } as never] })], session: { tempo: 120 } } as never,
+      selectedTrackId: "keys",                        // never used by a drop
+      pxPerSec: 100,
+      snap: false,
+      lastError: null,
+      agentBusy: false,
+    });
+    useStore.setState((s) => ({ transport: { ...s.transport, position: 6, recording: false } }));
+    useTaskStore.setState({ current: null });
+  });
+  afterEach(() => { document.body.innerHTML = ""; useStore.setState({ snapshot: null, lastError: null }); });
+
+  const commands = () => calls.map((c) => c.command);
+
+  it("one file on a lane: one import_clip_data on that track at the pointer's time, no batch", async () => {
+    await routeFileDrop([file("take.wav")], { x: 460, y: 10, target: el("vox-lane") });
+    expect(commands()).toEqual(["import_clip_data"]);
+    expect(calls[0].args).toEqual({ name: "take.wav", dataBase64: "UklGRg==", trackId: "vox", start: 3 });
+    expect(useStore.getState().lastError).toBeNull();
+    expect(useStore.getState().refresh).toHaveBeenCalled();
+  });
+
+  it("the header: that track, at the playhead", async () => {
+    await routeFileDrop([file("take.wav")], { x: 40, y: 10, target: el("vox-hd") });
+    expect(calls[0].args).toMatchObject({ trackId: "vox", start: 6 });
+  });
+
+  it("an instrument row, the empty space and the top bar: newTrack, never the selected track", async () => {
+    await routeFileDrop([file("a.wav")], { x: 360, y: 10, target: el("keys-lane") });
+    await routeFileDrop([file("b.wav")], { x: 660, y: 300, target: el("tracks") });
+    await routeFileDrop([file("c.wav")], { x: 5, y: 5, target: el("top") });
+    expect(calls.map((c) => c.args)).toEqual([
+      { name: "a.wav", dataBase64: "UklGRg==", newTrack: true, start: 2 },
+      { name: "b.wav", dataBase64: "UklGRg==", newTrack: true, start: 5 },
+      { name: "c.wav", dataBase64: "UklGRg==", newTrack: true, start: 0 },
+    ]);
+    expect(calls.some((c) => c.args.trackId === "keys")).toBe(false);
+  });
+
+  it("the selected track changes nothing: the same drop sends the same commands whichever track is selected", async () => {
+    const drop = async (selectedTrackId: string | null) => {
+      calls.length = 0;
+      useStore.setState({ selectedTrackId });
+      await routeFileDrop([file("a.wav")], { x: 460, y: 10, target: el("vox-lane") });   // an audio lane
+      await routeFileDrop([file("b.wav")], { x: 360, y: 10, target: el("keys-lane") });  // an instrument row
+      await routeFileDrop([file("c.wav")], { x: 5, y: 5, target: el("top") });           // outside the arrangement
+      return calls.map((c) => ({ ...c }));
+    };
+    const withVox = await drop("vox");
+    expect(withVox.map((c) => c.args)).toEqual([
+      { name: "a.wav", dataBase64: "UklGRg==", trackId: "vox", start: 3 },
+      { name: "b.wav", dataBase64: "UklGRg==", newTrack: true, start: 2 },
+      { name: "c.wav", dataBase64: "UklGRg==", newTrack: true, start: 0 },
+    ]);
+    expect(await drop("keys")).toEqual(withVox);
+    expect(await drop(null)).toEqual(withVox);
+  });
+
+  it("a file that cannot be read is skipped with a note and the rest still land", async () => {
+    const broken = file("broken.wav");
+    broken.arrayBuffer = async () => { throw new Error("gone"); };
+    await routeFileDrop([broken, file("ok.wav")], { x: 260, y: 10, target: el("vox-lane") });
+    // The plan put broken.wav on the lane and ok.wav on its own new track; only ok.wav is sent.
+    expect(calls).toEqual([{ command: "import_clip_data", args: { name: "ok.wav", dataBase64: "UklGRg==", newTrack: true, start: 1 } }]);
+    expect(useStore.getState().lastError).toBe("broken.wav couldn't be read.");
+    expect(useStore.getState().refresh).toHaveBeenCalled();
+  });
+
+  it("only an unreadable file: the note, and no command at all", async () => {
+    const broken = file("broken.wav");
+    broken.arrayBuffer = async () => { throw new Error("gone"); };
+    await routeFileDrop([broken], { x: 260, y: 10, target: el("vox-lane") });
+    expect(calls).toEqual([]);
+    expect(useStore.getState().lastError).toBe("broken.wav couldn't be read.");
+    expect(useStore.getState().refresh).not.toHaveBeenCalled();
+  });
+
+  it("recording that starts while the files are being read refuses the drop: checked again after the reads", async () => {
+    const slow = file("slow.wav");
+    const read = slow.arrayBuffer.bind(slow);
+    slow.arrayBuffer = async () => {
+      // The first check has passed by now; the session changes under the read.
+      useStore.setState((s) => ({ transport: { ...s.transport, recording: true } }));
+      return read();
+    };
+    await routeFileDrop([slow, file("b.wav")], { x: 260, y: 10, target: el("vox-lane") });
+    expect(calls).toEqual([]);                             // no batch_begin, no import
+    expect(useStore.getState().lastError).toBe(RECORDING_REFUSAL);
+  });
+
+  it("several files are one undo step: every file is read first, then batch_begin, the imports, batch_end", async () => {
+    const order: string[] = [];
+    const tracked = (name: string) => {
+      const f = file(name);
+      const read = f.arrayBuffer.bind(f);
+      f.arrayBuffer = async () => { order.push(`read ${name}`); return read(); };
+      return f;
+    };
+    const exec = useStore.getState().exec as unknown as ReturnType<typeof vi.fn>;
+    exec.mockImplementation(async (command: string, args: Record<string, unknown> = {}) => {
+      order.push(command); calls.push({ command, args });
+      return { ok: true, command };
+    });
+    await routeFileDrop([tracked("a.wav"), tracked("b.wav")], { x: 260, y: 10, target: el("vox-lane") });
+    expect(order).toEqual(["read a.wav", "read b.wav", "batch_begin", "import_clip_data", "import_clip_data", "batch_end"]);
+    expect(calls[0].args).toEqual({ name: "drop audio" });
+    expect(calls[1].args).toMatchObject({ name: "a.wav", trackId: "vox", start: 1 });
+    expect(calls[2].args).toMatchObject({ name: "b.wav", newTrack: true, start: 1 });
+    expect(calls[2].args).not.toHaveProperty("trackId");
+  });
+
+  it("a non-audio file among good ones is skipped with a note; a refused import is reported and the rest land", async () => {
+    answers.import_clip_data = { ok: false, command: "import_clip_data", error: "not a supported audio file" };
+    await routeFileDrop([file("lyrics.txt", "text/plain"), file("a.wav")], { x: 260, y: 10, target: el("vox-lane") });
+    expect(commands()).toEqual(["import_clip_data"]);
+    expect(useStore.getState().lastError).toBe(
+      "lyrics.txt isn't an audio file. Mosh takes .wav, .mp3, .aiff, .flac or .ogg. a.wav wasn't added: not a supported audio file");
+  });
+
+  it("only a non-audio file: a plain note and no command", async () => {
+    await routeFileDrop([file("lyrics.txt", "text/plain")], { x: 260, y: 10, target: el("vox-lane") });
+    expect(calls).toEqual([]);
+    expect(useStore.getState().lastError).toContain("lyrics.txt isn't an audio file");
+  });
+
+  it("on a dialog: refused, no command", async () => {
+    await routeFileDrop([file("a.wav")], { x: 5, y: 5, target: el("dialog-btn") });
+    expect(calls).toEqual([]);
+    expect(useStore.getState().lastError).toBe(OVERLAY_REFUSAL);
+  });
+
+  it("while recording: refused, no command", async () => {
+    useStore.setState((s) => ({ transport: { ...s.transport, recording: true } }));
+    expect(dropRefusal()).toBe(RECORDING_REFUSAL);
+    await routeFileDrop([file("a.wav")], { x: 260, y: 10, target: el("vox-lane") });
+    await routeSampleDrop("/samples/kick.wav", { x: 260, y: 10, target: el("vox-lane") });
+    expect(calls).toEqual([]);
+    expect(useStore.getState().lastError).toBe(RECORDING_REFUSAL);
+  });
+
+  it("while Moshi holds a transaction (a dock batch, or a live task): refused, no command", async () => {
+    useStore.setState({ agentBusy: true });
+    await routeFileDrop([file("a.wav")], { x: 260, y: 10, target: el("vox-lane") });
+    expect(useStore.getState().lastError).toBe(MOSHI_REFUSAL);
+    useStore.setState({ agentBusy: false, lastError: null });
+    useTaskStore.setState({ current: {} as never });
+    expect(dropRefusal()).toBe(MOSHI_REFUSAL);
+    await routeFileDrop([file("a.wav")], { x: 260, y: 10, target: el("vox-lane") });
+    expect(calls).toEqual([]);
+    expect(useStore.getState().lastError).toBe(MOSHI_REFUSAL);
+    useTaskStore.setState({ current: null });
+  });
+
+  it("a sample-browser row on a lane is import_clip by path, with the same rule", async () => {
+    await routeSampleDrop("/samples/kick.wav", { x: 460, y: 10, target: el("vox-lane") });
+    await routeSampleDrop("/samples/kick.wav", { x: 460, y: 10, target: el("keys-lane") });
+    expect(calls).toEqual([
+      { command: "import_clip", args: { file: "/samples/kick.wav", trackId: "vox", startSeconds: 3 } },
+      { command: "import_clip", args: { file: "/samples/kick.wav", newTrack: true, startSeconds: 3 } },
+    ]);
+  });
+
+  it("the browser's Import button: the selected track when it takes audio, else a new track", () => {
+    useStore.setState({ selectedTrackId: "vox" });
+    expect(importTargetForSelection()).toEqual({ trackId: "vox" });
+    useStore.setState({ selectedTrackId: "keys" });
+    expect(importTargetForSelection()).toEqual({ newTrack: true });
+    useStore.setState({ selectedTrackId: null });
+    expect(importTargetForSelection()).toEqual({ newTrack: true });
+    useStore.setState({ selectedTrackId: "gone" });
+    expect(importTargetForSelection()).toEqual({ newTrack: true });
+  });
+
+  it("the browser's Import button with the Master row selected: a new track, not the hidden selection", () => {
+    useStore.setState({ selectedTrackId: "vox", masterSelected: true });
+    expect(importTargetForSelection()).toEqual({ newTrack: true });
+    useStore.setState({ masterSelected: false });
+    expect(importTargetForSelection()).toEqual({ trackId: "vox" });
+  });
+});
+
+// ── an in-app sample drag, as WebKit shows it ────────────────────────────────────────────
+// WebKit hides custom payload types while a drag is in flight, so `dataTransfer.types` on a
+// dragover never names the sample MIME in the packaged app. The sample browser's rows
+// announce the drag in module state instead (ui/sampleBrowserUtil); these events carry NO
+// sample MIME in `types`, and the drop still routes.
+describe("useV3FileDrop: a sample-browser row dragged onto the arrangement", () => {
+  let calls: { command: string; args: Record<string, unknown> }[];
+  let unmount: () => void;
+  const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  /** A drag event as WebKit delivers it mid-flight: no custom type listed, payload unreadable. */
+  const drag = (type: string, target: Element, x: number, types: string[] = [], data = "") => {
+    const e = new Event(type, { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(e, "dataTransfer", { value: { types, files: [], dropEffect: "none", getData: () => data } });
+    Object.defineProperty(e, "clientX", { value: x });
+    Object.defineProperty(e, "clientY", { value: 10 });
+    act(() => { target.dispatchEvent(e); });
+    return e;
+  };
+  function Mount() { useV3FileDrop(); return null; }
+
+  beforeEach(async () => {
+    (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    buildArrangement();
+    calls = [];
+    const exec = vi.fn(async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
+      calls.push({ command, args });
+      return { ok: true, command, data: { file: "/imports/kick.wav" } };
+    });
+    useStore.setState({
+      exec: exec as never, refresh: vi.fn(async () => {}),
+      snapshot: { tracks: [track("vox", { name: "Lead vocal" }), track("keys", { plugins: [{ isInstrument: true } as never] })], session: { tempo: 120 } } as never,
+      selectedTrackId: "keys", pxPerSec: 100, snap: false, lastError: null, agentBusy: false,
+    });
+    useStore.setState((s) => ({ transport: { ...s.transport, position: 6, recording: false } }));
+    useTaskStore.setState({ current: null });
+    useV3.setState({ dropHover: null });
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => { root.render(React.createElement(Mount)); });
+    unmount = () => act(() => root.unmount());
+  });
+  afterEach(() => { unmount(); endSampleDrag(); document.body.innerHTML = ""; useStore.setState({ snapshot: null, lastError: null }); });
+
+  it("with no sample drag announced, a drag that lists no types is not ours: no hover, no import", async () => {
+    const over = drag("dragover", el("vox-lane"), 460);
+    expect(over.defaultPrevented).toBe(false);
+    expect(useV3.getState().dropHover).toBeNull();
+    drag("drop", el("vox-lane"), 460);
+    await settle();
+    expect(calls).toEqual([]);
+  });
+
+  it("an announced drag marks the lane on dragover and lands there on drop, with no sample type in the event", async () => {
+    beginSampleDrag("/samples/kick.wav");
+    expect(sampleDragInFlight({ dataTransfer: { types: [] } as never })).toBe(true);
+    const over = drag("dragover", el("vox-lane"), 460);
+    expect(over.defaultPrevented).toBe(true);              // what lets the drop fire at all
+    expect(useV3.getState().dropHover).toEqual({ target: "vox", label: "Add to Lead vocal" });
+    drag("dragover", el("keys-lane"), 460);
+    expect(useV3.getState().dropHover).toEqual({ target: "new", label: "New audio track" });
+
+    drag("drop", el("vox-lane"), 460);
+    await settle();
+    expect(calls).toEqual([{ command: "import_clip", args: { file: "/samples/kick.wav", trackId: "vox", startSeconds: 3 } }]);
+    expect(useV3.getState().dropHover).toBeNull();
+    expect(activeSampleDrag()).toBeNull();                 // the drag is over
+  });
+
+  it("outside the arrangement the drag is left alone (the sampler's cells and the drum pads take it)", async () => {
+    beginSampleDrag("/samples/kick.wav");
+    const over = drag("dragover", el("top"), 5);
+    expect(over.defaultPrevented).toBe(false);
+    expect(useV3.getState().dropHover).toBeNull();
+    drag("drop", el("top"), 5);
+    await settle();
+    expect(calls).toEqual([]);
+    expect(activeSampleDrag()).toBeNull();
+  });
+
+  it("a cancelled drag (dragend with no drop) clears the hover and the state", () => {
+    beginSampleDrag("/samples/kick.wav");
+    drag("dragover", el("vox-lane"), 460);
+    expect(useV3.getState().dropHover).not.toBeNull();
+    drag("dragend", el("top"), 5);
+    expect(useV3.getState().dropHover).toBeNull();
+    expect(activeSampleDrag()).toBeNull();
+  });
+
+  it("a new in-page drag starts clean: a stale announcement (its row unmounted mid-drag) is not carried over", async () => {
+    beginSampleDrag("/samples/kick.wav");                  // the row vanished; no dragend ever came
+    drag("dragstart", el("top"), 5);                       // some other drag begins (a plugin header)
+    expect(activeSampleDrag()).toBeNull();
+    const over = drag("dragover", el("vox-lane"), 460);
+    expect(over.defaultPrevented).toBe(false);
+    drag("drop", el("vox-lane"), 460);
+    await settle();
+    expect(calls).toEqual([]);
+  });
+
+  it("an OS file drag is never taken for a sample row, even with a stale announcement", () => {
+    beginSampleDrag("/samples/kick.wav");
+    expect(sampleDragInFlight({ dataTransfer: { types: ["Files"] } as never })).toBe(false);
+    const over = drag("dragover", el("vox-lane"), 460, ["Files"]);
+    expect(over.defaultPrevented).toBe(false);             // this hook leaves it to useFileDrop's listener
+  });
+});

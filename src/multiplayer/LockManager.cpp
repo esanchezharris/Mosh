@@ -172,6 +172,13 @@ juce::String LockManager::ownerOf (const juce::String& key) const
     return it != locks_.end() ? it->second : juce::String();
 }
 
+bool LockManager::createsTrack (const juce::String& command, const juce::var& args)
+{
+    if (command != "import_clip" && command != "import_clip_data")
+        return false;
+    return (bool) args.getProperty ("newTrack", false);
+}
+
 LockManager::Decision LockManager::decide (Scope scope, const juce::String& resolvedKey) const
 {
     if (! active_ || scope == Scope::Unguarded)

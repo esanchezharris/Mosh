@@ -147,6 +147,77 @@ test("drag a plugin's header above or below another row to reorder the chain; un
   await expect(rows).toHaveCount(first + 2);
 });
 
+// The same moves without a drag, plus Remove: right-click a plugin's HEADER for its menu.
+// Move up / Move down are disabled where there is nowhere to go; each item is one undo step.
+test("right-click a plugin's header: Move up, Move down and Remove, each undone by one undo", async ({ page }) => {
+  await bootV3(page);
+  await page.getByTestId("v3-add-audio").click();
+  const newTrack = page.getByTestId("v3-track").last();
+  await newTrack.getByRole("button", { name: /^Select track/ }).click();
+  const inspector = page.getByTestId("v3-inspector");
+  await expect(inspector).toHaveAttribute("data-track-id", (await newTrack.getAttribute("data-track-id"))!);
+  const rows = inspector.getByTestId("v3-plugin");
+  const first = await rows.count();
+  expect(first).toBe(0);                                                            // the menu's ends are this chain's ends
+
+  const picker = inspector.getByTestId("v3-track-preset");
+  await picker.selectOption({ label: "Mosh Clean Lead v0" });
+  await expect(rows).toHaveCount(2);
+  await picker.blur();
+  await expect(rows.nth(0)).toHaveAttribute("data-plugin-type", "highpass");        // anti-vacuity baseline: the starting order
+  await expect(rows.nth(1)).toContainText("Compressor");
+
+  const menu = page.getByTestId("v3-context");
+  const up = page.getByTestId("v3-context-plugin-up");
+  const down = page.getByTestId("v3-context-plugin-down");
+  const openMenu = async (row: number) => {
+    await rows.nth(row).getByTestId("v3-plugin-handle").click({ button: "right", position: { x: 60, y: 8 } });
+    await expect(menu).toHaveAttribute("data-kind", "plugin");
+  };
+
+  // A right-click on the row's controls is not the handle: no plugin menu.
+  await rows.nth(1).click({ button: "right", position: { x: 60, y: 70 } });
+  await expect(menu).toHaveCount(0);
+
+  // First row: nowhere to go up. Escape closes it and nothing moved.
+  await openMenu(0);
+  await expect(up).toBeDisabled();
+  await expect(down).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(rows.nth(0)).toHaveAttribute("data-plugin-type", "highpass");
+
+  // Last row: nowhere to go down; Move up swaps the two.
+  await openMenu(1);
+  await expect(down).toBeDisabled();
+  await up.click();
+  await expect(menu).toHaveCount(0);
+  await expect(rows.nth(0)).toContainText("Compressor");
+  await expect(rows.nth(1)).toHaveAttribute("data-plugin-type", "highpass");
+
+  // Move down puts it back.
+  await openMenu(0);
+  await down.click();
+  await expect(rows.nth(0)).toHaveAttribute("data-plugin-type", "highpass");
+  await expect(rows.nth(1)).toContainText("Compressor");
+
+  // Remove takes that row only.
+  await openMenu(0);
+  await page.getByTestId("v3-context-plugin-remove").click();
+  await expect(rows).toHaveCount(1);
+  await expect(rows.nth(0)).toContainText("Compressor");
+
+  // Three steps, undone one at a time: the remove, the move down, the move up.
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toHaveAttribute("data-plugin-type", "highpass");
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(rows.nth(0)).toContainText("Compressor");
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(rows.nth(0)).toHaveAttribute("data-plugin-type", "highpass");
+  await expect(rows).toHaveCount(2);
+});
+
 // Mosh AutoTune reads like a tuner: the key and the scale are menus of named choices, every
 // control is on screen, and each slider reads back in its own units. The row shows what the
 // engine describes (choices + display); this drives it against the mock's copy of that.
