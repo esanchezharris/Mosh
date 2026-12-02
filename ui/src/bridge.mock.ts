@@ -3259,17 +3259,21 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // CAP-CLP-017 — the cross-track refusal is validated BEFORE any mutation, exactly
       // like the native handler: ripple describes a distance on the track the clip is
       // leaving, so it has no meaning across a move to another one.
-      if (args.ripple && "trackId" in args) {
-        const dest = findTrack(str(args.trackId));
-        if (dest && dest !== f.track)
-          return err(command, "ripple:true cannot be combined with a move to another track");
-      }
+      // Strict trackId, as native: a trackId naming no track is "no track: <id>" before
+      // anything moves (it used to be ignored after the time move had landed). An absent
+      // or empty trackId still means "stay on this track".
+      const hasDest = str(args.trackId) !== "";
+      const dest = hasDest ? findTrack(str(args.trackId)) : undefined;
+      if (hasDest && !dest) return err(command, `no track: ${str(args.trackId)}`);
+      const changesTrack = !!dest && dest !== f.track;
+      if (args.ripple && changesTrack)
+        return err(command, "ripple:true cannot be combined with a move to another track");
       pushUndo();
       const oldStart = f.clip.start, oldEnd = f.clip.start + f.clip.length;
       f.clip.start = Math.max(0, num(args.start, f.clip.start));
-      if ("trackId" in args) { // move across tracks
-        const dest = findTrack(str(args.trackId));
-        if (dest && dest !== f.track) { f.track.clips = f.track.clips.filter((c) => c.id !== f.clip.id); dest.clips.push(f.clip); }
+      if (changesTrack && dest) { // move across tracks, same undo step as the time move
+        f.track.clips = f.track.clips.filter((c) => c.id !== f.clip.id);
+        dest.clips.push(f.clip);
       }
       // CAP-CLP-017 — opt-in ripple (default absent ⇒ path above unchanged): same-track
       // clips at/after this clip's OLD end follow by the move distance. Mirrors

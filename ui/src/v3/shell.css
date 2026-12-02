@@ -308,6 +308,15 @@
   border: 1px solid transparent; overflow: hidden; box-sizing: border-box;
 }
 .v3-shell .clip.dragging { cursor: grabbing; }
+/* A clip dragged to another track: lanes clip their overflow, so the destination row draws a
+   ghost and the clip dims where it is. A row that will not take the clip shows no ghost. */
+.v3-shell .clip.lifted { opacity: .35; }
+.v3-shell .clip.ghost {
+  pointer-events: none; z-index: 2; border: 1px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.v3-shell .trk[data-clip-drop="ok"] .lane { background: color-mix(in srgb, var(--accent) 8%, var(--lane)); }
+.v3-shell .trk[data-clip-drop="refused"] .lane { opacity: .5; }
 .v3-shell .workspace-empty { position: sticky; left: 0; }
 
 /* The one grid: 1 px marks at device-pixel-snapped x (gridMarks), behind opaque clips. */

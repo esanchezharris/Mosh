@@ -503,20 +503,32 @@ juce::var MoshOps::cmdMoveClip (const juce::var& args)
     // the track the clip is LEAVING, and "shift them by how far the clip moved" describes
     // a distance the clip no longer has on that track. A legible refusal costs a caller
     // nothing; guessing would silently rearrange a track the caller never named.
-    if (ripple && args.hasProperty ("trackId"))
-        if (auto* dest = findTrack (args.getProperty ("trackId", var()).toString());
-            dest != nullptr && dest != clip->getTrack())
-            return errResult ("move_clip", "ripple:true cannot be combined with a move to another track");
+    //
+    // Strict trackId (2026-12-01): a trackId that names no track is refused here too, for
+    // the same reason. It used to be ignored AFTER the time move had landed, so a caller
+    // asking for "this clip, on that track, at this time" got the time and silently not
+    // the track: a partial success reported as ok. An absent or empty trackId still means
+    // "stay on this track" (the same reading as the import commands). Kind compatibility
+    // (a wave clip onto a MIDI row) stays the caller's to gate; the engine does not refuse it.
+    const auto trackIdArg = args.getProperty ("trackId", var()).toString();
+    te::AudioTrack* dest = nullptr;
+    if (trackIdArg.isNotEmpty())
+    {
+        dest = findTrack (trackIdArg);
+        if (dest == nullptr)
+            return errResult ("move_clip", "no track: " + trackIdArg);
+    }
+    const bool changesTrack = dest != nullptr && dest != clip->getTrack();
+    if (ripple && changesTrack)
+        return errResult ("move_clip", "ripple:true cannot be combined with a move to another track");
 
     beginTxn ("move_clip");
     const double newStart = juce::jmax (0.0, (double) args.getProperty ("start", oldStart));
     clip->setStart (tracktion::TimePosition::fromSeconds (newStart), false, true);   // keep length
 
-    // Optional move to another track.
-    if (args.hasProperty ("trackId"))
-        if (auto* dest = findTrack (args.getProperty ("trackId", var()).toString()))
-            if (dest != clip->getTrack())
-                clip->moveTo (*dest);
+    // Optional move to another track, in the same transaction as the time move.
+    if (changesTrack)
+        clip->moveTo (*dest);
 
     // Ripple scope = THIS clip's own track, the only track a same-track move touches
     // (mirrors trim_clip; delete_time_range's cross-track trackIds set has no analogue for

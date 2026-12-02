@@ -2174,6 +2174,105 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (ok (cmd (ops, "remove_track", args1 ("trackId", lane))), "DROP-TARGET: tidy (second track removed)");
     }
 
+    // ─── CLIP-XTRACK: move_clip to another track, strict trackId ───
+    // Dragging a clip onto another row sends ONE move_clip {clipId, start, trackId}: the
+    // track change and the time move are one transaction, so one undo puts both back. A
+    // trackId that names no track used to be ignored AFTER the time move had landed (ok,
+    // but only half done); it is now refused before a transaction opens.
+    section ("CLIP-XTRACK: move_clip to another track, strict trackId");
+    {
+        File wav (firstTrack (ops)["clips"][0].getProperty ("sourceFile", var()).toString());
+        check (wav.existsAsFile(), "CLIP-XTRACK: have a real source WAV");
+
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        // Where a clip is right now, read from the edit itself: "<trackId>@<start>".
+        auto whereIs = [&] (const String& clipId) -> String {
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                for (auto* c : t->getClips())
+                    if (c->itemID.toString() == clipId)
+                        return t->itemID.toString() + "@" + String (c->getPosition().getStart().inSeconds(), 3);
+            return "nowhere";
+        };
+        auto at = [] (const String& trackId, double start) { return trackId + "@" + String (start, 3); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+
+        const auto madeFrom = cmd (ops, "create_track", args1 ("name", "Xtrack From"));
+        const auto madeTo   = cmd (ops, "create_track", args1 ("name", "Xtrack To"));
+        const auto from = madeFrom["data"].getProperty ("trackId", var()).toString();
+        const auto to   = madeTo["data"].getProperty ("trackId", var()).toString();
+        check (ok (madeFrom) && ok (madeTo) && from.isNotEmpty() && to.isNotEmpty() && from != to,
+               "CLIP-XTRACK: two audio tracks exist");
+
+        const auto imported = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", from }, { "start", 1.0 } }));
+        const auto clipId = imported["data"].getProperty ("clipId", var()).toString();
+        check (ok (imported) && clipId.isNotEmpty() && whereIs (clipId) == at (from, 1.0),
+               "CLIP-XTRACK: a clip sits on the first track at 1.0 s (" + whereIs (clipId) + ")");
+
+        // (1) Track and time together: one transaction, one undo, one redo.
+        {
+            const int depthBefore = undoDepth();
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 3.0 }, { "trackId", to } }))),
+                   "CLIP-XTRACK: move_clip {start, trackId} ok");
+            check (whereIs (clipId) == at (to, 3.0), "CLIP-XTRACK: the clip is on the other track at 3.0 s (" + whereIs (clipId) + ")");
+            check (undoDepth() == depthBefore + 1, "CLIP-XTRACK: track + time is ONE undo step ("
+                                                   + String (undoDepth() - depthBefore) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: ONE undo puts the clip back on its track at 1.0 s (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "redo")) && whereIs (clipId) == at (to, 3.0),
+                   "CLIP-XTRACK: redo moves both again (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: left as it was");
+        }
+
+        // (2) A straight up/down drag: trackId with the clip's own start keeps the time.
+        {
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 }, { "trackId", to } })))
+                   && whereIs (clipId) == at (to, 1.0),
+                   "CLIP-XTRACK: a track-only move keeps the start (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: ...and one undo returns it");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "trackId", to } })))
+                   && whereIs (clipId) == at (to, 1.0),
+                   "CLIP-XTRACK: trackId with no start also keeps the start (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: ...and undoes");
+        }
+
+        // (3) A trackId that names no track: refused, nothing moved, no transaction.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 5.0 }, { "trackId", "999999" } }));
+            check (! ok (r) && errorOf (r) == "no track: 999999",
+                   "CLIP-XTRACK: an unresolved trackId is 'no track: <id>' (" + errorOf (r) + ")");
+            check (whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: the refused move did not move the clip in time either (" + whereIs (clipId) + ")");
+            check (undoDepth() == depthBefore, "CLIP-XTRACK: the refused move opened no transaction (undo depth unchanged)");
+
+            const auto rippled = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 5.0 }, { "trackId", "999999" }, { "ripple", true } }));
+            check (! ok (rippled) && errorOf (rippled) == "no track: 999999" && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: with ripple, an unresolved trackId is still 'no track'");
+        }
+
+        // (4) The rules that were already there still hold.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 4.0 }, { "trackId", to }, { "ripple", true } }));
+            check (! ok (r) && errorOf (r) == "ripple:true cannot be combined with a move to another track"
+                   && whereIs (clipId) == at (from, 1.0) && undoDepth() == depthBefore,
+                   "CLIP-XTRACK: ripple across a track change is still refused, nothing moved (" + errorOf (r) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 2.0 }, { "trackId", from } })))
+                   && whereIs (clipId) == at (from, 2.0),
+                   "CLIP-XTRACK: naming the clip's own track is a plain move in time (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.5 }, { "trackId", "" } })))
+                   && whereIs (clipId) == at (from, 1.5),
+                   "CLIP-XTRACK: an empty trackId reads as none, like the imports (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 } })))
+                   && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: with no trackId the clip stays on its track (" + whereIs (clipId) + ")");
+        }
+
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", from))) && ok (cmd (ops, "remove_track", args1 ("trackId", to))),
+               "CLIP-XTRACK: tidy (both tracks removed)");
+    }
+
     // ─── Stage 3: VST3 hosting + MIDI ───
     section ("Stage 3: VST3 hosting + MIDI");
     auto trackById = [&] (const String& id) -> var {

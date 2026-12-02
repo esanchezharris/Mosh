@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { commitClipDrag } from "./clipDrag";
+import { commitClipDrag, rowAt } from "./clipDrag";
 
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
 
@@ -98,5 +98,94 @@ describe("commitClipDrag — ripple mode", () => {
     const exec = vi.fn().mockResolvedValue({ ok: true });
     commitClipDrag("stretch", { start: 1.0, length: 3.0, offset: 0 }, origStart, "c1", exec, vi.fn(), true);
     expect(exec).toHaveBeenCalledWith("stretch_clip", { clipId: "c1", length: 3.0 });
+  });
+});
+
+describe("commitClipDrag — a move to another track", () => {
+  const moved = { start: 2.0, length: 1, offset: 0 };
+
+  it("sends the track and the time in ONE move_clip", () => {
+    const exec = vi.fn().mockResolvedValue({ ok: true });
+    commitClipDrag("move", moved, 1.0, "c1", exec, vi.fn(), false, "t2");
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledWith("move_clip", { clipId: "c1", start: 2.0, trackId: "t2" });
+  });
+
+  it("a straight up or down drag has no preview and sends the clip's own start", () => {
+    const exec = vi.fn().mockResolvedValue({ ok: true });
+    commitClipDrag("move", null, 1.0, "c1", exec, vi.fn(), false, "t2");
+    expect(exec).toHaveBeenCalledWith("move_clip", { clipId: "c1", start: 1.0, trackId: "t2" });
+  });
+
+  it("a preview that did not change the start still moves the clip to the other track", () => {
+    const exec = vi.fn().mockResolvedValue({ ok: true });
+    commitClipDrag("move", { start: 1.0, length: 1, offset: 0 }, 1.0, "c1", exec, vi.fn(), false, "t2");
+    expect(exec).toHaveBeenCalledWith("move_clip", { clipId: "c1", start: 1.0, trackId: "t2" });
+  });
+
+  it("never sends ripple with a track change, even when ripple is on", () => {
+    const exec = vi.fn().mockResolvedValue({ ok: true });
+    commitClipDrag("move", moved, 1.0, "c1", exec, vi.fn(), true, "t2");
+    expect(exec.mock.calls[0][1]).not.toHaveProperty("ripple");
+  });
+
+  it("clears the preview when the engine refuses the move", async () => {
+    const exec = vi.fn().mockResolvedValue({ ok: false, error: "no track: t2" });
+    const setPreview = vi.fn();
+    commitClipDrag("move", null, 1.0, "c1", exec, setPreview, false, "t2");
+    await flush();
+    expect(setPreview).toHaveBeenCalledWith(null);
+  });
+
+  it("leaves the preview alone when the move lands", async () => {
+    const exec = vi.fn().mockResolvedValue({ ok: true });
+    const setPreview = vi.fn();
+    commitClipDrag("move", moved, 1.0, "c1", exec, setPreview, false, "t2");
+    await flush();
+    expect(setPreview).not.toHaveBeenCalled();
+  });
+
+  it("without a track, a same-track move is unchanged (no trackId key)", () => {
+    const exec = vi.fn().mockResolvedValue({ ok: true });
+    commitClipDrag("move", moved, 1.0, "c1", exec, vi.fn(), true);
+    expect(exec).toHaveBeenCalledWith("move_clip", { clipId: "c1", start: 2.0, ripple: true });
+  });
+
+  it("a trim ignores the track", () => {
+    const exec = vi.fn().mockResolvedValue({ ok: true });
+    commitClipDrag("trim-r", { start: 1.0, length: 0.5, offset: 0 }, 1.0, "c1", exec, vi.fn(), false, "t2");
+    expect(exec).toHaveBeenCalledWith("trim_clip", { clipId: "c1", start: 1.0, length: 0.5, offset: 0 });
+  });
+});
+
+describe("rowAt — the track row under the pointer", () => {
+  const rows = [
+    { id: "a", top: 100, bottom: 160 },
+    { id: "b", top: 164, bottom: 224 },   // a 4 px gap above
+    { id: "c", top: 224, bottom: 284 },   // touches b
+  ];
+
+  it("finds the row the pointer is inside", () => {
+    expect(rowAt(130, rows)).toBe("a");
+    expect(rowAt(200, rows)).toBe("b");
+    expect(rowAt(283.9, rows)).toBe("c");
+  });
+
+  it("is null above the first row, below the last and in the gap between two", () => {
+    expect(rowAt(99.9, rows)).toBeNull();
+    expect(rowAt(284, rows)).toBeNull();
+    expect(rowAt(162, rows)).toBeNull();
+  });
+
+  it("gives a shared edge to the lower row only (top inclusive, bottom exclusive)", () => {
+    expect(rowAt(100, rows)).toBe("a");
+    expect(rowAt(160, rows)).toBeNull();
+    expect(rowAt(224, rows)).toBe("c");
+  });
+
+  it("is null for no rows, rows with no height (jsdom) and a pointer that is not a number", () => {
+    expect(rowAt(10, [])).toBeNull();
+    expect(rowAt(0, [{ id: "z", top: 0, bottom: 0 }])).toBeNull();
+    expect(rowAt(Number.NaN, rows)).toBeNull();
   });
 });
