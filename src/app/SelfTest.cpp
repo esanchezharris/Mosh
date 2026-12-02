@@ -19432,6 +19432,90 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                    "a bare engine (no MoshOps yet) can create '" + type + "', so a saved one survives a cold load");
     }
 
+    // cancel_lyric_job (Finish My Song, paused). Natively it only bumps lyricGenEpoch_ so an
+    // async generation still in flight skips its landing; with nothing in flight it has to be
+    // an honest no-op. This is the hermetic half of that: the command is dispatched, logs ONE
+    // undoable:false record at the history point the session was already at, and touches
+    // neither the sheet nor the undo history. What it does NOT prove: that the bump really
+    // drops an in-flight landing. That needs a generation in flight, which needs the
+    // generative service (out of the hermetic run, like get_rhymes above).
+    // Last in the core run: its track lands in the project the Start-flow section left open,
+    // after everything that asserts on ids or revision counters.
+    {
+        section ("cancel_lyric_job: a logged no-op with nothing in flight");
+        const auto trackId = cmd (ops, "create_track", args1 ("name", "Cancel Lyrics"))["data"]
+                                 .getProperty ("trackId", var()).toString();
+        check (trackId.isNotEmpty(), "cancel fixture: track created");
+        check (ok (cmd (ops, "create_lyric_sheet", args1 ("trackId", trackId))), "cancel fixture: lyric sheet created");
+        check (ok (cmd (ops, "set_lyric_line", objN ({ { "trackId", trackId }, { "lineIndex", 0 },
+                                                       { "text", "hold the flame" } }))),
+               "cancel fixture: one line written");
+
+        auto sheetJson = [&]() -> String
+        {
+            auto tracks = ops.snapshot().getProperty ("tracks", var());
+            for (int i = 0; i < tracks.size(); ++i)
+                if (tracks[i].getProperty ("id", var()).toString() == trackId)
+                    return juce::JSON::toString (tracks[i].getProperty ("lyricSheet", var()), true);
+            return {};
+        };
+        // Every parsed record of one command, in file order.
+        auto recordsOf = [&] (const String& command)
+        {
+            juce::Array<var> out;
+            for (auto& ln : StringArray::fromLines (eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString()))
+            {
+                if (! ln.contains ("\"" + command + "\"")) continue;
+                auto rec = juce::JSON::parse (ln);
+                if (rec.getProperty ("command", var()).toString() == command) out.add (rec);
+            }
+            return out;
+        };
+        auto& undo = eng.edit().getUndoManager();
+
+        const auto lineRecords   = recordsOf ("set_lyric_line");
+        const auto pointBefore   = lineRecords.isEmpty() ? String() : lineRecords.getLast().getProperty ("txn", var()).toString();
+        const int  cancelsBefore = recordsOf ("cancel_lyric_job").size();
+        const int  depthBefore   = undo.getUndoDescriptions().size();
+        const auto sheetBefore   = sheetJson();
+        check (pointBefore.isNotEmpty() && sheetBefore.contains ("hold the flame"),
+               "cancel fixture: the line edit is in the log and the sheet is in the snapshot");
+
+        const auto cancelled = cmd (ops, "cancel_lyric_job", args1 ("trackId", trackId));
+        check (ok (cancelled) && cancelled.getProperty ("command", var()).toString() == "cancel_lyric_job",
+               "cancel_lyric_job is dispatched and returns ok with no generation in flight");
+
+        const auto cancels = recordsOf ("cancel_lyric_job");
+        check (cancels.size() == cancelsBefore + 1, "...and writes exactly one JSONL record");
+        const auto rec = cancels.isEmpty() ? var() : cancels.getLast();
+        check ((bool) rec.getProperty ("ok", false)
+                   && rec.getProperty ("args", var()).getProperty ("trackId", var()).toString() == trackId,
+               "...that reads ok:true and carries the args it was sent");
+        check (rec.hasProperty ("undoable") && ! (bool) rec.getProperty ("undoable", true),
+               "...logged undoable:false (a cancel is not a session edit)");
+        check (rec.getProperty ("txn", var()).toString() == pointBefore,
+               "...stamped with the history point the line edit left, so it claims no step of its own");
+        check (undo.getUndoDescriptions().size() == depthBefore, "the cancel adds nothing to the undo history");
+        check (sheetJson() == sheetBefore, "the cancel leaves the lyric sheet exactly as it was");
+
+        // No track named (nothing dispatches it today, so a future caller may send it bare).
+        check (ok (cmd (ops, "cancel_lyric_job")), "cancel_lyric_job with no args is ok too");
+        check (recordsOf ("cancel_lyric_job").size() == cancelsBefore + 2, "...and is logged as well");
+
+        // The step under the cancels is still the line edit: one undo takes the line away.
+        check (ok (cmd (ops, "undo")), "undo after the cancels ok");
+        auto sheetStillThere = [&]
+        {
+            auto tracks = ops.snapshot().getProperty ("tracks", var());
+            for (int i = 0; i < tracks.size(); ++i)
+                if (tracks[i].getProperty ("id", var()).toString() == trackId)
+                    return tracks[i].getProperty ("lyricSheet", var()).isObject();
+            return false;
+        };
+        check (sheetStillThere() && ! sheetJson().contains ("hold the flame"),
+               "...and it undoes the line edit (the sheet stays, its line goes), not a step the cancel slipped in");
+    }
+
     finishSection();
     std::cerr << "===== " << (checks - failures) << "/" << checks
               << " checks passed, " << failures << " failed =====\n\n";
