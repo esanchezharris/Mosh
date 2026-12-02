@@ -373,6 +373,65 @@ full; the audible proof is `scripts/verify-hardware/verify.py::check_mute_automa
 
 No engine patch was needed or taken for this.
 
+## Live recording waveform (the `rec_wave` event) — RESOLVED, engine ALREADY builds it
+
+**The need:** show the take while it is being recorded (owner, 2026-11: "I see nothing at
+all to let me know I'm recording"). No new audio-thread code was written for this.
+
+**What the engine does** (verified in source, tracktion `develop` as pinned):
+
+- `WaveInputDevice` creates a `RecordingThumbnailManager::Thumbnail` for every recording
+  file when `UIBehaviour::shouldGenerateLiveWaveformsWhenRecording()` is true
+  (`playback/devices/tracktion_WaveInputDevice.cpp`, in `prepareToRecord`; the default is
+  true and Mosh uses the stock `te::UIBehaviour`). It is created when the take is PREPARED,
+  so it already exists during a count-in.
+- Blocks reach it from Tracktion's own recording thread (`thumbnail->addBlock`), not from
+  the audio callback. `Thumbnail::thumb` is a `juce::AudioThumbnail` at 1024 source samples
+  per thumbnail sample; `getTotalLength()` and `getApproximateMinMax()` take its lock, so
+  reading it on the message thread is safe.
+- `engine.getRecordingThumbnailManager().getThumbnailFor (file)` **creates a thumbnail on a
+  miss** (`playback/tracktion_RecordingThumbnailManager.h`). Only ask for a file that
+  `InputDeviceInstance::isRecording (targetID)` says is being recorded, where the file is
+  `getRecordingFile (targetID)`; never while nothing records.
+- The file starts at the PUNCH-IN. With a count-in the transport rolls from the pre-roll
+  start, but `recordingBlockRange` begins at `transport.getTimeWhenStarted()`, so the
+  count-in is not in the file and `Thumbnail::punchInTime` equals the punch-in. (The plan
+  for this feature assumed bin 0 was the pre-roll start; it is not.)
+- The landed clip's source file IS the recording file: the live smoke asserts the
+  snapshot's `sourceFile` equals `getRecordingFile`'s path, for a take left on Takes and
+  for one Keep moved to the Lead.
+
+**What Mosh does with it** (`src/moshops/MoshOps.RecWave.cpp`, cursor arithmetic in
+`src/moshops/RecWave.h`): `MoshOps::recWaveFrame()` runs from the 30 Hz `timerCallback`
+and, while the transport records, reads each recording lane's thumbnail in fixed 40 ms
+bins (min/max across channels), sending each COMPLETE bin exactly once:
+
+```
+rec_wave  { takes: [{ trackId, key, file, startSec, punchInSec, secPerBin: 0.04, from, bins: [[min,max],…] }],
+            ended?: true }
+```
+
+- **Volatile**, like `levels` and `tuner`: never in the snapshot, never in the JSONL log,
+  not a command, not undoable.
+- `key` changes whenever a lane starts a new take. `loop_keep` / `loop_again` finalize one
+  take and start the next inside ONE command, so the timer never sees the transport
+  stopped and there is no `ended` between them: the key is the only signal.
+- `file` is the full path of the recording file, so the UI can hand the live picture to
+  the clip that lands (`ui/src/store/events.ts` `adoptLiveTakes`), on whichever track it
+  lands.
+- The first frame of a take is sent even with no bins (it announces `key`, `startSec` and
+  `punchInSec`; during a count-in that is how the UI knows to say COUNT IN).
+- One `{takes: [], ended: true}` on the tick after the transport leaves record.
+- At most 250 bins (10 s) per lane per frame; a stalled message thread catches up over the
+  next ticks.
+- 8-bit resolution: `juce::AudioThumbnail` stores min/max as `int8`, so a bin is a multiple
+  of 1/128. Enough for a picture; never use it as a level.
+
+**Verification:** Catch2 `[rec-wave]` (cursor); `--selftest` section
+`REC-WAVE: rec_wave is silent when not recording`; `Mosh --v3-booth-smoke` section
+`REC-WAVE live` on a loopback input (real non-zero bins, each once, a new key on Keep, one
+`ended`, file = landed `sourceFile`), which the gate does not run. Seeing it is the owner's.
+
 ## Still to verify at their stages
 
 - **Takes / CompManager / WaveCompManager** external-take injection — Stage 5. If opaque → new-clip-on-neural-lane fallback (already a user-selectable mode, 05 §3.1).
@@ -392,3 +451,119 @@ No engine patch was needed or taken for this.
   Additive, message-thread-only, once-per-Edit; no behavior change for normal edits. Verified:
   `--selftest` JUCE-assertion count 1 → 0. **Re-pinning tracktion (GIT_TAG) requires
   re-rolling this patch against the new revision.**
+
+## Output route (the `audio_route` event) and the output that vanishes — READ IN SOURCE, not reproduced
+
+**The need:** the owner, 2026-11: "HEAR did not automatically turn off when I unplugged
+headphones and also didn't switch back automatically when I plugged them back in." The UI's
+speaker guard needs to know where the sound comes out, and Mosh needs to return to the
+headphones on its own.
+
+**What JUCE and Mosh do when the open output disappears** (read in
+`juce_AudioDeviceManager.cpp`, `juce_CoreAudio_mac.cpp`, `src/audio/MacCoreAudioAggregateType.cpp`,
+`MoshEngine.cpp`, `MoshOps.ProjectIo.cpp` on 2026-12-02; nobody pulled a plug to confirm it):
+
+- On an Apple Silicon Mac the headphone jack is its own CoreAudio device, "External
+  Headphones", which appears and disappears; "MacBook Pro Speakers" is another. (Checked on
+  the development Mac with `MoshTests "[.output-route-live]"`: with nothing plugged in only
+  the speakers are listed, transport `bltn`, data source `ispk`.) Older Macs have one
+  "Built-in Output" whose data source flips between `hdpn` and `ispk`.
+- `CoreAudioIODeviceType` listens for `kAudioHardwarePropertyDevices`, rescans, and calls
+  its listeners; Mosh's aggregate-aware type forwards that unless only its own private
+  aggregates came or went.
+- `AudioDeviceManager::audioDeviceListChanged` looks for the OPEN device's name among the
+  listed names. Mosh's open device carries the OUTPUT's name in every shape (single device,
+  `CombinedDeviceProxy`, JUCE's two-device combiner), so a lost output is "not available":
+  JUCE closes the device, re-initialises from `createStateXml()` (the last EXPLICIT settings,
+  still naming the lost device), fails, and falls back to `initialise (numIn, numOut, …)`:
+  the **system default output**. `numInputChansNeeded` is what Mosh opened with at launch,
+  0, so **the input closes too**. `arm_track` and every loop start call
+  `activateAudioInput`, which reopens it.
+- After the fallback `getAudioDeviceSetup().outputDeviceName`, and so
+  `snapshot.audio.outputDevice`, is the fallback's name. Before this change nothing told the
+  UI: Tracktion's `DeviceManager` gets the change message and rebuilds its wave devices, but
+  no Mosh event followed.
+- **A take that is rolling when the output goes** loses its device underneath it: the device
+  is closed and reopened without inputs. Not reproduced; expect the take to end there.
+- When the device comes back, the open device (the speakers) is still listed, so JUCE does
+  nothing. Mosh stayed on the speakers until the user picked the headphones again.
+- `audio-device.xml` is not rewritten by the fallback, but the next `activateAudioInput` or
+  `set_buffer_size` calls `setAudioDeviceSetup (…, true)` and writes the manager's state,
+  which now has the fallback as the chosen output. The next launch then opens the speakers
+  even with the headphones plugged in. This is why the owner's log has a hand-made
+  `set_audio_device "External Headphones"` right after launch.
+- At launch a persisted output that is absent is not an error: the probe and
+  `te::DeviceManager::loadSettings` both pass `selectDefaultDeviceOnFailure = true`.
+
+**What Mosh adds** (`src/audio/OutputRoute.h` pure, `src/audio/MacOutputRouteWatcher.{h,cpp}`
+CoreAudio, `src/moshops/MoshOps.AudioRoute.cpp`):
+
+- `classifyOutputRoute (facts)` → `speakers` | `headphones` | `unknown`. Built-in transport:
+  the data source decides (`hdpn` / `ispk`); without one, the name ("…Headphones",
+  "…Speakers", "Built-in Output"), then a connected jack. HDMI, DisplayPort and AirPlay are
+  speakers. USB, Bluetooth, Thunderbolt, aggregate and virtual devices are `unknown` whatever
+  they are called: the transport cannot tell an interface from a speaker, and the UI has its
+  own name tiebreak (`looksLikeSpeakers`) for that case.
+- `OutputRouteWatcher` resolves the HAL device for `setup.outputDeviceName` by name among
+  the output-capable devices (Mosh's open device may be a private aggregate) and listens with
+  `AudioObjectAddPropertyListenerBlock` on the system object (`kAudioHardwarePropertyDevices`,
+  `kAudioHardwarePropertyDefaultOutputDevice`) and on that device
+  (`kAudioDevicePropertyDataSource` output scope, `kAudioDevicePropertyJackIsConnected`). The
+  HAL calls on a private dispatch queue; the block holds a shared token, coalesces a burst
+  into one `MessageManager::callAsync`, and the destructor switches the token off before
+  removing the listeners, so nothing reaches a dead watcher. It reads and listens only: it
+  never changes a device, a default or a data source. A stub off macOS.
+- `MoshOps` builds the watcher on the first timer tick of a session that **asked for audio**
+  (`eng.audioRequested()`), so `--selftest` and every headless run never touch CoreAudio
+  here. It also listens to the JUCE `AudioDeviceManager`, whose change message arrives after
+  the rescan and the fallback.
+
+```
+audio_route  { outputRoute: "speakers" | "headphones" | "unknown", outputDevice }
+```
+
+- Sent when the route or the output's name changes, including the first reading after
+  launch. Not a command, never in the JSONL log, and **no `snapshot_invalidated` with it**:
+  the listener acts on the payload and does one refresh.
+- `snapshot.audio.outputRoute` carries the same value (additive; `"unknown"` headless), and
+  `snapshot.audio.intendedOutputDevice` the output last picked by hand, when there is one.
+
+**The intended output.** A successful `set_audio_device {outputDevice}` writes
+`<session>/audio-output-intent.json` (`{type, outputDevice}`), apart from `audio-device.xml`.
+Whenever that device is listed and is not the open one — the first tick after launch, or a
+device-list change — `MoshOps::restoreIntendedOutputIfDue` re-opens it through the same path
+as `set_audio_device` (`applyAudioDeviceSetup`, which also rewrites `audio-device.xml`) and
+logs one `set_audio_device` line with `args.restoredIntended: true`, `origin: "native"`,
+`undoable: false`. The decision is `planOutputRestore` in `OutputRoute.h`:
+
+- never while a take rolls or a loop pass is in flight, and never inside a command — it
+  waits and the timer asks again;
+- never an unbounded open: nobody asked for this one, so `MoshEngine::probeOutputOpen` runs
+  the AUD-017 child-process probe on the intended output first (a Bluetooth device can be
+  listed before it can be opened). A probe that fails or times out is logged as the failed
+  `set_audio_device` line and leaves the open device as it is; a device whose bounded open
+  has timed out in this run (at launch or here) is never opened again unasked
+  (`OutputRestoreFacts::openTimedOut`). That is kept per device name
+  (`audio::TimedOutOutputs`): a launch that stalled on one output does not stop another,
+  picked by hand, from being put back; a hand-picked `set_audio_device` (or a Retry) that
+  opens the stalled one clears it. The probe is read from source and unit-tested as a
+  plan only: it has not been run against a stalling device;
+- never against a choice: picking another output by hand REPLACES the intention, so after
+  the user chooses the speakers with the headphones plugged in, nothing moves;
+- not in a run whose device came from `MOSH_AUDIO_OUTPUT_DEVICE` (harnesses, the live
+  smoke), until an output is picked by hand in that run;
+- once per reappearance if the open fails (and if that failure left no device open, the
+  previous output is re-opened).
+
+There is no intention until the first hand-made `set_audio_device {outputDevice}` after this
+change: an existing install keeps today's behaviour until then.
+
+**Tests.** `tests/test_output_route.cpp` (`[output-route]`: the classifier matrix, the
+restore planner, and one read-only watcher case; `[.output-route-live]`, hidden, prints this
+machine's outputs). `--selftest` section
+`AUD-ROUTE: snapshot.audio.outputRoute present and unknown headless`. The mock mirrors the
+snapshot fields and the event (`ui/src/bridge.mock.audioRoute.test.ts`); `?mockFault=route:<route>`
+pins the route and `window.__moshMockOutputChangedForTests (name)` plays an unplug or a
+re-plug. **Not covered by any automated test:** a real unplug, the fallback, the restore, and
+what happens to a rolling take — owner steps (`VERIFICATION.md` START-speakers, re-specified
+with the UI guard).

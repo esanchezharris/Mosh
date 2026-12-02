@@ -17,7 +17,7 @@
 import { scalePitchClasses } from "./ui/tuner";
 import { ottGainDb } from "./v3/panels/ott";
 import { xfMaxCuts, xfThreshold } from "./v3/panels/xfeedback";
-import type { AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
+import type { OutputRoute, AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
 import type { MicrophonePermissionResult, MicrophonePermissionStatus, RemoteResult, RemoteStatus } from "./bridge";
 import { syllablesForWord, countSyllables } from "./lyrics/flowMeter";
 import { parseDrumPattern, normalizeDrumVelocity } from "./ui/drumPatternUtil";
@@ -230,6 +230,10 @@ const MOCK_FRESH = MOCK_SEED === "fresh";
 //   phone-connect
 //       2 s after a pairing is minted, snapshot.loop.phoneConnected turns true (and stays
 //       true), with a snapshot_invalidated + loop event so the UI notices.
+//   route:speakers | route:headphones | route:unknown
+//       snapshot.audio.outputRoute and the audio_route event report THIS route whatever the
+//       output device is called (native reads the hardware, not the name: a USB interface
+//       is "unknown", a television is "speakers"). Without it the route follows the name.
 //   lost-autotune
 //       apply_track_preset of the TUNED preset drops its moshAutoTune stage, as a project
 //       saved before #794 came back from a relaunch.
@@ -437,11 +441,51 @@ function agentMemoryItemValid(item: unknown): boolean {
 // A fresh install (?mockSeed=fresh) boots on headphones, so the Start page's speaker
 // warning is opt-in through ?mockFault=speakers; every other seed keeps the speakers
 // default existing specs rely on.
-const mockAudioSel = {
+const seedAudioSel = () => ({
   type: "CoreAudio",
   outputDevice: MOCK_FRESH && !mockFault("speakers") ? "External Headphones" : "MacBook Pro Speakers",
   inputDevice: "MacBook Pro Microphone",
-};
+});
+const mockAudioSel = seedAudioSel();
+
+// ── The output route (native: src/audio/OutputRoute.h, MoshOps.AudioRoute.cpp) ──────
+// Native asks CoreAudio; the mock's two outputs are both built-in devices, which native
+// tells apart by name too, so the name is the whole model here. ?mockFault=route:<route>
+// pins it for the cases a name cannot express.
+/** The output the user last picked by hand ("" = never): snapshot.audio.intendedOutputDevice. */
+let mockIntendedOutput = "";
+export function mockOutputRouteFor(outputDevice: string): OutputRoute {
+  for (const route of ["speakers", "headphones", "unknown"] as const)
+    if (mockFault(`route:${route}`)) return route;
+  const name = outputDevice.trim();
+  if (/headphone/i.test(name)) return "headphones";
+  if (/speakers?\b/i.test(name) || /^built-in output$/i.test(name)) return "speakers";
+  return "unknown";
+}
+/** MoshOps::publishOutputRoute: "audio_route" when the route or the output's name moved,
+ *  and no snapshot_invalidated with it. */
+function mockRouteNow(): { outputRoute: OutputRoute; outputDevice: string } {
+  const outputDevice = snapshot.session?.audioDeviceError ? "" : mockAudioSel.outputDevice;
+  return { outputRoute: mockOutputRouteFor(outputDevice), outputDevice };
+}
+function publishMockOutputRoute(before: { outputRoute: OutputRoute; outputDevice: string }): void {
+  const now = mockRouteNow();
+  if (now.outputRoute !== before.outputRoute || now.outputDevice !== before.outputDevice)
+    emit("audio_route", now);
+}
+/** TEST-ONLY: the hardware changed under Mosh, as when headphones are pulled (JUCE falls
+ *  back to the system default, here `outputDevice`) or plugged back in (Mosh re-opens the
+ *  intended output). The open output becomes `outputDevice`; the INTENDED output is not
+ *  touched, because nobody picked anything. Emits audio_route exactly as native does. */
+export function __mockOutputHardwareChangedForTests(outputDevice: string): void {
+  const before = mockRouteNow();
+  mockAudioSel.outputDevice = outputDevice;
+  publishMockOutputRoute(before);
+}
+if (MOCK_ENABLED && typeof window !== "undefined") {
+  (window as Window & { __moshMockOutputChangedForTests?: typeof __mockOutputHardwareChangedForTests })
+    .__moshMockOutputChangedForTests = __mockOutputHardwareChangedForTests;
+}
 
 // ── the macOS microphone permission (dev/e2e) ─────────────────────────────────
 // The bridge's microphonePermissionStatus / requestMicrophonePermission land here outside
@@ -897,6 +941,76 @@ function clearAnalysisIfChanged(sheet: LyricSheet, before: string): void {
 function emit(type: string, payload?: unknown) {
   const ls = listeners.get("mosh_event");
   if (ls) for (const fn of ls) fn({ type, payload });
+  // Every way a recording ends publishes the transport: that is where the "rec_wave" rail
+  // says `ended` (the engine's timer does it on the tick after the transport leaves record).
+  if (type === "transport") mockRecWaveStopEdge();
+}
+
+// ── The "rec_wave" rail: the take being recorded, drawn as it grows ──────────
+// The engine reads Tracktion's recording thumbnail and sends 40 ms (min, max) bins, each
+// once (src/moshops/MoshOps.RecWave.cpp). The mock has no audio, so it invents the bins,
+// but keeps the rail's contract exactly: one take per recording lane, a `key` that changes
+// with every new take (Keep and Again restart inside one command, with no `ended` between),
+// the recording `file` that the landed clip then carries as its `sourceFile`, an announcing
+// frame before the first bin, and one `ended` when the transport leaves record.
+const MOCK_REC_SEC_PER_BIN = 0.04;
+interface MockRecTake { key: string; file: string; startSec: number; sent: number }
+const mockRecTakes = new Map<string, MockRecTake>();
+let mockRecSeq = 0;
+let mockRecRolling = false;
+/** The playback tick's last reading of loopCountingIn(), for its falling edge. */
+let mockLoopWasCountingIn = false;
+
+/** The lanes a take is being recorded onto right now: the Takes lane for a loop pass,
+ *  otherwise every armed audio track (the same lanes finalizeMockRecording lands on). */
+function mockRecordingLanes(): Track[] {
+  if (!snapshot.transport.recording) return [];
+  if (mockLoop.current) {
+    const takes = loopTakesTrack();
+    return takes ? [takes] : [];
+  }
+  return snapshot.tracks.filter((track) => track.armed && !track.isInstrument);
+}
+
+function emitRecWave(): void {
+  if (!snapshot.transport.recording) return;
+  mockRecRolling = true;
+  const lanes = mockRecordingLanes();
+  const pos = snapshot.transport.position;
+  for (const id of [...mockRecTakes.keys()])
+    if (!lanes.some((lane) => lane.id === id)) mockRecTakes.delete(id);
+  const takes: Record<string, unknown>[] = [];
+  for (const lane of lanes) {
+    let take = mockRecTakes.get(lane.id);
+    const announce = !take;
+    if (!take) {
+      const n = ++mockRecSeq;
+      take = { key: String(n), file: `/mock/rec-${n}.wav`, startSec: pos, sent: 0 };
+      mockRecTakes.set(lane.id, take);
+    }
+    const complete = Math.max(0, Math.floor((pos - take.startSec) / MOCK_REC_SEC_PER_BIN + 1e-9));
+    if (complete <= take.sent && !announce) continue;
+    const bins: [number, number][] = [];
+    for (let i = take.sent; i < complete; i++) {
+      const t = take.startSec + i * MOCK_REC_SEC_PER_BIN;
+      const a = 0.12 + 0.6 * Math.abs(Math.sin(t * 5.1)) * Math.abs(Math.sin(t * 1.3 + 0.4));
+      bins.push([-a, a * 0.9]);
+    }
+    // A loop pass that was started with a count-in rolls from before its entry: the take's
+    // file starts at the pre-roll, the take itself at the entry (the engine's punchInSec).
+    const punchInSec = mockLoop.current ? Math.max(take.startSec, loopQnToSeconds(mockLoop.current.entryQn)) : take.startSec;
+    takes.push({ trackId: lane.id, key: take.key, file: take.file, startSec: take.startSec,
+      punchInSec, secPerBin: MOCK_REC_SEC_PER_BIN, from: take.sent, bins });
+    take.sent = Math.max(take.sent, complete);
+  }
+  if (takes.length > 0) emit("rec_wave", { takes });
+}
+
+function mockRecWaveStopEdge(): void {
+  if (snapshot.transport.recording || !mockRecRolling) return;
+  mockRecRolling = false;
+  mockRecTakes.clear();
+  emit("rec_wave", { takes: [], ended: true });
 }
 export function mockOnEvent(eventId: string, fn: Listener): () => void {
   let set = listeners.get(eventId);
@@ -974,6 +1088,15 @@ function startPlayback() {
     snapshot.transport = { ...t, position: pos };
     emit("transport", snapshot.transport);
 
+    // The loop's count-in ends at the downbeat with no command to say so: the engine's timer
+    // says it (a "loop" event and a snapshot refresh, MoshOps::timerCallback), or the
+    // desktop's Keep / Again -- dark during the count-in -- would stay dark for the take.
+    {
+      const counting = loopCountingIn();
+      if (mockLoopWasCountingIn && !counting) { emit("loop", mockLoopState()); invalidate(); }
+      mockLoopWasCountingIn = counting;
+    }
+
     // Fake master spectrum (8 bands, low→high) so Moshi reacts in browser dev where
     // there's no real audio. Animated off the playhead; a sharp ~2Hz flux pulse stands
     // in for onsets, low end tilted louder like real music.
@@ -1018,6 +1141,7 @@ function startPlayback() {
     emitMuteAutomation();
     emitTuner(true);
     emitPluginMeters(trackFrames.map(({ track, gain }) => ({ track, inDb: toDb(gain) })), pos);
+    emitRecWave();
   }, 1000 / 30);
 }
 
@@ -1895,6 +2019,9 @@ function finalizeMockRecording(discardRecordings: boolean): MockRecordingStop {
   // Space, a bare stop_recording -- exactly as MoshOps::cmdStopRecording does since
   // 2026-09-23. Otherwise it would land here as an anonymous take the Booth never lists.
   const boothPass = mockLoop.current !== null;
+  // Each lane's recording file, read before the stop clears the rail: the clip that lands
+  // plays that file, which is how the UI hands the live picture to it.
+  const recFiles = new Map([...mockRecTakes].map(([trackId, take]) => [trackId, take.file]));
   if (boothPass && !discardRecordings) {
     const landed = loopFinalizeCapture();
     stopPlayback();
@@ -1941,6 +2068,7 @@ function finalizeMockRecording(discardRecordings: boolean): MockRecordingStop {
       landed.push({ id: existing.id });
     } else {
       const clip = waveClip("take", Math.max(0, snapshot.transport.position - 2), 2);
+      clip.sourceFile = recFiles.get(track.id) ?? clip.sourceFile;
       clip.takes = [{ index: 0, id: nextTakeId(), description: "Take 1", isCurrent: true }];
       clip.numTakes = 1;
       clip.currentTakeIndex = 0;
@@ -2220,6 +2348,8 @@ function syncLoopSnapshot(): void {
     inputDevice: dead ? "" : mockAudioSel.inputDevice,
     sampleRate: SR,
     bufferSize: snapshot.session?.bufferSize ?? 512,
+    outputRoute: mockOutputRouteFor(dead ? "" : mockAudioSel.outputDevice),
+    ...(mockIntendedOutput ? { intendedOutputDevice: mockIntendedOutput } : {}),
   };
 }
 
@@ -2245,6 +2375,10 @@ function loopFinalizeCapture(): MockLoopClip | null {
   const takes = loopTakesTrack();
   if (!current || !takes) return null;
   const clip = loopClip(waveClip(`pass-${current.order}`, loopQnToSeconds(current.entryQn), loopQnToSeconds(4)));
+  // The pass plays the file it was recorded into; the lane's next take is a new one (a
+  // Keep / Again restart follows in the same command, with no `ended` in between).
+  const rec = mockRecTakes.get(takes.id);
+  if (rec) { clip.sourceFile = rec.file; mockRecTakes.delete(takes.id); }
   clip.moshLoopPassId = current.passId;
   clip.moshLoopOrder = current.order;
   clip.moshLoopEntryQn = current.entryQn;
@@ -2263,18 +2397,117 @@ function loopFinalizeCapture(): MockLoopClip | null {
   return clip;
 }
 
-/** Mint the next pass and roll. Mirrors the engine's loopStartCapture: the transport is
- *  recording AND playing, parked at the listening cursor. */
-function loopStartCapture(startQn: number): void {
+/** What a loop start did (MoshOps.Loop.cpp's LoopClaim plus whether it rolled). */
+interface MockLoopStart {
+  applied: boolean;
+  reason?: string;
+  recordTarget?: { trackId: string; deviceID: string };
+  disarmed?: string[];
+}
+
+/** The result fields a loop start adds: `recordTarget` only while rolling, `disarmed` only
+ *  when the claim took an arm off (the engine's loopStampClaim). */
+const loopStartFields = (start: MockLoopStart): Record<string, unknown> => ({
+  ...(start.applied && start.recordTarget ? { recordTarget: start.recordTarget } : {}),
+  ...(start.disarmed && start.disarmed.length > 0 ? { disarmed: start.disarmed } : {}),
+});
+
+/** The wave input `track` records from when it is armed: its own live choice, else the
+ *  first enabled input (cmdArmTrack's order). Empty when there is none. */
+function mockArmDevice(track: Track): string {
+  const live = MOCK_NO_INPUT ? [] : MOCK_WAVE_INPUTS.filter((input) => input.enabled).map((input) => input.deviceID);
+  const own = track.input?.kind !== "midi" ? track.input?.deviceID : undefined;
+  return own && live.includes(own) ? own : live[0] ?? "";
+}
+
+/** One input feeds one track (the engine's setTarget with move = true): when `deviceID`
+ *  lands on `track`, every other track that chose the same device is no longer fed by it,
+ *  so its `input.applied` goes false -- except the vocal loop's partner lane, whose choice
+ *  is applied THROUGH the lane that records (MoshOps.cpp, the snapshot's `applied`). */
+function mockInputMovedTo(track: Track, deviceID: string): void {
+  if (!deviceID) return;
+  const lead = loopLeadTrack(), takes = loopTakesTrack();
+  const partnerId = lead && takes && lead.id !== takes.id
+    ? (track.id === lead.id ? takes.id : track.id === takes.id ? lead.id : "") : "";
+  for (const other of snapshot.tracks) {
+    if (!other.input || other.input.kind === "midi" || other.input.deviceID !== deviceID) continue;
+    other.input = { ...other.input, applied: other.id === track.id || other.id === partnerId };
+  }
+}
+
+/** The tracks one microphone's monitor mode is shared by: every track that chose the same
+ *  wave input, and the vocal loop's two lanes (one voice, one microphone -- the engine moves
+ *  it between them, so a mode set through either is the mode of both). */
+function mockMonitorGroup(track: Track): Track[] {
+  const group = new Set<Track>([track]);
+  const lead = loopLeadTrack(), takes = loopTakesTrack();
+  if (lead && takes && lead.id !== takes.id && (track.id === lead.id || track.id === takes.id)) { group.add(lead); group.add(takes); }
+  for (const member of [...group]) {
+    const deviceID = member.input?.kind !== "midi" ? member.input?.deviceID : undefined;
+    if (!deviceID) continue;
+    for (const other of snapshot.tracks)
+      if (other.input?.kind !== "midi" && other.input?.deviceID === deviceID) group.add(other);
+  }
+  return [...group];
+}
+
+/** Mirrors MoshOps::loopClaimRecordTarget (planned by src/moshops/LoopRecordTarget.h): the
+ *  Takes lane becomes the SOLE wave record target. Every other armed audio lane is disarmed
+ *  (instrument tracks keep their keyboard), Takes is armed, and the input is the first of:
+ *  Takes' own choice, the Lead's, the first enabled wave input. A stored choice that is not
+ *  a live wave input counts as no choice. Nothing changes when there is no usable input. */
+function loopClaimRecordTarget(): MockLoopStart {
+  const takes = loopTakesTrack();
+  if (!takes) return { applied: false, reason: "Pick a track on the Mac first" };
+  const outcome = mockArmOutcome();
+  if ("error" in outcome) return { applied: false, reason: outcome.error };
+  const live = MOCK_NO_INPUT ? [] : MOCK_WAVE_INPUTS.filter((input) => input.enabled).map((input) => input.deviceID);
+  const present = (deviceID: string | undefined): deviceID is string => !!deviceID && live.includes(deviceID);
+  const deviceID = [takes.input?.deviceID, loopLeadTrack()?.input?.deviceID].find(present) ?? live[0];
+  if (!deviceID)
+    return { applied: false, reason: "The Takes lane has no usable input — pick one in the track's In menu" };
+  const disarmed: string[] = [];
+  for (const track of snapshot.tracks) {
+    if (track.id === takes.id || !track.armed || track.isInstrument) continue;
+    track.armed = false;
+    disarmed.push(track.id);
+  }
+  takes.armed = true;
+  mockInputMovedTo(takes, deviceID);
+  return { applied: true, recordTarget: { trackId: takes.id, deviceID }, disarmed };
+}
+
+/** Claim the Takes lane, then mint the next pass and roll. Mirrors the engine's
+ *  loopStartCapture: the transport is recording AND playing, parked at the listening cursor;
+ *  a start that cannot roll mints no pass and says why. */
+function loopStartCapture(startQn: number, bypassCountIn = false): MockLoopStart {
+  const claim = loopClaimRecordTarget();
+  if (!claim.applied) {
+    invalidate();
+    return claim;
+  }
   mockLoop.passCounter += 1;
   mockLoop.current = { passId: `mock-pass-${mockLoop.passCounter}`, entryQn: startQn, order: mockLoop.passCounter };
   mockLoop.entryQn = startQn;
   mockLoop.auditionedId = null;
-  snapshot.transport = { ...snapshot.transport, recording: true, playing: true, position: loopQnToSeconds(startQn) };
+  // The count-in (set_count_in): the transport rolls from that many bars BEFORE the entry,
+  // recording, and the take begins at the entry -- loop_state reads "count_in" until then.
+  // Keep and Again bypass it (the singer never stopped). The mock's timeline starts at 0,
+  // so an entry at the very top has no room for a pre-roll and starts at once.
+  const countInBars = bypassCountIn ? 0 : snapshot.session.countInBars ?? 0;
+  const rollFromQn = Math.max(0, startQn - countInBars * loopQnPerBar());
+  snapshot.transport = { ...snapshot.transport, recording: true, playing: true, position: loopQnToSeconds(rollFromQn) };
   startPlayback();
   emit("transport", snapshot.transport);
+  emitRecWave();   // announce the take at once, as the engine's next tick does
   invalidate();
+  return claim;
 }
+
+/** recording::loopInCountIn — the playhead is still before the pass's entry. */
+const loopCountingIn = (): boolean =>
+  snapshot.transport.recording && mockLoop.current !== null
+  && snapshot.transport.position < loopQnToSeconds(mockLoop.current.entryQn);
 
 function loopStartPlayback(startQn: number): void {
   snapshot.transport = { ...snapshot.transport, recording: false, playing: true, position: loopQnToSeconds(startQn) };
@@ -2455,6 +2688,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         startPlayback();
         if (posArg != null) snapshot.transport = { ...snapshot.transport, position: posArg };
         emit("transport", snapshot.transport);
+        emitRecWave();
         return ok(command, snapshot.transport);
       }
       if (action === "toggle" || action === "stop" || action === "continue") {
@@ -2480,6 +2714,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         snapshot.transport = { ...t, recording: !t.recording, playing: true };
         startPlayback();
         emit("transport", snapshot.transport);
+        emitRecWave();
         return ok(command, snapshot.transport);
       }
       // direct field sets: position / loop
@@ -3866,7 +4101,10 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         if (!outcome.applied)
           return ok(command, { trackId: t.id, armed: true, applied: false, reason: outcome.reason });
       }
-      t.armed = Boolean(args.armed); invalidate();
+      t.armed = Boolean(args.armed);
+      // Arming puts the track's input on it, taking it from any other track that had it.
+      if (t.armed && !t.isInstrument) mockInputMovedTo(t, mockArmDevice(t));
+      invalidate();
       return ok(command, { trackId: t.id, armed: t.armed, applied: true });
     }
     case "set_input_monitor": {
@@ -3878,8 +4116,13 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // recording would cut a Booth pass short from underneath BoothView's Hear-myself
       // toggle. Defer instead -- remember it, apply it once the take actually ends
       // (finalizeMockRecording), same as native's pendingMonitorModes_.
+      // Monitoring belongs to the input DEVICE (native: InputDevice::setMonitorMode), so
+      // every track whose chosen wave input is the same device moves with this one, and so
+      // do the vocal loop's two lanes (mockMonitorGroup). Any other track with no chosen
+      // input stands alone here: the mock has no default device model.
+      const sameDevice = mockMonitorGroup(t);
       if (snapshot.transport.recording && resolved !== t.monitor) {
-        mockPendingMonitor.set(t.id, resolved);
+        for (const o of sameDevice) mockPendingMonitor.set(o.id, resolved);
         invalidate();
         return ok(command, {
           trackId: t.id, mode: resolved, applied: false, deferred: true,
@@ -3888,8 +4131,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       }
       // The latest request wins: an immediate apply cancels any change deferred earlier for
       // this track (review of PR #739), same as native's pendingMonitorModes_.remove.
-      mockPendingMonitor.delete(t.id);
-      t.monitor = resolved;
+      for (const o of sameDevice) { mockPendingMonitor.delete(o.id); o.monitor = resolved; }
       invalidate();
       // Mirrors the NATIVE result shape (MoshOps.cpp cmdSetInputMonitor): {trackId, mode,
       // applied, reason?} — not the {monitor} this used to return before anything called
@@ -4342,11 +4584,16 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         if (!setup.ok) return setup;
       }
       if (snapshot.transport.recording) return err(command, "Already recording — Stop first");
-      loopStartCapture(mockLoop.listeningQn);
+      const start = loopStartCapture(mockLoop.listeningQn);
+      // The engine's contract for a start that did not roll: ok, applied:false, a reason,
+      // and no pass named (MoshOps.Loop.cpp).
+      if (!start.applied)
+        return loopResult(command, args, `Not recording: ${start.reason}`,
+          { currentId: null, entryQn: mockLoop.listeningQn, reason: start.reason, ...loopStartFields(start) }, false);
       // currentId + entryQn: the engine's loop_record data shape (MoshOps.Loop.cpp).
       return loopResult(command, args, `Rolling from bar ${loopQnToBar(mockLoop.listeningQn).toFixed(1)}`,
         { passId: mockLoop.current?.passId ?? null, currentId: mockLoop.current?.passId ?? null,
-          entryQn: mockLoop.listeningQn });
+          entryQn: mockLoop.listeningQn, ...loopStartFields(start) });
     }
     case "loop_keep":
     case "loop_again": {
@@ -4359,6 +4606,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (recording) {
         if (requested && requested !== currentId)
           return err(command, "finish this pass first — only the current recording can be kept while rolling");
+        // Inside the count-in there is no take yet: refused, the transport untouched
+        // (recording::loopCountInRefusal; the phone gates the same moment as `busy`).
+        if (loopCountingIn()) return err(command, "Still counting in — wait for the downbeat");
       } else {
         const resolved = requested || mockLoop.lastId || "";
         if (!resolved || !loopFind(resolved))
@@ -4389,19 +4639,23 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       }
       mockLoop.lastId = targetId;
       mockLoop.reviewId = targetId;
-      // …and roll straight into the next pass. `applied` is the CLIP EDIT, which has
+      // …and roll straight into the next pass (no count-in: bypassCountIn). `applied` is the CLIP EDIT, which has
       // already committed by here; whether the loop could roll again is the separate,
-      // secondary `restarted` (MoshOps.Loop.cpp). The mock's transport always rolls.
-      loopStartCapture(mockLoop.listeningQn);
+      // secondary `restarted` (MoshOps.Loop.cpp), with its reason folded into `detail`.
+      const start = loopStartCapture(mockLoop.listeningQn, true);
+      const restart = { restarted: start.applied, ...(start.applied ? {} : { reason: start.reason }),
+        ...loopStartFields(start) };
       const label = mockLoopState().contributions.find((part) => part.id === targetId)?.label ?? "that part";
       const bar = loopQnToBar(mockLoop.listeningQn).toFixed(1);
-      return loopResult(command, args,
-        keeping ? `Kept ${label}; recording from bar ${bar}` : `Redoing ${label} from bar ${bar}`,
+      const detail = start.applied
+        ? (keeping ? `Kept ${label}; recording from bar ${bar}` : `Redoing ${label} from bar ${bar}`)
+        : `${keeping ? "Kept" : "Rejected"} ${label}; recording did not restart: ${start.reason}`;
+      return loopResult(command, args, detail,
         keeping
           ? { keptId: targetId, clipId: found.clip.id, listeningQn: mockLoop.listeningQn,
-              currentId: mockLoop.current?.passId ?? null, restarted: true }
+              currentId: mockLoop.current?.passId ?? null, ...restart }
           : { rejectedId: targetId, listeningQn: mockLoop.listeningQn,
-              currentId: mockLoop.current?.passId ?? null, restarted: true });
+              currentId: mockLoop.current?.passId ?? null, ...restart });
     }
     case "loop_hear": {
       if (!loopEngaged()) return err(command, "the loop is not set up — pick a Lead track first");
@@ -4829,7 +5083,12 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "set_audio_device": {
       // Machine preference (undoable:false on the backend) — reflect into the mock
       // selection so the next list_audio_devices shows the new device.
-      if (typeof args.outputDevice === "string") mockAudioSel.outputDevice = args.outputDevice;
+      const routeBefore = mockRouteNow();
+      // A device picked by hand is the new INTENDED output (MoshOps::rememberIntendedOutput).
+      if (typeof args.outputDevice === "string") {
+        mockAudioSel.outputDevice = args.outputDevice;
+        mockIntendedOutput = args.outputDevice;
+      }
       if (typeof args.inputDevice === "string") mockAudioSel.inputDevice = args.inputDevice;
       if (typeof args.type === "string") mockAudioSel.type = args.type;
       // DEGRADED-recovery mirror: a successful pick from the failed-open state IS
@@ -4840,6 +5099,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         snapshot.session.audioEnabled = true;
         invalidate();
       }
+      publishMockOutputRoute(routeBefore);
       return ok(command);
     }
     case "retry_audio_device": {
@@ -4850,23 +5110,50 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       return ok(command);
     }
     case "set_track_input": {
-      // RTG-001 — a routing preference (undoable:false). Stamp the track's input
-      // field so the picker reflects the choice. Empty deviceID clears the input.
+      // RTG-001 — a routing preference (undoable:false). Mirrors MoshOps::cmdSetTrackInput:
+      // validated before any write and refused while a take rolls; on the vocal loop's
+      // Lead / Takes pair the choice is written on BOTH lanes and applied to the one that
+      // records (the Lead only when it is the armed lane, else Takes); `applied:false` + a
+      // reason when the device is not a live input. Empty deviceID clears (both lanes).
       const t = snapshot.tracks.find((tr) => tr.id === str(args.trackId));
       if (!t) return err(command, "no track");
+      if (!("deviceID" in args)) return err(command, "missing 'deviceID'");
       const deviceID = str(args.deviceID);
-      if (deviceID) {
-        // The chosen input may be a wave OR a MIDI device (CTL-001 instrument tracks) —
-        // both are the deviceID-keyed "explicitly-chosen input". Resolve its name from
-        // whichever enumeration owns it so the picker reflects a readable label.
-        const dev = MOCK_WAVE_INPUTS.find((w) => w.deviceID === deviceID)
-          ?? MOCK_MIDI_INPUTS.find((m) => m.deviceID === deviceID);
-        t.input = { deviceID, name: dev?.name };
-      } else {
-        delete t.input;
+      if (snapshot.transport.recording) return err(command, "Stop recording before changing the input");
+      // The chosen input may be a wave OR a MIDI device (CTL-001 instrument tracks) —
+      // both are the deviceID-keyed "explicitly-chosen input".
+      const wave = MOCK_WAVE_INPUTS.find((w) => w.deviceID === deviceID);
+      const midi = wave ? undefined : MOCK_MIDI_INPUTS.find((m) => m.deviceID === deviceID);
+      const lead = loopLeadTrack();
+      const takes = loopTakesTrack();
+      // planTrackInputPair (src/moshops/LoopRecordTarget.h): a controller is never mirrored.
+      const paired = !midi && !!lead && !!takes && lead.id !== takes.id && (t.id === lead.id || t.id === takes.id);
+      const partner = paired ? (t.id === lead!.id ? takes! : lead!) : null;
+      const effective = paired ? (lead!.armed && !takes!.armed ? lead! : takes!) : t;
+      const lanes = partner ? [t, partner] : [t];
+      if (!deviceID) {
+        for (const lane of lanes) delete lane.input;
+        invalidate();
+        return ok(command, { trackId: t.id, deviceID: "", cleared: true, ...(partner ? { mirroredTo: partner.id } : {}) });
       }
+      const dev = wave ?? midi;
+      const live = !MOCK_NO_INPUT && !!dev && dev.enabled !== false;
+      const kind = wave ? "wave" as const : midi ? "midi" as const : undefined;
+      for (const lane of lanes)
+        lane.input = { deviceID, ...(dev ? { name: dev.name } : {}), ...(kind ? { kind } : {}), applied: live };
+      if (live && wave) mockInputMovedTo(effective, deviceID);
       invalidate();
-      return ok(command);
+      return ok(command, {
+        trackId: t.id, deviceID, ...(kind ? { kind } : {}),
+        applied: live, appliedTo: effective.id,
+        ...(partner ? { mirroredTo: partner.id } : {}),
+        // The mock's monitor mode is per track, so it never needs carrying; the engine's is
+        // per device and is copied to the new one.
+        ...(live && wave ? { monitor: effective.monitor ?? "automatic" } : {}),
+        ...(live ? {} : {
+          reason: MOCK_NO_INPUT || !dev ? "that input is not connected" : "that input is switched off",
+        }),
+      });
     }
     case "set_project_settings": return ok(command);
     case "save_as": {
@@ -6676,10 +6963,13 @@ export function __resetMockForTests(): void {
   cmdLog.length = 0;
   mockLoop = freshLoopModel();
   mockLoopActionSeq = 0;
+  mockRecTakes.clear(); mockRecSeq = 0; mockRecRolling = false;
   mockPendingMonitor.clear();   // 2026-09-24 finding c — stale against a session now gone
   mockRemoteReset();
   mockClipTempo.clear();
   mockMicPermission = seedMicPermission();
+  Object.assign(mockAudioSel, seedAudioSel());
+  mockIntendedOutput = "";
 }
 
 // Test-only: inject a synthetic "mosh_event" of the given type/payload straight

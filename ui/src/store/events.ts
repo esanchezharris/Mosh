@@ -17,7 +17,7 @@ import { isTrackPatch, applyTrackPatch } from "../snapshotPatch";
 import { pruneOfflineLocks, type PeerInfo, type PeerPresence } from "../multiplayer/sync";
 // Type-only imports from the store module (erased at compile time — no runtime cycle).
 import type { State, Spectrum } from "../store";
-import type { TunerReading, PluginMeterReading } from "../types";
+import type { TunerReading, PluginMeterReading, LiveTakeWave, Snapshot, AudioRouteEvent } from "../types";
 import { pluginKey, tunerKey } from "../ui/tuner";
 
 type Set = StoreApi<State>["setState"];
@@ -28,9 +28,42 @@ export function onSnapshotInvalidated(ev: MoshEvent, set: Set, get: Get): void {
   if (isTrackPatch(ev.payload)) {
     const snap = get().snapshot;
     const patched = snap ? applyTrackPatch(snap, ev.payload) : null;
-    if (patched) { set({ snapshot: patched }); return; }
+    if (patched) { set({ snapshot: patched, ...(adoptLiveTakes(patched, get()) ?? {}) }); return; }
   }
   void get().refresh();   // full invalidation (or a scoped target not in the snapshot → resync)
+}
+
+/** A well-formed "audio_route" payload, or null. */
+export function audioRouteOf(payload: unknown): AudioRouteEvent | null {
+  const p = payload as Partial<AudioRouteEvent> | null | undefined;
+  if (!p || typeof p.outputDevice !== "string") return null;
+  if (p.outputRoute !== "speakers" && p.outputRoute !== "headphones" && p.outputRoute !== "unknown") return null;
+  return { outputRoute: p.outputRoute, outputDevice: p.outputDevice };
+}
+
+/** `snapshot` with the route event's two fields written over its audio block. */
+export function withAudioRoute(snapshot: Snapshot, route: AudioRouteEvent): Snapshot {
+  if (!snapshot.audio) return snapshot;
+  if (snapshot.audio.outputRoute === route.outputRoute && snapshot.audio.outputDevice === route.outputDevice) return snapshot;
+  return { ...snapshot, audio: { ...snapshot.audio, ...route } };
+}
+
+export function onAudioRoute(ev: MoshEvent, set: Set, get: Get): void {
+  // Headphones pulled or plugged back in. The event comes WITHOUT a snapshot_invalidated,
+  // and the speaker guard must not wait a round trip while a live mic plays into speakers:
+  // the payload is written into the snapshot right here (so the guard and every "plug in
+  // headphones" line react at once), then ONE refresh brings the rest (the input the
+  // fallback closed, intendedOutputDevice). `audioRouteSeq` lets a refresh that was already
+  // in flight keep these two fields instead of putting the old output back.
+  const route = audioRouteOf(ev.payload);
+  if (route) {
+    set((s) => ({
+      audioRoute: route,
+      audioRouteSeq: s.audioRouteSeq + 1,
+      ...(s.snapshot ? { snapshot: withAudioRoute(s.snapshot, route) } : {}),
+    }));
+  }
+  void get().refresh();
 }
 
 export function onTransport(ev: MoshEvent, set: Set): void {
@@ -94,6 +127,119 @@ export function onPluginMeters(ev: MoshEvent, set: Set): void {
     pluginMeters[pluginKey(m.trackId, m.index)] = m as PluginMeterReading;
   }
   set({ pluginMeters });
+}
+
+/** How many finished takes wait for their clip at once. A take that never lands (a
+ *  discarded recording) is pushed out by newer ones instead of being kept for ever. */
+export const REC_WAVE_DONE_CAP = 8;
+
+/** How many columns a finished take's picture is handed to its clip with. */
+const HANDOFF_COLUMNS = 800;
+
+const finite = (v: unknown, fallback: number): number => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+
+/** Min/max-pool `bins` down to at most `columns` pairs. Each column covers a whole run of
+ *  bins, so a peak is never dropped, only merged with its neighbours. */
+export function poolBins(bins: readonly (readonly [number, number])[], columns: number): [number, number][] {
+  const max = Math.max(1, Math.floor(columns));
+  if (bins.length <= max) return bins.map(([lo, hi]) => [lo, hi]);
+  const out: [number, number][] = [];
+  for (let c = 0; c < max; c++) {
+    const from = Math.floor((c * bins.length) / max);
+    const to = Math.max(from + 1, Math.floor(((c + 1) * bins.length) / max));
+    let lo = 0, hi = 0;
+    for (let i = from; i < to; i++) { lo = Math.min(lo, bins[i][0]); hi = Math.max(hi, bins[i][1]); }
+    out.push([lo, hi]);
+  }
+  return out;
+}
+
+/** The bins of a take that are part of the take: nothing before the punch-in. */
+export function binsFromPunchIn(take: Pick<LiveTakeWave, "bins" | "startSec" | "punchInSec" | "secPerBin">): [number, number][] {
+  const skip = take.secPerBin > 0 ? Math.max(0, Math.ceil((take.punchInSec - take.startSec) / take.secPerBin - 1e-6)) : 0;
+  return skip > 0 ? take.bins.slice(skip) : take.bins;
+}
+
+export function onRecWave(ev: MoshEvent, set: Set): void {
+  // The take being recorded, growing. Each frame carries only NEW bins for each lane
+  // (`from` is where they go), so this rail accumulates, unlike the meters. A new `key` on
+  // a lane is a new take: Keep and Again finalize one take and start the next inside one
+  // command, so there is no `ended` between them and the key is the only sign. A take that
+  // stops growing (new key, or `ended`) is not thrown away: it waits in recWaveDone for its
+  // clip, and adoptLiveTakes gives the clip its picture.
+  const p = ev.payload as { takes?: Partial<LiveTakeWave & { from: number }>[]; ended?: boolean } | undefined;
+  set((s) => {
+    const recWave = { ...s.recWave };
+    let done = s.recWaveDone;
+    const retire = (take: LiveTakeWave) => {
+      if (take.file && take.bins.length > 0) done = [...done, take].slice(-REC_WAVE_DONE_CAP);
+    };
+    for (const t of p?.takes ?? []) {
+      if (!t || typeof t.trackId !== "string" || !t.trackId || typeof t.key !== "string" || !t.key) continue;
+      const prev = recWave[t.trackId];
+      const same = !!prev && prev.key === t.key;
+      if (prev && !same) retire(prev);
+      const have = same ? prev.bins : [];
+      const from = Math.max(0, Math.floor(finite(t.from, have.length)));
+      const incoming: [number, number][] = [];
+      for (const b of Array.isArray(t.bins) ? t.bins : []) {
+        const lo = finite((b as unknown[] | undefined)?.[0], 0), hi = finite((b as unknown[] | undefined)?.[1], 0);
+        incoming.push([Math.min(lo, hi), Math.max(lo, hi)]);
+      }
+      // A frame that was missed leaves a hole: it is drawn as silence, never closed up, so
+      // every later bin stays at its own time. A frame that overlaps replaces what it covers.
+      const secPerBin = finite(t.secPerBin, same ? prev.secPerBin : 0.04);
+      const kept = from < have.length ? have.slice(0, from) : have;
+      const gap: [number, number][] = Array.from({ length: from - kept.length }, () => [0, 0]);
+      recWave[t.trackId] = {
+        trackId: t.trackId,
+        key: t.key,
+        file: typeof t.file === "string" ? t.file : (same ? prev.file : ""),
+        startSec: finite(t.startSec, same ? prev.startSec : 0),
+        punchInSec: finite(t.punchInSec, same ? prev.punchInSec : finite(t.startSec, 0)),
+        secPerBin: secPerBin > 0 ? secPerBin : 0.04,
+        bins: gap.length === 0 && incoming.length === 0 && same ? have : [...kept, ...gap, ...incoming],
+      };
+    }
+    if (p?.ended) {
+      for (const take of Object.values(recWave)) retire(take);
+      return { recWave: {}, recWaveDone: done };
+    }
+    return { recWave, recWaveDone: done };
+  });
+}
+
+/** Hand a recorded take's picture to the clip it became. The clip is found by source file
+ *  (the engine records straight into the file the clip plays), so it does not matter which
+ *  track the clip is on: Keep lands it on the Lead. Works in both orders: a take that
+ *  already stopped growing waits in recWaveDone; a take whose clip shows up in a snapshot
+ *  BEFORE its `ended` / next key arrives is still in recWave, and its clip existing means it
+ *  is over. The peaks are seeded WITHOUT their source key, so ensurePeaks still fetches the
+ *  real ones and replaces these. Returns the state to set, or null when nothing matched. */
+export function adoptLiveTakes(
+  snapshot: Pick<Snapshot, "tracks">,
+  s: Pick<State, "recWave" | "recWaveDone" | "peaks" | "peaksSourceKey">,
+): Pick<State, "recWave" | "recWaveDone" | "peaks"> | null {
+  const waiting = new Map<string, LiveTakeWave>();
+  for (const take of s.recWaveDone) if (take.file) waiting.set(take.file, take);
+  for (const take of Object.values(s.recWave)) if (take.file && take.bins.length > 0) waiting.set(take.file, take);
+  if (waiting.size === 0) return null;
+  const adopted = new Set<string>();
+  const peaks = { ...s.peaks };
+  for (const track of snapshot.tracks) for (const clip of track.clips) {
+    if (clip.type !== "wave" || !clip.sourceFile) continue;
+    const take = waiting.get(clip.sourceFile);
+    if (!take) continue;
+    adopted.add(clip.sourceFile);
+    // Real peaks for this very file are already here: nothing to seed.
+    if (peaks[clip.id] && s.peaksSourceKey[clip.id] === clip.sourceFile) continue;
+    const bins = binsFromPunchIn(take);
+    if (bins.length > 0) peaks[clip.id] = poolBins(bins, HANDOFF_COLUMNS);
+  }
+  if (adopted.size === 0) return null;
+  const recWave: Record<string, LiveTakeWave> = {};
+  for (const [trackId, take] of Object.entries(s.recWave)) if (!adopted.has(take.file)) recWave[trackId] = take;
+  return { recWave, recWaveDone: s.recWaveDone.filter((take) => !adopted.has(take.file)), peaks };
 }
 
 export function onSpectrum(ev: MoshEvent, set: Set): void {

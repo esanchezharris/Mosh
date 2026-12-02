@@ -79,6 +79,54 @@ export function currentTrackInput(track: Track): string {
   return track.input?.deviceID ?? "";
 }
 
+// ── the In choice that is stored but not live ───────────────────────────────
+// set_track_input answers `applied:false` + a reason when the choice could only be saved
+// (the device is absent, audio is off), and the snapshot carries the same fact as
+// `track.input.applied`. The Inspector's In menu and the Settings per-track picker both
+// say so with this one sentence, so a picker never shows an input as chosen while the
+// track is still being fed by something else, or by nothing.
+export type TrackInputNote = { trackId: string; deviceID: string; reason: string };
+
+/** What a set_track_input result says about a choice that did not go live, or null. */
+export function trackInputNote(
+  trackId: string, deviceID: string,
+  result: { ok: boolean; data?: unknown } | null | undefined,
+): TrackInputNote | null {
+  if (!result?.ok || !deviceID) return null;
+  const data = result.data as { applied?: boolean; reason?: string } | undefined;
+  if (!data || data.applied !== false) return null;
+  return { trackId, deviceID, reason: data.reason || "the input is not open" };
+}
+
+/** "Saved, not active yet: <reason>", or null when the track's choice is live (or it has
+ *  none). The engine's own reason wins while it still describes the current choice;
+ *  otherwise the reason is read off the input list. */
+export function trackInputHint(
+  track: Track, inputs: WaveInput[] | MidiInput[] | null, note?: TrackInputNote | null,
+): string | null {
+  const input = track.input;
+  if (!input || input.applied !== false) return null;
+  let reason: string;
+  if (note && note.trackId === track.id && note.deviceID === input.deviceID) reason = note.reason;
+  else {
+    const listed = inputs?.find((i) => i.deviceID === input.deviceID);
+    reason = inputs && !listed ? "that input is not connected"
+      : listed && !listed.enabled ? "that input is switched off"
+      : "it opens when the track is armed";
+  }
+  return `Saved, not active yet: ${reason}`;
+}
+
+/** The Takes lane a paired Lead records to (the vocal loop's pair), or null. */
+export function recordsToTrack(
+  track: Track, snapshot: { tracks: Track[]; loop?: { leadTrackId?: string; takesTrackId?: string } },
+): Track | null {
+  const loop = snapshot.loop;
+  if (!loop?.leadTrackId || !loop.takesTrackId || loop.leadTrackId !== track.id) return null;
+  if (loop.takesTrackId === track.id) return null;
+  return snapshot.tracks.find((t) => t.id === loop.takesTrackId) ?? null;
+}
+
 // The patch arg for set_audio_device. The command is patch-style (each property is
 // optional), so we only send the one field the user changed.
 export function audioDevicePatch(field: "output" | "input", value: string): Record<string, string> {

@@ -10,8 +10,10 @@
 #include <vector>
 #include "engine/MoshEngine.h"
 #include "audio/LatencyCalibrationSession.h"
+#include "audio/MacOutputRouteWatcher.h"
 #include "moshops/AgentTxn.h"
 #include "moshops/AgentRequest.h"
+#include "moshops/RecWave.h"
 #include "moshops/TransactionSafe.h"
 #include "plugins/hosting/PluginHost.h"
 #include "plugins/mixer/TrackMutePlugin.h"
@@ -91,6 +93,23 @@ public:
         timerCallback, which a headless run never pumps. One caller at a time: each call
         consumes the readings, including those of plugins it does not report. */
     juce::var pluginMeters();
+
+    /** The next frame of the "rec_wave" rail -- the waveform of each take being recorded
+        right now, as 40 ms (min, max) bins sent once each -- or void when there is nothing
+        to say. `{takes:[{trackId, key, file, startSec, punchInSec, secPerBin, from, bins}],
+        ended?}`; see MoshOps.RecWave.cpp. While nothing records it returns void and touches
+        nothing (it must not ask Tracktion for a recording thumbnail then: asking creates
+        one); the one exception is the tick after the transport leaves record, which
+        returns `{takes:[], ended:true}` once.
+
+        Public for the same reason as tunerReadings: the rail is emitted from
+        timerCallback, which a headless run never pumps. One caller at a time: each call
+        advances the per-lane cursors. */
+    juce::var recWaveFrame();
+
+    /** Selftest probe: the CoreAudio output-route watcher exists. It must not headless
+        (MoshOps.AudioRoute.cpp builds it only for a session that asked for audio). */
+    bool outputRouteWatcherActiveForTest() const noexcept { return outputRouteWatcher_ != nullptr; }
 
     /** The render-layer cache's source signature for a non-wave clip, exactly as
         render_layer folds it into the fingerprint: the clip's notes plus its track's
@@ -758,14 +777,34 @@ private:
     te::Clip* loopFindContribution (const juce::String& passId);
     te::AudioTrack* loopLeadTrack();
     te::AudioTrack* loopTakesTrack();
+    /** What a loop start did to the record targets: where the pass records (`trackId` is
+        the Takes lane, `deviceID` its wave input) and which tracks lost their wave arm to
+        make Takes the only one. `trackId` is empty when nothing was claimed. */
+    struct LoopClaim { juce::String trackId, deviceID; juce::StringArray disarmed; };
+    /** Makes the Takes lane the SOLE wave record target (recording::planLoopClaim): every
+        other wave arm comes off, Takes is targeted and armed on the planned input, and the
+        monitor mode follows a retarget. MIDI arms are left alone. A strict no-op -- no
+        writes, no log lines -- when Takes already is the sole target, which is what every
+        Keep / Again restart sees. Returns false with `reason` when Takes has no usable
+        input; nothing is changed in that case. */
+    bool loopClaimRecordTarget (LoopClaim& claim, juce::String& reason);
     /** Starts a capture at startQn. `bypassCountIn` is what makes Keep and Again feel
         continuous: the producer is already playing, so the pre-roll would be an
-        interruption. Returns false (with `reason` filled) when nothing could roll — no
-        audio device, no record-active input — and mints NO pass in that case. */
-    bool loopStartCapture (double startQn, bool bypassCountIn, juce::String& reason);
+        interruption. Claims the Takes lane first (loopClaimRecordTarget), then VERIFIES the
+        start: the transport is recording and the Takes input is recording. Returns false
+        (with `reason` filled) when nothing could roll — no audio device, no usable input,
+        a start that did not take — and mints NO pass in that case. */
+    bool loopStartCapture (double startQn, bool bypassCountIn, juce::String& reason, LoopClaim& claim);
+    /** Stamps a loop result with what the start did: data.recordTarget {trackId, deviceID}
+        when it is rolling, data.disarmed [trackId...] when the claim disarmed anything. */
+    void loopStampClaim (juce::DynamicObject& data, const LoopClaim& claim, bool rolling);
     /** Plays (never records) from startQn. Same graceful-false contract as above. */
     bool loopStartPlayback (double startQn, juce::String& reason);
-    struct LoopFinalized { bool landed = false; juce::String passId; juce::String clipId; juce::var stopResult; };
+    /** `strayTrackName`: a take landed, but on this track instead of Takes (landed stays
+        false). Unreachable while the claim holds; Keep / Again name it instead of saying
+        "Nothing was captured" (recording::loopLandingError). */
+    struct LoopFinalized { bool landed = false; juce::String passId; juce::String clipId; juce::var stopResult;
+                           juce::String strayTrackName; };
     /** Lands the current capture: a FRESH transaction, then the stop (stopRecordingAndLand
         with `stopArgs`, whose result is returned as stopResult), then identity on whatever
         landed and the "only the newest unkept take is audible" mute pass. */
@@ -825,7 +864,35 @@ private:
         replacement, same as loopCurrent_ above: it was tied to a recording in an Edit that
         is now gone. */
     juce::HashMap<juce::String, int> pendingMonitorModes_;
+    /** A set_input_monitor for a track NO input feeds yet (a reopened project before the
+        first arm; an output fallback that closed the input): track itemID -> the requested
+        MonitorMode, as int. Monitor mode belongs to the input DEVICE, and there is none to
+        write it on, so the request is kept and written the moment an input lands on the
+        track (arm_track, set_track_input, the loop's claim -- before anything rolls). Until
+        then the snapshot reports it as the track's monitor mode. Without this the speaker
+        guard's "off" was dropped with "no input device", and the next arm or loop start
+        opened a live microphone into the loudspeakers. Cleared on a project replacement. */
+    juce::HashMap<juce::String, int> queuedMonitorModes_;
+    /** The queued mode for `track` (or, on the vocal loop's pair, for its partner lane: one
+        microphone), if any. */
+    std::optional<int> queuedMonitorModeFor (te::AudioTrack& track);
+    /** Writes the queued mode for `track` onto `instance`'s device and forgets it. Deferred
+        like any other monitor change while a take rolls. A MIDI input has no monitoring. */
+    void applyQueuedMonitorMode (te::AudioTrack& track, te::InputDeviceInstance& instance);
+    /** Writes every queued mode whose track (or pair partner) has a wave input by now.
+        The three commands that put an input on a track apply their own; this catches an
+        input that arrived another way -- a playback context rebuilt from the Edit's saved,
+        still-armed destinations (Play or Record on a reopened project). Called after every
+        outermost command, before set_transport record rolls, and from the idle timer.
+        True when anything was written or deferred. */
+    bool flushQueuedMonitorModes();
+    /** The other lane of the vocal loop's Lead / Takes pair, or nullptr. */
+    te::AudioTrack* loopPairPartner (te::AudioTrack& track);
+    /** "blocked: locked by ..." when a multiplayer peer holds `track`'s lock, else empty.
+        For Unguarded commands that reach a track they were not named with. */
+    juce::String peerLockRefusal (te::Track* track);
     juce::String loopAuditionedId_;                              // the pass Review is soloing, if any
+    bool loopCountingInLastTick_ = false;                        // timerCallback: the count-in's falling edge
     /** Per-PROCESS identity: a reload or a relaunch means the phone's authority is stale
         even when the project id is unchanged. */
     juce::String loopHostEpoch_ { juce::Uuid().toString() };
@@ -1285,6 +1352,46 @@ private:
     // logging — callers log once under their own command name (one JSONL line / action).
     juce::String applyAudioDeviceSetup (const juce::var& args);
 
+    // ── Output route + the intended output (MoshOps.AudioRoute.cpp) ──────────────────
+    // Speakers or headphones, as "audio_route" {outputRoute, outputDevice} and
+    // snapshot.audio.outputRoute; and the output the user last chose by hand, put back at
+    // launch and when it reappears. Nothing here exists headless.
+    // The JUCE device manager broadcasts after it has rescanned and, if the open device
+    // went away, after it has fallen back -- which is when the setup's output name changed.
+    struct AudioDeviceChangeRelay final : private juce::ChangeListener
+    {
+        AudioDeviceChangeRelay (MoshOps& o, juce::AudioDeviceManager& m) : owner (o), manager (m) { manager.addChangeListener (this); }
+        ~AudioDeviceChangeRelay() override { manager.removeChangeListener (this); }
+        void changeListenerCallback (juce::ChangeBroadcaster*) override { owner.outputRouteChanged(); }
+        MoshOps& owner;
+        juce::AudioDeviceManager& manager;
+    };
+    struct IntendedOutput { juce::String type, output; };
+    /** Builds the watcher once this session has asked for audio. Idempotent. */
+    void ensureOutputRouteWatcher();
+    /** Before the engine's device manager goes: called from the destructor. */
+    void destroyOutputRouteWatcher();
+    /** The hardware or the open device changed (message thread): publish, then restore. */
+    void outputRouteChanged();
+    /** Re-reads the route; emits "audio_route" and returns true when it or the name moved. */
+    bool publishOutputRoute();
+    /** Re-opens the intended output when audio/OutputRoute.h planOutputRestore says so. */
+    void restoreIntendedOutputIfDue();
+    IntendedOutput intendedOutput();
+    /** An explicit set_audio_device {outputDevice}: the new intention ("" forgets it). */
+    void rememberIntendedOutput (const juce::String& type, const juce::String& output);
+
+    std::unique_ptr<audio::OutputRouteWatcher> outputRouteWatcher_;
+    std::unique_ptr<AudioDeviceChangeRelay>    audioDeviceChangeRelay_;
+    juce::String   outputRoute_ { "unknown" };   // what the last audio_route said
+    juce::String   outputRouteDevice_;
+    IntendedOutput intendedOutput_;
+    bool intendedOutputLoaded_ = false;
+    bool outputPinnedByEnvironment_ = false;
+    bool outputRestorePending_ = false;      // due, but a take or a command was in the way
+    bool outputRestoreFailed_ = false;       // tried since it appeared; not again until it reappears
+    bool restoringIntendedOutput_ = false;
+
     // ── Standalone audition (file preview): plays an arbitrary audio file through the
     //    device, independent of the Edit (no undo, no log). Wired to the device manager
     //    lazily on first audition; torn down in stopAudition()/the destructor. ──
@@ -1511,6 +1618,12 @@ private:
     bool        hadTunerReadings = false;
     // Did last tick's "plugin_meters" rail carry a reading? Same falling-edge rule.
     bool        hadPluginMeters = false;
+    // The "rec_wave" rail (MoshOps.RecWave.cpp): one cursor per recording lane, the key
+    // counter new takes draw from, and whether the last tick saw the transport recording
+    // (drives the single `ended` frame).
+    std::map<juce::String, recording::RecWaveCursor> recWaveCursors_;
+    int         recWaveNextKey_ = 0;
+    bool        recWaveRolling_ = false;
     // EditItemIDs (raw) of the metered plugins pluginMeters() saw on its previous call. A
     // plugin not in it (new, or back from an undone removal) has its reading consumed
     // and not reported, so data from before it left the chain can never surface.

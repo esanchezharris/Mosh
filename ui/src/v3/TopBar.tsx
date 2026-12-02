@@ -9,6 +9,7 @@ import { TRAINING_TRIGGER_ID, useV3 } from "./shellState";
 import { FileMenu } from "./FileMenu";
 import { useStartMemory } from "./startMemory";
 import { IconClick, IconCountIn, IconLoop } from "./icons";
+import { RecPill } from "./LiveTake";
 
 export function TopBar({ snapshot }: { snapshot: Snapshot }) {
   const exec = useStore((s) => s.exec);
@@ -24,6 +25,8 @@ export function TopBar({ snapshot }: { snapshot: Snapshot }) {
   const phonePaired = useStore((s) => !!s.remoteStatus?.pairing);
   const posture = useV3((s) => s.posture);
   const setPosture = useV3((s) => s.setPosture);
+  const quickRecordOpen = useV3((s) => s.quickRecordOpen) && posture === "studio";
+  const setQuickRecordOpen = useV3((s) => s.setQuickRecordOpen);
   const checklistOpen = useStartMemory((s) => s.open) && posture === "studio";
   const mpActive = useStore((s) => s.mp.active);
   const bbs = secondsToBBSMap(tempoMapFrom(snapshot.session), t.position);
@@ -46,6 +49,7 @@ export function TopBar({ snapshot }: { snapshot: Snapshot }) {
         <span className="time">{bbs}</span>
         <span className="bpm">{Math.round(snapshot.session.tempo ?? 120)}</span>
       </div>
+      <RecPill snapshot={snapshot} />
       <div className="row tools">
         <button type="button" className="ibtn" title="Loop" aria-label="Loop" aria-pressed={!!t.looping}
           onClick={() => void runAction("loop_toggle", { store: useStore.getState(), pickFiles, pickSaveFile })}>
@@ -65,6 +69,11 @@ export function TopBar({ snapshot }: { snapshot: Snapshot }) {
         {/* Snap, grid division and zoom live in the timeline corner (Arrangement.tsx) now. */}
       </div>
       <div className="spacer" />
+      {/* The strip lives in the workspace only (AppV3.tsx); it never switches views. */}
+      {posture === "studio" && <button type="button" className={`btn ghost${quickRecordOpen ? " on" : ""}`}
+        data-testid="v3-quick-record-trigger" aria-expanded={quickRecordOpen}
+        title="Big Record, Keep, Again, Review, Play all and Stop buttons above the Moshi bar"
+        onClick={() => setQuickRecordOpen(!quickRecordOpen)}>Quick record</button>}
       <button type="button" className={`btn ghost${checklistOpen ? " on" : ""}`} data-testid="v3-start-trigger"
         aria-pressed={checklistOpen} title="Getting started: your beat, your voice, your phone"
         onClick={() => {

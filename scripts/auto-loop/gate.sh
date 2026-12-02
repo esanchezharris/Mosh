@@ -296,6 +296,8 @@ runbook_advisory() {
   local changed rows=""
   changed="$(cd "$WT" && git diff --name-only "$BASE"...HEAD 2>/dev/null)" || return 0
   grep -qE "Record|Take|InputDevice|input_monitor|arm_track|count_in" <<< "$changed" && rows="$rows REC-mic,REC-latency,REC-monitor"
+  grep -qE "LoopRecordTarget|MoshOps\\.Loop|RecWave|rec_wave|LiveTake|QuickRecord|loopPolicy|MoshOps\\.Tracks" <<< "$changed" && rows="$rows REC-live-wave,REC-quick-strip,REC-in-pair,START-phone"
+  grep -qE "OutputRoute|AudioRoute|speakerGuard|SpeakerGuard" <<< "$changed" && rows="$rows START-speakers"
   grep -qE "fade|crossfade|Crossfade|Fade" <<< "$changed" && rows="$rows EAR-fades"
   grep -qiE "warp|stretch|autoTempo" <<< "$changed" && rows="$rows EAR-warp"
   grep -qE "export_stems|Stem|Renderer|export_audio" <<< "$changed" && rows="$rows EAR-stems"

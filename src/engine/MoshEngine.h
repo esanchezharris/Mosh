@@ -2,6 +2,7 @@
 
 #include <tracktion_engine/tracktion_engine.h>
 #include "engine/LatencyCalibrationRecord.h"
+#include "audio/OutputRoute.h"
 #include <optional>
 
 namespace mosh
@@ -79,6 +80,26 @@ public:
         Normal launch is output-only so macOS never asks for microphone access during
         playback, MIDI editing, or project browsing. Empty means success. */
     juce::String activateAudioInput (const juce::String& requestedInputName = {});
+
+    /** Would opening `outputName` as the output answer within the AUD-017 bound? Runs the
+        same child-process probe as the launch and the input open, on the setup that is open
+        now with only the output changed. Empty means it opened; otherwise the reason. For
+        an open nobody asked for (putting the chosen output back when it reappears): a
+        Bluetooth device can be listed before it can be opened, and an unbounded open on the
+        message thread is the AUD-017 freeze. */
+    juce::String probeOutputOpen (const juce::String& outputName);
+    /** The bounded open has timed out on `outputName` in this process (at launch / Retry,
+        under the output the launch setup named, or in probeOutputOpen): nothing opens it
+        again unasked. Per device: a timeout on one output says nothing about another.
+        Cleared for a name by a launch-path open of it that answers, and by
+        outputOpenedByHand. */
+    bool outputOpenTimedOut (const juce::String& outputName) const
+    {
+        return timedOutOutputs.contains (outputName);
+    }
+    /** set_audio_device opened `outputName` because the user picked it: whatever its open
+        did earlier in this run, it works now, and may be put back when it returns. */
+    void outputOpenedByHand (const juce::String& outputName)   { timedOutOutputs.opened (outputName); }
     /** LAT-001 — measured round-trip latency calibration (ported from Moshpit M005/M006).
         A CalibrationRecord is MACHINE state (session/latency-calibration.json), never
         project intent. Tracktion already compensates the device-REPORTED input+output
@@ -291,6 +312,7 @@ private:
     bool       inputsConfigured = false;   // one-time wave-input enablement latch (audio-only)
     juce::String preferredInputDeviceName;
     juce::String audioError;
+    audio::TimedOutOutputs timedOutOutputs;      // outputs whose bounded open timed out (launch, Retry, probeOutputOpen)
 
     // LAT-001 — see latencyCalibration(). Loaded lazily on first use so the ctor's
     // session-dir setup order is untouched.

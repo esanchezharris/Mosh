@@ -17,6 +17,7 @@ import { LeftRail } from "./LeftRail";
 import { Arrangement } from "./Arrangement";
 import { MixInspector } from "./MixInspector";
 import { MoshiDock } from "./MoshiDock";
+import { QuickRecord } from "./QuickRecord";
 import { MultiplayerLauncher } from "./MultiplayerLauncher";
 import { PhoneLauncher } from "./PhoneLauncher";
 import { TrainingLauncher } from "./TrainingLauncher";
@@ -44,6 +45,7 @@ export function AppV3() {
   const view = useStore((s) => s.view);
   const pane = useV3((s) => s.pane);
   const posture = useV3((s) => s.posture);
+  const quickRecordOpen = useV3((s) => s.quickRecordOpen);
   const colorway = colorwayAttr(useSettings((s) => s.get("colorway")));
 
   useKeyboardShortcuts();
@@ -91,6 +93,9 @@ export function AppV3() {
                 </div>
               : <Arrangement snapshot={snapshot} />)
             : <div className="main"><div className="set-hint" style={{ padding: 16 }}>Loading session…</div></div>}
+          {/* A sibling of the dock, never a child: the dock goes inert while recording
+              (.prompt.safe), and these are the buttons you need then. */}
+          {snapshot && posture === "studio" && quickRecordOpen && <QuickRecord snapshot={snapshot} />}
           <MoshiDock />
         </div>
         {snapshot && posture === "studio" && <MixInspector snapshot={snapshot} />}

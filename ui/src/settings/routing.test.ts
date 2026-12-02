@@ -11,6 +11,9 @@ import {
   bufferSizeOptions,
   monitoringDelayLabel,
   STANDARD_BUFFER_SIZES,
+  trackInputHint,
+  trackInputNote,
+  recordsToTrack,
 } from "./routing";
 import type { AudioDevices, AudioSelection, WaveInput, Track, TrackOutputs } from "../types";
 
@@ -204,3 +207,57 @@ describe("monitoringDelayLabel", () => {
     expect(monitoringDelayLabel(null)).toBeNull();
   });
 });
+
+describe("the In choice that is stored but not live", () => {
+  const track = (input?: Track["input"]) => ({ id: "lead", name: "Lead vocal", input }) as unknown as Track;
+  const wave: WaveInput[] = [
+    { deviceID: "in-1-2", name: "Input 1-2", enabled: true, isStereoPair: true },
+    { deviceID: "in-5", name: "Input 5", enabled: false, isStereoPair: false },
+  ];
+
+  it("trackInputNote reads applied:false + reason off a set_track_input result", () => {
+    expect(trackInputNote("lead", "in-5", { ok: true, data: { applied: false, reason: "that input is switched off" } }))
+      .toEqual({ trackId: "lead", deviceID: "in-5", reason: "that input is switched off" });
+    expect(trackInputNote("lead", "in-5", { ok: true, data: { applied: false } })?.reason).toBe("the input is not open");
+    expect(trackInputNote("lead", "in-1-2", { ok: true, data: { applied: true } })).toBeNull();
+    expect(trackInputNote("lead", "in-1-2", { ok: true })).toBeNull();                 // an older engine
+    expect(trackInputNote("lead", "in-1-2", { ok: false, data: { applied: false } })).toBeNull();   // refused: the error bar says it
+    expect(trackInputNote("lead", "", { ok: true, data: { applied: false } })).toBeNull();          // a clear is never "saved"
+    expect(trackInputNote("lead", "in-1-2", null)).toBeNull();
+  });
+
+  it("trackInputHint speaks only when the snapshot says the choice is not live", () => {
+    expect(trackInputHint(track(), wave)).toBeNull();
+    expect(trackInputHint(track({ deviceID: "in-1-2", applied: true }), wave)).toBeNull();
+    expect(trackInputHint(track({ deviceID: "in-1-2" }), wave)).toBeNull();
+    // ...even with a note in hand: the note explains applied:false, it does not assert it.
+    expect(trackInputHint(track({ deviceID: "in-1-2", applied: true }), wave,
+      { trackId: "lead", deviceID: "in-1-2", reason: "audio is not running" })).toBeNull();
+  });
+
+  it("trackInputHint prefers the engine's reason, then the input list", () => {
+    const note = { trackId: "lead", deviceID: "in-5", reason: "audio is not running" };
+    expect(trackInputHint(track({ deviceID: "in-5", applied: false }), wave, note))
+      .toBe("Saved, not active yet: audio is not running");
+    expect(trackInputHint(track({ deviceID: "in-5", applied: false }), wave, { ...note, trackId: "other" }))
+      .toBe("Saved, not active yet: that input is switched off");
+    expect(trackInputHint(track({ deviceID: "in-gone", applied: false }), wave, note))
+      .toBe("Saved, not active yet: that input is not connected");
+    expect(trackInputHint(track({ deviceID: "in-1-2", applied: false }), wave))
+      .toBe("Saved, not active yet: it opens when the track is armed");
+    expect(trackInputHint(track({ deviceID: "in-gone", applied: false }), null))
+      .toBe("Saved, not active yet: it opens when the track is armed");   // no list to judge by
+  });
+
+  it("recordsToTrack names the Takes lane of a paired Lead only", () => {
+    const tracks = [{ id: "lead", name: "Lead vocal" }, { id: "takes", name: "Takes" }, { id: "x", name: "Ad-libs" }] as unknown as Track[];
+    const loop = { leadTrackId: "lead", takesTrackId: "takes" };
+    expect(recordsToTrack(tracks[0], { tracks, loop })?.name).toBe("Takes");
+    expect(recordsToTrack(tracks[1], { tracks, loop })).toBeNull();
+    expect(recordsToTrack(tracks[2], { tracks, loop })).toBeNull();
+    expect(recordsToTrack(tracks[0], { tracks })).toBeNull();
+    expect(recordsToTrack(tracks[0], { tracks, loop: { leadTrackId: "lead" } })).toBeNull();
+    expect(recordsToTrack(tracks[0], { tracks, loop: { leadTrackId: "lead", takesTrackId: "deleted" } })).toBeNull();
+  });
+});
+

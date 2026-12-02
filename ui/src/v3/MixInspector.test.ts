@@ -677,3 +677,132 @@ describe("v3 Mix inspector — vocal preset", () => {
     expect(trackPresetLabel("mosh-telephone-v12")).toBe("Mosh Telephone v12");
   });
 });
+
+// PR2 decision 6 — the owner: "the input ('In') setting on the vocal track doesn't actually
+// change anything". The menu now says when a choice is only saved, and where a paired Lead's
+// takes are recorded.
+describe("v3 Mix inspector: the In menu on a vocal pair", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  const calls: { command: string; args?: Record<string, unknown> }[] = [];
+  let reply: (command: string, args?: Record<string, unknown>) => CommandResult;
+
+  const WAVE = [
+    { deviceID: "in-1-2", name: "Input 1-2", enabled: true, isStereoPair: true },
+    { deviceID: "in-5", name: "Input 5", enabled: false, isStereoPair: false },
+  ];
+  function pairSnapshot(leadInput?: Track["input"], loop: boolean = true): Snapshot {
+    const mk = (id: string, name: string, input?: Track["input"]) => ({
+      id, index: 0, name, type: "audio", volumeDb: 0, pan: 0, mute: false, solo: false,
+      clips: [], plugins: [], isInstrument: false, ...(input ? { input } : {}),
+    }) as unknown as Track;
+    return {
+      schemaVersion: 1, session: { sampleRate: 48000, tempo: 120, length: 16 },
+      tracks: [mk("lead", "Lead vocal", leadInput), mk("takes", "Lead vocal \u00b7 Takes", leadInput), mk("adlib", "Ad-libs")],
+      ...(loop ? { loop: { engaged: true, phase: "idle", leadTrackId: "lead", takesTrackId: "takes" } } : {}),
+    } as unknown as Snapshot;
+  }
+  const render = (snap: Snapshot, selected = "lead") => {
+    act(() => { useStore.setState({ snapshot: snap, selectedTrackId: selected }); });
+    act(() => root.render(React.createElement(MixInspector, { snapshot: snap })));
+  };
+  const hint = () => host.querySelector('[data-testid="v3-input-hint"]')?.textContent ?? null;
+  const caption = () => host.querySelector('[data-testid="v3-input-records-to"]')?.textContent ?? null;
+  const select = () => host.querySelector<HTMLSelectElement>('select[aria-label="Input"]')!;
+
+  beforeEach(() => {
+    (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    calls.length = 0;
+    reply = (command) => ({ ok: true, command });
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    useStore.setState({
+      masterSelected: false,
+      waveInputs: WAVE,
+      midiInputs: null,
+      trackOutputs: null,
+      transport: { ...useStore.getState().transport, recording: false },
+      exec: vi.fn(async (command: string, args?: Record<string, unknown>): Promise<CommandResult> => {
+        calls.push({ command, args });
+        return reply(command, args);
+      }),
+      loadRouting: vi.fn(async () => {}),
+      loadMidiInputs: vi.fn(async () => {}),
+    });
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it("says where a paired Lead records, and nothing of the kind on any other track", () => {
+    render(pairSnapshot());
+    expect(caption()).toBe("Records to Lead vocal \u00b7 Takes");
+    render(pairSnapshot(), "takes");
+    expect(caption()).toBeNull();
+    render(pairSnapshot(), "adlib");
+    expect(caption()).toBeNull();
+    render(pairSnapshot(undefined, false));   // a song with no loop pair
+    expect(caption()).toBeNull();
+  });
+
+  it("shows no hint while the choice is live, or on an engine that does not report it", () => {
+    render(pairSnapshot({ deviceID: "in-1-2", name: "Input 1-2", applied: true }));
+    expect(hint()).toBeNull();
+    render(pairSnapshot({ deviceID: "in-1-2", name: "Input 1-2" }));
+    expect(hint()).toBeNull();
+    render(pairSnapshot());
+    expect(hint()).toBeNull();
+  });
+
+  it("says a stored choice is not active, with the reason read off the input list", () => {
+    render(pairSnapshot({ deviceID: "in-gone", applied: false }));
+    expect(hint()).toBe("Saved, not active yet: that input is not connected");
+    render(pairSnapshot({ deviceID: "in-5", name: "Input 5", applied: false }));
+    expect(hint()).toBe("Saved, not active yet: that input is switched off");
+    render(pairSnapshot({ deviceID: "in-1-2", name: "Input 1-2", applied: false }));
+    expect(hint()).toBe("Saved, not active yet: it opens when the track is armed");
+  });
+
+  it("uses the engine's own reason for the choice just made, and drops it for another choice", async () => {
+    reply = (command, args) => command === "set_track_input"
+      ? { ok: true, command, data: { trackId: "lead", deviceID: args!.deviceID, applied: false, reason: "audio is not running" } }
+      : { ok: true, command };
+    render(pairSnapshot({ deviceID: "in-1-2", name: "Input 1-2", applied: true }));
+    await act(async () => {
+      select().value = "in-5";
+      select().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(calls).toContainEqual({ command: "set_track_input", args: { trackId: "lead", deviceID: "in-5" } });
+    // The snapshot the engine publishes next carries the same fact.
+    render(pairSnapshot({ deviceID: "in-5", name: "Input 5", applied: false }));
+    expect(hint()).toBe("Saved, not active yet: audio is not running");
+    // A later snapshot with a different stored choice is not described by that old reason.
+    render(pairSnapshot({ deviceID: "in-gone", applied: false }));
+    expect(hint()).toBe("Saved, not active yet: that input is not connected");
+  });
+
+  it("an applied choice clears the note", async () => {
+    reply = (command, args) => command === "set_track_input"
+      ? { ok: true, command, data: { trackId: "lead", deviceID: args!.deviceID, applied: true, appliedTo: "takes", mirroredTo: "takes" } }
+      : { ok: true, command };
+    render(pairSnapshot({ deviceID: "in-5", name: "Input 5", applied: false }));
+    expect(hint()).not.toBeNull();
+    await act(async () => {
+      select().value = "in-1-2";
+      select().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    render(pairSnapshot({ deviceID: "in-1-2", name: "Input 1-2", applied: true }));
+    expect(hint()).toBeNull();
+  });
+
+  it("the menu is off while a take rolls (the engine refuses the change)", () => {
+    render(pairSnapshot());
+    expect(select().disabled).toBe(false);
+    act(() => { useStore.setState({ transport: { ...useStore.getState().transport, recording: true } }); });
+    expect(select().disabled).toBe(true);
+    expect(select().title).toBe("Stop recording before changing the input");
+  });
+});

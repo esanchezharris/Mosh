@@ -1,6 +1,6 @@
 import type { LoopState, Plugin, Snapshot, Track } from "../types";
 import type { MicrophonePermissionStatus } from "../bridge";
-import { isLeadCandidate, pickLeadTrack } from "./BoothView";
+import { isLeadCandidate, pickLeadTrack } from "./loopPads";
 
 // The first-run checklist's rules (StartChecklist.tsx), React-free so every gate is
 // unit-tested on its own.

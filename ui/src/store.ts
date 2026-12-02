@@ -24,7 +24,7 @@ import { HISTORY_MOVES, movesUndoHead, noteUndoHeadMove, undoHeadMark } from "./
 // Per-rail "mosh_event" handler bodies (verbatim motion from init(); the dispatch
 // order + conditions stay in init() below, which is load-bearing).
 import {
-  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onSpectrum, onPluginScanProgress,
+  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onRecWave, adoptLiveTakes, onAudioRoute, withAudioRoute, onSpectrum, onPluginScanProgress,
   onTranscribeStatus, onBuildLyricsStatus, onSkeletonStatus, onSketchStatus,
   onLayerRenderProgress, onLayerStatus, onMpState,
   onPeerSelection, onPeerPresence, onMpCommitDone,
@@ -274,6 +274,21 @@ function clearProjectLocalShellRange(): void {
   shell.setTimeRangeDragging(false);
 }
 
+/** The lane Record arms when nothing is armed. A vocal loop's Lead never records itself:
+ *  its takes land on the Takes lane below it, and arming the Lead instead takes the only
+ *  microphone off Takes (the engine moves an input, it does not share it), which is how
+ *  "Keep just stops the recording" started. Any other track records onto itself. */
+export function recordLaneFor(
+  snap: Pick<Snapshot, "tracks" | "loop"> | null | undefined, trackId: string | null | undefined,
+): string | undefined {
+  if (!trackId) return undefined;
+  const loop = snap?.loop;
+  if (loop?.leadTrackId === trackId && loop.takesTrackId && loop.takesTrackId !== trackId
+      && snap?.tracks.some((track) => track.id === loop.takesTrackId))
+    return loop.takesTrackId;
+  return trackId;
+}
+
 async function startRecording(
   get: StateGet, set: StateSet, projectEpoch: number, bar?: number,
 ): Promise<RecordingStoreOutcomeV1> {
@@ -286,10 +301,12 @@ async function startRecording(
   const s = get();
   const snap = s.snapshot;
   const armedTrack = snap?.tracks.find((track) => track.armed);
-  const trackId = armedTrack?.id
-    ?? s.selectedTrackId
+  // With the Master row selected there is no selected track (targetTrackId), so Record
+  // falls to the first audio track rather than a selection the producer cannot see.
+  const pickedId = targetTrackId(s)
     ?? snap?.tracks.find((track) => track.type === "audio")?.id
     ?? snap?.tracks[0]?.id;
+  const trackId = armedTrack?.id ?? recordLaneFor(snap, pickedId);
   if (!trackId) {
     s.pushAgentUtter("HUH", "no track to record into");
     set({ lastError: "Add a track before recording." });
@@ -390,9 +407,14 @@ async function refreshSnapshot(
 ): Promise<boolean> {
   if (!isNative() || (get().projectTransitioning && !allowProjectTransition)) return false;
   try {
-    const snap = await getSnapshot<Snapshot>();
+    const routeSeq = get().audioRouteSeq;
+    let snap = await getSnapshot<Snapshot>();
     if (get().projectEpoch !== projectEpoch
       || (get().projectTransitioning && !allowProjectTransition)) return false;
+    // An "audio_route" event arrived while this snapshot was being fetched: the snapshot may
+    // predate it, and showing the old output again would make the speaker guard flap.
+    const route = get().audioRoute;
+    if (route && get().audioRouteSeq !== routeSeq) snap = withAudioRoute(snap, route);
     set({ snapshot: snap, connected: true, transport: snap.transport });
     // PRJ-FMT — surface a version banner (file-format refusal or snapshot-schema mismatch).
     const banner = versionBannerError(snap);
@@ -433,6 +455,10 @@ async function refreshSnapshot(
       for (const id of stale) delete qaByClip[id];
       return { qaByClip };
     });
+    // A take that was just recorded hands its live picture to its clip (store/events.ts),
+    // so the clip is never blank while the real peaks are fetched just below.
+    const adopted = adoptLiveTakes(snap, get());
+    if (adopted) set(adopted);
     for (const t of snap.tracks) for (const c of t.clips) get().ensurePeaks(c.id);
     return true;
   } catch (e) {
@@ -626,6 +652,8 @@ export const useStore = create<State>((set, get, api) => ({
             masterSelected: false,
             expandedTracks: new Set<string>(),
             timeRange: null,
+            recWave: {},          // a take's picture belongs to the project it was sung into
+            recWaveDone: [],
           }));
         }
         onSnapshotInvalidated(ev, set, get);
@@ -639,6 +667,10 @@ export const useStore = create<State>((set, get, api) => ({
         onTuner(ev, set);
       } else if (ev.type === "plugin_meters") {
         onPluginMeters(ev, set);
+      } else if (ev.type === "rec_wave") {
+        onRecWave(ev, set);
+      } else if (ev.type === "audio_route") {
+        onAudioRoute(ev, set, get);
       } else if (ev.type === "spectrum") {
         onSpectrum(ev, set);
       } else if (ev.type === "plugin_scan_progress") {
