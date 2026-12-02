@@ -1,5 +1,5 @@
 import { NOTE_PC, TONICS, type Tonic } from "../musicalKey";
-import type { CommandResult, Snapshot, Track } from "../types";
+import type { CommandResult, SessionKey, Snapshot, Track } from "../types";
 import { clampBpm, formatBpm, proposeTempo, type Detected, type Exec, type TempoProposal } from "./beatImport";
 import { AUTOTUNE_KEYS, isBeatTrackName, trackById, type StartIds } from "./startFlow";
 import { tunerKeyWrites, type TunerKeyWrite, type VoiceKey } from "./vocalSetup";
@@ -158,6 +158,39 @@ export const formatKey = (key: BeatKey) => `${keyLabelOf(key.tonic)} ${key.mode}
 export function acceptLabel(bpm: number, key: BeatKey | null): string {
   const tempo = `Use ${formatBpm(clampBpm(bpm))} BPM`;
   return key ? `${tempo}, ${formatKey(key)}` : tempo;
+}
+
+/** One run of the suggestion line; `strong` runs are the values (the tempo, the key). */
+export type LineRun = string | { strong: string };
+
+/** The line over the form. All sure: "Suggested: 140 BPM, F minor." Otherwise each half
+ *  keeps its own wording: a tempo that was not sure asks ("Not sure. Sounds like 44 BPM?"),
+ *  one that was not heard says so, and the key follows as its own sentence. */
+export function suggestionLine(proposal: BeatProposal): LineRun[] {
+  const { tempo, key } = proposal;
+  const keyName = key ? { strong: formatKey(key) } : null;
+  if (tempo.source !== "session" && tempo.sure) {
+    const bpm = { strong: formatBpm(tempo.bpm) };
+    if (keyName && key?.sure) return ["Suggested: ", bpm, " BPM, ", keyName, "."];
+    return keyName
+      ? ["Suggested: ", bpm, " BPM. Not sure about the key. Sounds like ", keyName, "?"]
+      : ["Suggested: ", bpm, " BPM. Couldn't hear a key."];
+  }
+  const head: LineRun[] = tempo.source === "session"
+    ? ["Couldn't hear the tempo. Type it; it's often in the file name."]
+    : ["Not sure. Sounds like ", { strong: formatBpm(tempo.bpm) }, " BPM?"];
+  if (!keyName) return [...head, " Couldn't hear a key."];
+  return key?.sure ? [...head, " The key sounds like ", keyName, "."] : [...head, " The key might be ", keyName, "."];
+}
+
+/** The song's key as the Key and Scale menus spell it, when somebody CHOSE it
+ *  (session.key.explicit); null while it is only the engine's A minor default, and for a
+ *  mode the tuner has no scale for (dorian, pentatonic, …). */
+export function sessionVoiceKey(key: SessionKey | null | undefined): { keyLabel: (typeof AUTOTUNE_KEYS)[number]; scale: "Major" | "Minor" } | null {
+  if (!key || key.explicit !== true) return null;
+  const pc = pitchClassOf(key.tonic);
+  if (pc === null || (key.mode !== "major" && key.mode !== "minor")) return null;
+  return { keyLabel: AUTOTUNE_KEYS[pc], scale: key.mode === "major" ? "Major" : "Minor" };
 }
 
 // ── is this the first beat? ──────────────────────────────────────────────────────────────

@@ -3,8 +3,9 @@ import { __resetMockForTests, mockExecute, mockSnapshot } from "../bridge.mock";
 import type { CommandResult, Snapshot, Track } from "../types";
 import {
   BEAT_BATCH_NAME, KEY_SURE, KEY_SURE_MARGIN, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
-  keyFromName, keyLabelOf, keyOfChoice, proposeBeat, proposeKey, relativeKey, tunedTrackHolding, tunerLanes,
-  type AcceptIO, type BeatKey, type DetectedKey,
+  keyFromName, keyLabelOf, keyOfChoice, proposeBeat, proposeKey, relativeKey, sessionVoiceKey, suggestionLine,
+  tunedTrackHolding, tunerLanes,
+  type AcceptIO, type BeatKey, type BeatProposal, type DetectedKey,
 } from "./beatSuggest";
 
 type Call = { command: string; args?: Record<string, unknown> };
@@ -165,6 +166,42 @@ describe("the words", () => {
     expect(keyOfChoice("F", "No key")).toBeNull();
     expect(keyOfChoice("F", "Chromatic")).toBeNull();
     expect(keyOfChoice("H", "Minor")).toBeNull();
+  });
+
+  const said = (p: BeatProposal) => suggestionLine(p).map((run) => (typeof run === "string" ? run : run.strong)).join("");
+  const tempo = (bpm: number, source: "name" | "detected" | "session", sure: boolean) => ({ bpm, source, sure });
+  const keyOf = (sure: boolean) => ({ tonic: "F", mode: "minor", source: "detected", sure }) as const;
+
+  it("suggestionLine: all sure reads as one suggestion; each unsure half keeps its own words", () => {
+    expect(said({ tempo: tempo(140, "detected", true), key: keyOf(true) })).toBe("Suggested: 140 BPM, F minor.");
+    expect(said({ tempo: tempo(140, "name", true), key: keyOf(false) })).toBe("Suggested: 140 BPM. Not sure about the key. Sounds like F minor?");
+    expect(said({ tempo: tempo(140, "detected", true), key: null })).toBe("Suggested: 140 BPM. Couldn't hear a key.");
+    expect(said({ tempo: tempo(44, "detected", false), key: keyOf(true) })).toBe("Not sure. Sounds like 44 BPM? The key sounds like F minor.");
+    expect(said({ tempo: tempo(44, "detected", false), key: keyOf(false) })).toBe("Not sure. Sounds like 44 BPM? The key might be F minor.");
+    expect(said({ tempo: tempo(44, "detected", false), key: null })).toBe("Not sure. Sounds like 44 BPM? Couldn't hear a key.");
+  });
+
+  it("suggestionLine: a tempo that was not heard never shows the session's number as a suggestion", () => {
+    const line = said({ tempo: tempo(120, "session", false), key: keyOf(true) });
+    expect(line).toBe("Couldn't hear the tempo. Type it; it's often in the file name. The key sounds like F minor.");
+    expect(line).not.toContain("120");
+  });
+
+  it("suggestionLine: the values, and only the values, are the strong runs", () => {
+    expect(suggestionLine({ tempo: tempo(87.5, "detected", true), key: keyOf(true) }).filter((run) => typeof run !== "string"))
+      .toEqual([{ strong: "87.5" }, { strong: "F minor" }]);
+  });
+
+  it("sessionVoiceKey: only a key somebody chose, spelt as the Key menu spells it", () => {
+    expect(sessionVoiceKey({ tonic: "F", mode: "minor", explicit: true })).toEqual({ keyLabel: "F", scale: "Minor" });
+    expect(sessionVoiceKey({ tonic: "Ab", mode: "major", explicit: true })).toEqual({ keyLabel: "G#/Ab", scale: "Major" });
+    // The engine's default, and an engine that predates the field: not a choice.
+    expect(sessionVoiceKey({ tonic: "A", mode: "minor", explicit: false })).toBeNull();
+    expect(sessionVoiceKey({ tonic: "A", mode: "minor" })).toBeNull();
+    expect(sessionVoiceKey(undefined)).toBeNull();
+    // Modes the tuner has no scale for, and junk.
+    expect(sessionVoiceKey({ tonic: "D", mode: "dorian", explicit: true })).toBeNull();
+    expect(sessionVoiceKey({ tonic: "H", mode: "minor", explicit: true })).toBeNull();
   });
 });
 

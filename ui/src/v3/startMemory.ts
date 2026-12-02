@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { TempoProposal } from "./beatImport";
+import type { BeatProposal } from "./beatSuggest";
 import {
   EMPTY_PROGRESS, checklistOpensAtLaunch, type BeatLocal, type CheckChoice, type CheckKey, type ChecklistProgress,
   type PhoneLocal, type StartIds,
@@ -19,7 +19,9 @@ export const PROGRESS_KEY = "mosh.startChecklist";
 export interface SongMemory {
   epoch: number | null;
   ids: StartIds;
-  beat: BeatLocal & { fileName: string; proposal: TempoProposal | null; bpmText: string };
+  /** `proposal` is what was heard in the beat (tempo and key), kept so the Beat step does
+   *  not listen twice. The key that was USED is not kept here: it is the song's session.key. */
+  beat: BeatLocal & { fileName: string; proposal: BeatProposal | null; bpmText: string };
   phone: PhoneLocal;
 }
 export const EMPTY_IDS: StartIds = { backingTrackId: null, leadTrackId: null, takesTrackId: null };

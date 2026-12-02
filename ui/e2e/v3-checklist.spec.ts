@@ -8,10 +8,10 @@ import { bootV3, bootV3Start } from "./helpers";
 // The Booth is never shown. Failure paths live in v3-checklist-failures.spec.
 
 type Snap = {
-  session: { tempo: number };
+  session: { tempo: number; key: { tonic: string; mode: string; explicit?: boolean } };
   tracks: { id: string; name: string; armed?: boolean; monitor?: string;
     clips: { id: string; type: string; start: number; length: number }[];
-    plugins?: { index: number; type: string; preset?: { id: string } }[] }[];
+    plugins?: { index: number; type: string; preset?: { id: string }; params: { index: number; value: number }[] }[] }[];
   transport: { loopStart: number; loopEnd: number; looping: boolean };
   loop?: { engaged: boolean; leadTrackId?: string; takesTrackId?: string; phoneConnected?: boolean };
 };
@@ -22,6 +22,19 @@ const item = (page: Page, key: "beat" | "voice" | "phone") => page.getByTestId(`
 const presetIds = (t: Snap["tracks"][number] | undefined) => (t?.plugins ?? []).filter((p) => p.preset).map((p) => p.preset!.id);
 const named = (s: Snap, name: string) => s.tracks.find((t) => t.name === name);
 const noBooth = (page: Page) => expect(page.getByTestId("v3-booth")).toHaveCount(0);
+const undo = (page: Page) => page.evaluate(async () => {
+  const store = (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a: object) => Promise<{ ok: boolean }>; refresh: () => Promise<void> } } }).__moshStore.getState();
+  const r = await store.exec("undo", {});
+  await store.refresh();
+  return r.ok;
+});
+/** The AutoTune's Key and Scale on a track, as menu positions (Key 0..11, Scale 0 Chromatic, 1 Major, 2 Minor). */
+const tunerKey = (t: Snap["tracks"][number] | undefined) => {
+  const tuner = (t?.plugins ?? []).find((p) => p.type === "moshAutoTune");
+  const at = (index: number, count: number) => Math.round((tuner?.params.find((p) => p.index === index)?.value ?? -1) * (count - 1));
+  return tuner ? { key: at(0, 12), scale: at(1, 3) } : null;
+};
+const F = 5, MINOR = 2;
 
 test("a fresh install opens into the workspace with the recording song and the checklist, never the Booth", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
@@ -58,25 +71,75 @@ test("a fresh install opens into the workspace with the recording song and the c
   for (const key of ["beat", "voice", "phone"] as const) await expect(item(page, key)).toHaveAttribute("data-state", "todo");
 });
 
-test("beat: chosen, tempo detected and confirmed, on the Beat track at bar 1; then the voice opens", async ({ page }) => {
+test("beat: chosen, tempo and key detected and confirmed, on the Beat track at bar 1; then the voice opens", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
+  const before = await snap(page);
+  const tunerBefore = tunerKey(named(before, "Lead vocal"));
+  expect(tunerBefore).not.toEqual({ key: F, scale: MINOR });
+  expect(before.session.key.explicit).toBe(false);
+
   await page.getByTestId("v3-check-choose").click();
-  await expect(page.getByTestId("v3-check-tempo-line")).toContainText("88");
+  // Detected, not read off the name: the fixture beat's file name carries no tempo and no key.
+  await expect(page.getByTestId("v3-check-tempo-line")).toHaveText("Suggested: 88 BPM, F minor.");
+  await expect(page.getByTestId("v3-check-beat-key")).toHaveValue("F");
+  await expect(page.getByTestId("v3-check-beat-scale")).toHaveValue("Minor");
+  // Listening changed nothing.
+  expect((await snap(page)).session).toMatchObject({ tempo: before.session.tempo, key: { explicit: false } });
+  // The button names everything it writes.
+  await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, F minor");
   await page.getByTestId("v3-check-bpm-confirm").click();
   await expect(item(page, "beat")).toHaveAttribute("data-state", "done");
   await expect(list(page)).toHaveAttribute("data-current", "voice");
 
-  const s = await snap(page);
+  let s = await snap(page);
   const beat = named(s, "Beat")!;
   expect(beat.clips).toHaveLength(1);
   expect(beat.clips[0].start).toBe(0);
   expect(s.session.tempo).toBe(88);
+  expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
+  // The tuner on the Lead and on its Takes lane (what the mic is heard through) took the key.
+  expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
+  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: F, scale: MINOR });
   expect(s.transport.loopStart).toBeCloseTo(0, 3);
   expect(s.transport.loopEnd).toBeCloseTo(beat.clips[0].start + beat.clips[0].length, 3);
   // Never on the vocal tracks.
   expect(named(s, "Lead vocal")!.clips).toHaveLength(0);
   expect(named(s, "Ad-libs")!.clips).toHaveLength(0);
   await noBooth(page);
+
+  // One ⌘Z takes the tempo and the tuner's key back together; the song's key (a preference)
+  // stays, the beat stays, and the Beat step is To do again.
+  expect(await undo(page)).toBe(true);
+  s = await snap(page);
+  expect(s.session.tempo).toBe(before.session.tempo);
+  expect(tunerKey(named(s, "Lead vocal"))).toEqual(tunerBefore);
+  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual(tunerBefore);
+  expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
+  expect(named(s, "Beat")!.clips).toHaveLength(1);
+  await expect(item(page, "beat")).toHaveAttribute("data-state", "todo");
+  // A second ⌘Z removes the beat.
+  expect(await undo(page)).toBe(true);
+  expect(named(await snap(page), "Beat")!.clips).toHaveLength(0);
+});
+
+test("beat: an edited key is what Use writes, and No key leaves the song's key and the tuner alone", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  const tunerBefore = tunerKey(named(await snap(page), "Lead vocal"));
+  await page.getByTestId("v3-check-choose").click();
+  await expect(page.getByTestId("v3-check-beat-key")).toHaveValue("F");
+  await page.getByTestId("v3-check-beat-scale").selectOption("none");
+  await expect(page.getByTestId("v3-check-beat-key")).toBeDisabled();
+  await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM");
+  await page.getByTestId("v3-check-beat-scale").selectOption("Major");
+  await page.getByTestId("v3-check-beat-key").selectOption("G#/Ab");
+  await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, G#/Ab major");
+  await page.getByTestId("v3-check-beat-scale").selectOption("none");
+  await page.getByTestId("v3-check-bpm-confirm").click();
+  await expect(item(page, "beat")).toHaveAttribute("data-state", "done");
+  const s = await snap(page);
+  expect(s.session.tempo).toBe(88);
+  expect(s.session.key.explicit).toBe(false);
+  expect(tunerKey(named(s, "Lead vocal"))).toEqual(tunerBefore);
 });
 
 test("beat: a second beat replaces the first, and ÷2 and ×2 nudge the proposed tempo", async ({ page }) => {
@@ -89,7 +152,7 @@ test("beat: a second beat replaces the first, and ÷2 and ×2 nudge the proposed
   await page.getByTestId("v3-check-bpm-double").click();
   await expect(bpm).toHaveValue("88");
   await page.getByTestId("v3-check-choose").click();
-  await expect(page.getByTestId("v3-check-tempo-line")).toContainText("88");
+  await expect(page.getByTestId("v3-check-tempo-line")).toContainText("88 BPM, F minor");
   expect(named(await snap(page), "Beat")!.clips).toHaveLength(1);
 });
 
@@ -110,7 +173,13 @@ test("beat: a file dropped anywhere on the workspace lands on the Beat track; a 
     window.dispatchEvent(new DragEvent("dragenter", { dataTransfer: dt, bubbles: true, cancelable: true }));
     window.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
   });
+  // The suggestion is the Beat step's own card. With the step open the checklist owns the
+  // drop, so the workspace's first-beat pop-up never opens over it.
   await expect(page.getByTestId("v3-check-tempo")).toBeVisible();
+  await expect(page.getByTestId("v3-check-tempo-line")).toContainText("F minor");
+  await expect(page.getByTestId("v3-check-bpm-confirm")).toBeVisible();
+  await expect(page.getByTestId("v3-beat-suggest")).toHaveCount(0);
+  await expect(page.locator(".scrim")).toHaveCount(0);
   const s = await snap(page);
   expect(named(s, "Beat")!.clips).toHaveLength(1);
   expect(named(s, "Beat")!.clips[0].start).toBe(0);
@@ -148,6 +217,33 @@ test("voice: tuned by default on headphones, Sounds right marks it done; Clean a
   await page.getByTestId("v3-check-voice-ok").click();
   await expect(item(page, "voice")).toHaveAttribute("data-state", "done");
   await noBooth(page);
+});
+
+test("voice: the Tuned card starts from the key the beat gave the song, and from nothing before that", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  // Clean Lead first: no tuner on the voice, so nothing but the song's key can seed the card.
+  await item(page, "voice").click();
+  await page.getByTestId("v3-check-clean").click();
+  await expect(page.getByTestId("v3-check-clean")).toHaveAttribute("aria-checked", "true");
+  await page.getByTestId("v3-check-tuned").click();
+  // A minor is only the engine's default: not a choice, so the card stays loose.
+  await expect(page.getByTestId("v3-check-key-root")).toHaveValue("loose");
+
+  await item(page, "beat").click();
+  await page.getByTestId("v3-check-choose").click();
+  await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, F minor");
+  await page.getByTestId("v3-check-bpm-confirm").click();
+  await expect(list(page)).toHaveAttribute("data-current", "voice");
+  expect((await snap(page)).session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
+
+  await page.getByTestId("v3-check-tuned").click();
+  await expect(page.getByTestId("v3-check-key-root")).toHaveValue("F");
+  await expect(page.getByTestId("v3-check-key-scale")).toHaveValue("Minor");
+  await page.getByTestId("v3-check-tuned-apply").click();
+  await expect(page.getByTestId("v3-check-tuned")).toHaveAttribute("aria-checked", "true");
+  const s = await snap(page);
+  expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
+  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: F, scale: MINOR });
 });
 
 test("phone: the code sets the remote up on the Lead vocal with its tuned chain on the Takes track, and stays in the workspace", async ({ page }) => {
