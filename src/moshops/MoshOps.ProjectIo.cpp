@@ -1782,10 +1782,11 @@ juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
 
     // A device picked by hand is the new intended output: it replaces whatever was being
     // waited for, so the restore in MoshOps.AudioRoute.cpp can never undo this choice.
+    // (The watcher first: building it reads the environment's pin, which this pick lifts.)
+    ensureOutputRouteWatcher();
     if (args.hasProperty ("outputDevice"))
         rememberIntendedOutput (adm().getCurrentAudioDeviceType(),
                                 args.getProperty ("outputDevice", var()).toString());
-    ensureOutputRouteWatcher();
     publishOutputRoute();           // so the result and the next snapshot carry the new route
 
     logLine ("set_audio_device", args, true, {}, false);   // machine preference — not undoable
