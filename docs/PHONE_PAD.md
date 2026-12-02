@@ -157,6 +157,47 @@ Hear-myself toggle mid-take (deferred, not finalized, and applied once the take 
 Booth start that cannot roll after the export, and the Stop pad on a TopBar take, all on a
 loopback.
 
+**Every start claims the Takes lane, and the start is checked (2026-12-02).** The owner,
+on the phone, 2026-11: "hitting keep just stops the recording, it doesn't move the vocal and
+keep recording, same with again". The Lead had been armed by hand; Tracktion's
+`setTarget (…, move = true)` gives an input to ONE track and takes it from the others, so
+the Takes lane was left with no input, the pass rolled onto the Lead, and Keep and Again
+found nothing on Takes. Now `loop_record` and the restarts inside `loop_keep` / `loop_again`
+all go through one claim (`loopClaimRecordTarget`, planned by the pure `planLoopClaim` in
+`src/moshops/LoopRecordTarget.h`):
+
+- The Takes lane becomes the only WAVE record target: every other armed audio track is
+  disarmed, and Takes is targeted and armed on the planned device directly. Device
+  precedence: the Takes lane's stored input, the Lead's, the device live on Takes, the device
+  live on the Lead, the first wave input. A stored input whose device is absent counts as
+  none. The monitor mode ("Hear myself") is carried across a retarget. MIDI and instrument
+  arms are left alone.
+- The result carries `data.recordTarget {trackId, deviceID}` and, when the claim disarmed
+  anything, `data.disarmed [trackId…]`. When Takes is already the sole wave target on the
+  right device the claim does nothing and logs nothing.
+- After `startRecord()` the start is verified: the transport records and the Takes
+  instance records. If not, the transport is stopped, the count-in is put back, **no
+  current pass is minted**, and the answer is `ok:true, applied:false` with a `reason`
+  ("Recording did not start on the Takes lane", or "The Takes lane has no usable input —
+  pick one in the track's In menu"). `set_transport` record keeps its `data.recording`
+  field and is not turned into an error.
+- **Keep and Again during the count-in are refused** with the transport untouched:
+  `Still counting in — wait for the downbeat`. Before, the engine stopped the transport and
+  answered "Nothing was captured". The phone already greyed them (`busy` in
+  `ui/src/phonepad/src/policy.ts`); the desktop policy (`ui/src/v3/loopPolicy.ts`,
+  `phase === "count_in"`) now has the same gate, and the parity test covers it. Stop stays
+  live.
+- If a take ever lands anywhere but Takes, the error says where:
+  `The take landed on "<track>", not the Takes lane`. Nothing is adopted from the Lead.
+- An external stop (the transport left record with no command executing) drops the stale
+  capture on the next timer tick and emits `loop`, so the pad does not sit in `recording`.
+
+The pad itself needed no change: it sends the same six actions and shows the receipt's
+`detail`. The desktop's quick record strip (`ui/src/v3/QuickRecord.tsx`) drives the same
+commands through the same policy without opening the Booth. Proven live only by
+`Mosh --v3-booth-smoke` on a loopback, which the gate does not run; the phone in a hand is
+`VERIFICATION.md` START-phone.
+
 `loop_keep` / `loop_again` report `applied:true` once the clip edit itself has
 committed, with a separate `data.restarted` bool and a `detail` that says plainly
 when the clip landed but the transport could not roll into the next take (headless,
