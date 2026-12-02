@@ -552,7 +552,8 @@ bool MoshOps::loopClaimRecordTarget (LoopClaim& claim, juce::String& reason)
     // logged above; the no-op path stays silent.
     if (plan.needsRetarget)
         logLine ("set_track_input", objectOf ({ { "trackId", request.takesId }, { "deviceID", plan.takesDevice } }), true, {}, false);
-    logLine ("arm_track", objectOf ({ { "trackId", request.takesId }, { "armed", true } }), true, {}, false);
+    if (! plan.takesWasArmed)
+        logLine ("arm_track", objectOf ({ { "trackId", request.takesId }, { "armed", true } }), true, {}, false);
     if (device.getMonitorMode() != monitorBefore)
         logLine ("set_input_monitor",
                  objectOf ({ { "trackId", request.takesId },

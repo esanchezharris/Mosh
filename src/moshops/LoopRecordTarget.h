@@ -52,6 +52,10 @@ struct LoopClaimPlan
     bool needsRetarget = false;
     /** Takes is not record-enabled on takesDevice yet. */
     bool needsArm = false;
+    /** Takes was already record-enabled on some wave input before the claim. The claim's
+        JSONL says "arm_track true" only when this is false: a claim that merely disarms
+        another track, or moves an armed Takes to another input, armed nothing. */
+    bool takesWasArmed = false;
     /** The input the singer was monitored through before the claim, when the claim moves
         them to a different one: its monitor mode is carried to takesDevice (monitor mode is
         per DEVICE, so without this "Hear myself" dies on the retarget). Empty: nothing to carry. */
@@ -117,6 +121,7 @@ inline LoopClaimPlan planLoopClaim (const LoopClaimRequest& request)
 
         if (target.trackId == request.takesId)
         {
+            plan.takesWasArmed = plan.takesWasArmed || target.armed;
             if (target.deviceId == plan.takesDevice)
             {
                 targeted = true;

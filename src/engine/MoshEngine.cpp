@@ -669,9 +669,13 @@ juce::String MoshEngine::openAudioDeviceBounded()
                "Running WITHOUT audio \xe2\x80\x94 playback and recording are off. Press Retry."));
     }
 
-    startupOpenTimedOut = probe.status == audiostartup::ProbeProcessStatus::timedOut;
+    // Per device, not per run: the user may pick another output by hand after this, and
+    // that one's unplug / replug must still be restored (audio/OutputRoute.h TimedOutOutputs).
+    const auto launchOutput = launchSetup != nullptr
+        ? launchSetup->getStringAttribute ("audioOutputDeviceName") : juce::String();
     if (probe.status == audiostartup::ProbeProcessStatus::timedOut)
     {
+        timedOutOutputs.timedOut (launchOutput);
         audioOpen = false;
         return audiostartup::timeoutMessage (label, timeoutMs);
     }
@@ -698,6 +702,8 @@ juce::String MoshEngine::openAudioDeviceBounded()
         return "Audio device " + label + " could not open: " + response.error
              + juce::String (juce::CharPointer_UTF8 (". Running WITHOUT audio \xe2\x80\x94 playback and recording are off. Press Retry."));
     }
+
+    timedOutOutputs.opened (launchOutput);   // it answers now (a Retry after an earlier stall)
 
     // The HAL answered within the bound, so the real open is safe to do inline, exactly
     // where Tracktion has always done it (message thread, all its device bookkeeping in
@@ -758,7 +764,7 @@ juce::String MoshEngine::probeOutputOpen (const juce::String& outputName)
         return "The audio output safety probe could not start";
     if (probe.status == audiostartup::ProbeProcessStatus::timedOut)
     {
-        timedOutOutputs.addIfNotAlreadyThere (outputName);
+        timedOutOutputs.timedOut (outputName);
         return "Audio output \"" + outputName + "\" did not open within "
              + juce::String (timeoutMs / 1000.0, 1) + "s";
     }

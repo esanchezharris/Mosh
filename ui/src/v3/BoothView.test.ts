@@ -484,6 +484,17 @@ describe("v3 Booth — the desktop recording pad", () => {
       expect(calls).toEqual([{ command: "set_input_monitor", args: { trackId: "12", mode: "off" } }]);
     });
 
+    it("leaves the singer's Hear-off on a hand-armed Lead alone: no mute on speakers, no Hear-on with headphones", async () => {
+      const micOnLead = (): Snapshot => snapshotWith([
+        track("11", "Keys", { armed: true, hasInput: true, monitor: "off" }),
+        track("12", "Keys · Takes", { hasInput: false, monitor: "automatic" }),
+      ], loopState());
+      setUp(withAudio(micOnLead(), "External Headphones"));
+      await show(withAudio(micOnLead(), "MacBook Pro Speakers"));
+      await show(withAudio(micOnLead(), "External Headphones"));
+      expect(calls).toEqual([]);
+    });
+
     it("leaves an unarmed lane alone when it is already off", async () => {
       setUp(withAudio(live("off", false), "External Headphones"));
       await show(withAudio(live("off", false), "MacBook Pro Speakers"));
@@ -531,6 +542,20 @@ describe("v3 Booth — the desktop recording pad", () => {
 
     it("turns it back to automatic from off", async () => {
       render(snapshot(loopState(), "off"));
+      expect(monitor()!.textContent).toBe("Hear myself: Off");
+      expect(monitor()!.getAttribute("aria-pressed")).toBe("false");
+      await act(async () => { monitor()!.click(); });
+      expect(calls).toEqual([{ command: "set_input_monitor", args: { trackId: "12", mode: "automatic" } }]);
+    });
+
+    // The microphone is on the Lead (armed by hand) and Hear is off there. The Takes lane has
+    // no input; an engine that reports its default must not light the switch, or every click
+    // re-sends "off" and nothing ever changes.
+    it("reads the pair's microphone when the Takes lane has no input", async () => {
+      render(snapshotWith([
+        track("11", "Keys", { armed: true, hasInput: true, monitor: "off" }),
+        track("12", "Keys · Takes", { hasInput: false, monitor: "automatic" }),
+      ], loopState()));
       expect(monitor()!.textContent).toBe("Hear myself: Off");
       expect(monitor()!.getAttribute("aria-pressed")).toBe("false");
       await act(async () => { monitor()!.click(); });

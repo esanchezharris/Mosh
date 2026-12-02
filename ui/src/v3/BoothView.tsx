@@ -10,7 +10,7 @@ import { PADS, pickLeadTrack } from "./loopPads";
 import { useLoopRunner } from "./useLoopRunner";
 import { phoneStatusLine } from "./phoneStatus";
 import { outputRouteOf, setupVocalLoop, type VocalSetupIO } from "./vocalSetup";
-import { speakerGuard, useSpeakerGuardStore } from "./speakerGuard";
+import { heardMonitorOf, speakerGuard, useSpeakerGuardStore } from "./speakerGuard";
 import { InputMeter } from "./InputMeter";
 
 // The Booth is the DESKTOP phone pad: the same eleven commands, the same availability
@@ -62,7 +62,11 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   // Monitoring is read from the SNAPSHOT (the engine resets it to automatic at every launch,
   // so local state would lie after a relaunch) and belongs to the shared input device.
   const takesTrack = loop?.engaged ? snapshot.tracks.find((t) => t.id === loop.takesTrackId) : undefined;
-  const hearingMyself = takesTrack ? takesTrack.monitor !== "off" : false;
+  // The microphone may sit on the Lead (armed by hand): the Takes lane has no input then, and
+  // the mode that counts is the pair's (heardMonitorOf), or the switch would stay lit and
+  // send "off" for ever.
+  const takesMonitor = takesTrack ? heardMonitorOf(snapshot, takesTrack.id) : undefined;
+  const hearingMyself = takesMonitor !== undefined && takesMonitor !== "off";
   // 2026-09-24 finding c -- a mode change sent mid-take comes back {applied:false,
   // deferred:true}: the snapshot honestly keeps showing the OLD mode until the take ends, so
   // this is the only thing that tells the producer their click registered. Cleared once the
@@ -70,8 +74,8 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   // away (session/project changed under it).
   const [pendingMonitor, setPendingMonitor] = useState<"off" | "automatic" | "on" | null>(null);
   useEffect(() => {
-    if (pendingMonitor !== null && (!takesTrack || takesTrack.monitor === pendingMonitor)) setPendingMonitor(null);
-  }, [pendingMonitor, takesTrack]);
+    if (pendingMonitor !== null && (takesMonitor === undefined || takesMonitor === pendingMonitor)) setPendingMonitor(null);
+  }, [pendingMonitor, takesMonitor]);
 
   const outputDevice = snapshot.audio?.outputDevice ?? "";
 

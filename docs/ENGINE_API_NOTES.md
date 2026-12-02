@@ -543,7 +543,10 @@ logs one `set_audio_device` line with `args.restoredIntended: true`, `origin: "n
   listed before it can be opened). A probe that fails or times out is logged as the failed
   `set_audio_device` line and leaves the open device as it is; a device whose bounded open
   has timed out in this run (at launch or here) is never opened again unasked
-  (`OutputRestoreFacts::openTimedOut`). The probe is read from source and unit-tested as a
+  (`OutputRestoreFacts::openTimedOut`). That is kept per device name
+  (`audio::TimedOutOutputs`): a launch that stalled on one output does not stop another,
+  picked by hand, from being put back; a hand-picked `set_audio_device` (or a Retry) that
+  opens the stalled one clears it. The probe is read from source and unit-tested as a
   plan only: it has not been run against a stalling device;
 - never against a choice: picking another output by hand REPLACES the intention, so after
   the user chooses the speakers with the headphones plugged in, nothing moves;

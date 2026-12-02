@@ -17,7 +17,7 @@ import {
 } from "./startFlow";
 import { useStartMemory } from "./startMemory";
 import { createRecordingSong, friendlyError, startIO, startRun } from "./startSong";
-import { speakerGuard } from "./speakerGuard";
+import { heardMonitorOf, speakerGuard } from "./speakerGuard";
 import { micFromEngineError, micFromPermission, type MicReport } from "./micCheck";
 import {
   AUDIO_FILTERS, DROP_CAP_BYTES, confirmTempo, detectBpm, doubleBpm, formatBpm, halveBpm, importBeat,
@@ -95,7 +95,8 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const recording = !!snapshot.transport?.recording;
   const lead = trackById(snapshot, ids.leadTrackId);
   const lane = micLaneOf(snapshot, ids);
-  const hearingMyself = lane ? lane.monitor !== "off" : false;
+  const laneMonitor = lane ? heardMonitorOf(snapshot, lane.id) : undefined;   // the pair's, when the mic is on the Lead
+  const hearingMyself = laneMonitor !== undefined && laneMonitor !== "off";
   const outputDevice = snapshot.audio?.outputDevice ?? "";
   const onSpeakers = outputRouteOf(snapshot.audio) === "speakers";
   const leadOwnChain = hasOwnChain(lead) && voicePresetOf(lead) === "none";

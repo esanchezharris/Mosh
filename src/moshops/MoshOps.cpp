@@ -4185,11 +4185,12 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
     // three default false/"automatic"/false. Monitor mode is read off the shared
     // InputDevice behind the instance (per-device, surfaced per-track).
     {
-        bool armed = false; juce::String monitor = "automatic"; bool hasInput = false;
+        bool armed = false; bool hasInput = false;
+        using MonitorMode = te::InputDevice::MonitorMode;
+        std::optional<MonitorMode> ownMode, queuedMode, partnerMode;
         // No input feeds the track yet: a mode asked for meanwhile is what it will have.
         if (const auto queued = queuedMonitorModeFor (t))
-            monitor = *queued == (int) te::InputDevice::MonitorMode::off ? "off"
-                    : *queued == (int) te::InputDevice::MonitorMode::on  ? "on" : "automatic";
+            queuedMode = (MonitorMode) *queued;
         juce::String inputType = "wave"; juce::String midiInputName;
         for (auto* inst : eng.edit().getAllInputDevices())
             if (inst != nullptr && te::isOnTargetTrack (*inst, t, 0))
@@ -4197,13 +4198,7 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
                 hasInput = true;
                 armed    = inst->isRecordingEnabled (t.itemID);
                 auto& dev = inst->getInputDevice();
-                switch (dev.getMonitorMode())
-                {
-                    case te::InputDevice::MonitorMode::off:       monitor = "off"; break;
-                    case te::InputDevice::MonitorMode::on:        monitor = "on"; break;
-                    case te::InputDevice::MonitorMode::automatic: monitor = "automatic"; break;
-                    default:                                      monitor = "automatic"; break;
-                }
+                ownMode = dev.getMonitorMode();
                 // CTL-001 — let the UI label a MIDI-driven instrument track vs a wave
                 // recording track (the routed input device family + its name).
                 if (dev.isMidi())
@@ -4213,6 +4208,28 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
                 }
                 break;
             }
+        // The vocal loop's Lead and Takes lanes are ONE microphone that sits on one lane at a
+        // time. The lane it is not on has no instance of its own, and the default would say
+        // "automatic" while the singer has Hear off on the other lane -- the speaker guard
+        // then "mutes" it and turns Hear ON when the headphones return, and the Booth's
+        // switch stays lit. Its mode is the microphone's: read it through the partner, the
+        // way set_input_monitor writes it.
+        if (! hasInput && ! queuedMode.has_value())
+            if (auto* partner = loopPairPartner (t))
+                for (auto* inst : eng.edit().getAllInputDevices())
+                    if (inst != nullptr && ! inst->getInputDevice().isMidi() && te::isOnTargetTrack (*inst, *partner, 0))
+                    {
+                        partnerMode = inst->getInputDevice().getMonitorMode();
+                        break;
+                    }
+        juce::String monitor = "automatic";
+        switch (recording::reportedMonitorMode (ownMode, queuedMode, partnerMode, MonitorMode::automatic))
+        {
+            case MonitorMode::off:       monitor = "off"; break;
+            case MonitorMode::on:        monitor = "on"; break;
+            case MonitorMode::automatic: monitor = "automatic"; break;
+            default:                     monitor = "automatic"; break;
+        }
         if (const auto col = t.state.getProperty (ids::trackColour, var()).toString(); col.isNotEmpty())
             o->setProperty ("color", col);       // "#rrggbb" — absent means the type default
         // CAP-TRK-002 (#613) — the chosen icon NAME; absent means the type's default glyph.

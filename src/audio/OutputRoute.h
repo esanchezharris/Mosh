@@ -178,6 +178,28 @@ struct OutputRestoreFacts
     bool openTimedOut = false;       // the bounded open already timed out on it in this run
 };
 
+/** The outputs whose BOUNDED open has timed out in this process: nothing opens one of them
+    again unasked (planOutputRestore's openTimedOut). Kept per device NAME -- a launch that
+    stalled on a Bluetooth output says nothing about the headphones the user then picked by
+    hand, and their unplug / replug must still be put back.
+
+    A launch setup that names no output (the system default) times out under the empty
+    name, which matches no intended output: the restore's own probe (MoshEngine::
+    probeOutputOpen) is bounded too, and records the real name if that one stalls. */
+class TimedOutOutputs
+{
+public:
+    /** The bounded open of `outputName` timed out. */
+    void timedOut (const juce::String& outputName)   { names.addIfNotAlreadyThere (outputName); }
+    /** `outputName` opened and answered -- at launch, on Retry, or because the user picked
+        it by hand (set_audio_device). It may be put back unasked again. */
+    void opened (const juce::String& outputName)     { names.removeString (outputName); }
+    [[nodiscard]] bool contains (const juce::String& outputName) const { return names.contains (outputName); }
+
+private:
+    juce::StringArray names;
+};
+
 enum class OutputRestore
 {
     nothing,   // nothing to put back

@@ -1779,6 +1779,9 @@ juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
     }
 
     eng.adoptOpenedAudioDevice();   // also clears a stale error after a healthy device switch
+    // It opened because the user asked: an earlier timeout on this output (at launch, or in
+    // the restore's probe) no longer bars putting it back when it is unplugged and returns.
+    eng.outputOpenedByHand (adm().getAudioDeviceSetup().outputDeviceName);
 
     // A device picked by hand is the new intended output: it replaces whatever was being
     // waited for, so the restore in MoshOps.AudioRoute.cpp can never undo this choice.

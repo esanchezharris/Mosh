@@ -515,10 +515,12 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
   rebuilt from the Edit's saved, still-armed destinations) is caught by `flushQueuedMonitorModes`:
   after every outermost command, before `set_transport record` rolls, and on the idle timer. On the vocal loop's Lead / Takes pair the two lanes are
   one microphone: a request aimed at the lane that has no input is applied through the lane that has
-  it, and a queued mode is the pair's.
+  it, and a queued mode is the pair's. The snapshot reads the same way (`reportedMonitorMode`,
+  RecordingLanding.h): a pair lane with no input and nothing queued reports the mode of the
+  microphone on its partner lane, not the default.
 - The loop's claim (`loop_record`, and a Keep / Again restart that is not a no-op) logs what it
   changed as the commands that would have done it, all `undoable:false`: `arm_track {armed:false}`
-  per disarmed track, `set_track_input` on a retarget, `arm_track {armed:true}` for Takes, and
+  per disarmed track, `set_track_input` on a retarget, `arm_track {armed:true}` for Takes when it was not armed before, and
   `set_input_monitor` when the monitor mode changed. The no-op restart logs nothing.
 - `loop_record` stays `Unguarded` for multiplayer, but the claim asks about the tracks it writes to
   (`recording::loopClaimTouchedTracks`: every track it would disarm, then Takes) before the first

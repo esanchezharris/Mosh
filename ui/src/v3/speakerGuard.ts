@@ -28,10 +28,16 @@ import { outputRouteOf, setInputMonitor } from "./vocalSetup";
 //           the output changes. Every output change clears it, so the next unplug mutes again.
 //           A lane that merely LOST the microphone reads "automatic" by default: that is not
 //           a choice, and is never read as one.
+//  NO INPUT a track no input feeds says nothing about its microphone. While another track of
+//           the same device has the input, THAT track's mode is the device's (heardMonitorOf,
+//           and again in guardObserve): the singer's Hear-off on the Lead is not undone
+//           because the Takes lane beside it reads the default.
 //  UNKNOWN  a route the hardware does not name (USB, Bluetooth) falls back to the device's
 //           name (outputRouteOf), which keeps "MacBook Pro Speakers" muting on older engines.
 //  REFUSED  a mute the engine refused is said out loud and tried again as soon as anything
 //           about that microphone's tracks changes (or the output moves) -- never in a loop.
+//  IN FLIGHT an answer finds its mute by the track it was sent to, whatever key the device
+//           has by then (an In pick, or engaging the loop, re-keys a track mid-command).
 //  PROJECT  a new project starts from nothing.
 //
 // A mute sent while a take is rolling is deferred by the engine until the take ends
@@ -111,6 +117,23 @@ export function isHeardLive(track: Pick<GuardTrack, "monitor" | "armed" | "willA
 const waveDeviceOf = (track: Track | undefined): string =>
   track?.input?.deviceID && track.input.kind !== "midi" ? track.input.deviceID : "";
 
+/** The monitor mode a track is HEARD with. Monitoring belongs to the input device, and the
+ *  vocal loop's Lead and Takes lanes are one microphone that sits on one lane at a time: the
+ *  lane it is not on has no input, and an engine that reports the default ("automatic") for
+ *  such a lane says nothing about the microphone. So a lane of the engaged pair that no
+ *  input feeds reads its partner's mode while the partner has the input. (A current engine
+ *  already answers this way; a mode queued for an input-less pair is reported on both.) */
+export function heardMonitorOf(snapshot: Pick<Snapshot, "tracks" | "loop">, trackId: string | null | undefined): NonNullable<Track["monitor"]> | undefined {
+  const track = trackId ? snapshot.tracks.find((t) => t.id === trackId) : undefined;
+  if (!track) return undefined;
+  const own = track.monitor ?? "automatic";
+  const loop = snapshot.loop;
+  if (!loop?.engaged || track.hasInput !== false) return own;
+  const partnerId = track.id === loop.takesTrackId ? loop.leadTrackId : track.id === loop.leadTrackId ? loop.takesTrackId : "";
+  const partner = partnerId && partnerId !== track.id ? snapshot.tracks.find((t) => t.id === partnerId) : undefined;
+  return partner && partner.hasInput === true && partner.inputType !== "midi" ? partner.monitor ?? "automatic" : own;
+}
+
 /** The guard's view of a snapshot: audio tracks only (a MIDI input makes no feedback). */
 export function guardViewOf(snapshot: Pick<Snapshot, "tracks" | "audio" | "loop">, projectEpoch: number): GuardView {
   const audio: Partial<AudioSelection> = snapshot.audio ?? {};
@@ -134,7 +157,7 @@ export function guardViewOf(snapshot: Pick<Snapshot, "tracks" | "audio" | "loop"
     tracks: snapshot.tracks
       .filter((t) => t.type === "audio" && t.inputType !== "midi" && !t.isGroup && !t.isReturn)
       .map((t) => ({
-        id: t.id, monitor: t.monitor ?? "automatic", armed: t.armed === true,
+        id: t.id, monitor: heardMonitorOf(snapshot, t.id) ?? "automatic", armed: t.armed === true,
         // Absent (an older engine, a fixture): an armed track has an input by definition,
         // and for the rest "has one" keeps the reading the guard always made.
         hasInput: t.hasInput !== false,
@@ -157,8 +180,24 @@ export function guardSig(view: Pick<GuardView, "tracks">, device: string): strin
     .map((t) => `${t.id}:${t.armed ? 1 : 0}:${t.monitor}:${t.hasInput ? 1 : 0}`).join("|");
 }
 
+/** A track no input feeds reports the default mode. While another track of the same device
+ *  has the input, that track's mode is the microphone's -- for every track of the device. */
+function withDeviceModes(view: GuardView): GuardView {
+  if (view.tracks.every((t) => t.hasInput)) return view;
+  const carrierOf = new Map<string, GuardTrack>();
+  for (const t of view.tracks) if (t.hasInput && !carrierOf.has(t.device)) carrierOf.set(t.device, t);
+  return {
+    ...view,
+    tracks: view.tracks.map((t) => {
+      const carrier = t.hasInput ? undefined : carrierOf.get(t.device);
+      return carrier && carrier.monitor !== t.monitor ? { ...t, monitor: carrier.monitor } : t;
+    }),
+  };
+}
+
 /** One look at the session. Idempotent: the same view twice asks for nothing the second time. */
-export function guardObserve(prev: GuardState, view: GuardView): { state: GuardState; actions: GuardAction[] } {
+export function guardObserve(prev: GuardState, seen: GuardView): { state: GuardState; actions: GuardAction[] } {
+  const view = withDeviceModes(seen);
   const fresh = prev.projectEpoch !== view.projectEpoch;
   const base: GuardState = fresh ? { ...GUARD_INITIAL, projectEpoch: view.projectEpoch } : prev;
   const now: GuardOutput = { outputDevice: view.outputDevice, route: view.route };
@@ -180,7 +219,8 @@ export function guardObserve(prev: GuardState, view: GuardView): { state: GuardS
     const device = carrier.device;                          // a chosen input re-keys the track
     if (mutes[device]) continue;
     const sig = guardSig(view, device);
-    // An answer is on its way: guardResult / guardRestored match on the track it was sent to.
+    // An answer is on its way: guardResult / guardRestored find it by the track it was sent
+    // to (inFlightKey), so it may sit under the device's new key meanwhile.
     if (held.status === "sending" || held.status === "restoring") { mutes[device] = held; continue; }
     if (held.status === "failed") { if (!moved && held.sig === sig) mutes[device] = held; continue; }
     const { restoreRefusedAt, ...rest } = held;
@@ -193,14 +233,14 @@ export function guardObserve(prev: GuardState, view: GuardView): { state: GuardS
       if (view.route === "speakers") override = true;
       continue;
     }
-    const seen: GuardMute = mute.status === "pending" && carrier.monitor === "off" ? { ...mute, status: "muted" } : mute;
-    if (isBack(view, seen.from)) {
-      if (seen.restoreRefusedAt === sig) { mutes[device] = seen; continue; }
-      mutes[device] = { ...seen, status: "restoring", sig };
-      actions.push({ kind: "restore", device, trackId: seen.trackId, mode: seen.mode });
+    const landed: GuardMute = mute.status === "pending" && carrier.monitor === "off" ? { ...mute, status: "muted" } : mute;
+    if (isBack(view, landed.from)) {
+      if (landed.restoreRefusedAt === sig) { mutes[device] = landed; continue; }
+      mutes[device] = { ...landed, status: "restoring", sig };
+      actions.push({ kind: "restore", device, trackId: landed.trackId, mode: landed.mode });
       continue;
     }
-    mutes[device] = seen;
+    mutes[device] = landed;
   }
 
   if (view.route === "speakers" && !override) {
@@ -216,18 +256,29 @@ export function guardObserve(prev: GuardState, view: GuardView): { state: GuardS
   return { state: { projectEpoch: view.projectEpoch, output: now, home, override, mutes }, actions };
 }
 
+/** Where the mute a command was sent for lives now. `sentAs` is the device key it had when
+ *  the command left; a snapshot since may have re-keyed the track (an In pick, the loop
+ *  engaging), and guardObserve moved the entry with it. In flight, an entry keeps the track
+ *  it was sent to, so that finds it under any key. */
+function inFlightKey(state: GuardState, sentAs: string, trackId: string, status: "sending" | "restoring"): string | null {
+  const is = (key: string) => state.mutes[key]?.trackId === trackId && state.mutes[key]?.status === status;
+  if (is(sentAs)) return sentAs;
+  return Object.keys(state.mutes).find(is) ?? null;
+}
+
 /** The engine's answer to a mute the guard sent. `ok` covers applied, deferred and queued. */
-export function guardResult(state: GuardState, device: string, trackId: string, ok: boolean): GuardState {
-  const mute = state.mutes[device];
-  if (!mute || mute.trackId !== trackId || mute.status !== "sending") return state;   // superseded
-  return { ...state, mutes: { ...state.mutes, [device]: { ...mute, status: ok ? "pending" : "failed" } } };
+export function guardResult(state: GuardState, sentAs: string, trackId: string, ok: boolean): GuardState {
+  const device = inFlightKey(state, sentAs, trackId, "sending");
+  if (device === null) return state;                                                   // superseded
+  return { ...state, mutes: { ...state.mutes, [device]: { ...state.mutes[device], status: ok ? "pending" : "failed" } } };
 }
 
 /** The engine's answer to a restore. Only now is the mute forgotten; a refused one stays the
  *  guard's, and is asked for again when the device's tracks change. */
-export function guardRestored(state: GuardState, device: string, trackId: string, ok: boolean): GuardState {
+export function guardRestored(state: GuardState, sentAs: string, trackId: string, ok: boolean): GuardState {
+  const device = inFlightKey(state, sentAs, trackId, "restoring");
+  if (device === null) return state;                                                    // superseded
   const mute = state.mutes[device];
-  if (!mute || mute.trackId !== trackId || mute.status !== "restoring") return state;   // superseded
   const { [device]: _done, ...rest } = state.mutes;
   if (ok) return { ...state, mutes: rest };
   return { ...state, mutes: { ...rest, [device]: { ...mute, status: "muted", restoreRefusedAt: mute.sig } } };

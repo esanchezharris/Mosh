@@ -527,3 +527,49 @@ TEST_CASE ("rec_wave gives a new take a new key and starts it at bin 0", "[rec-w
     followRecWaveTake (other, "/takes/c.wav", 0.0, nextKey);
     REQUIRE (other.key == 4);
 }
+
+TEST_CASE ("loop claim: says whether Takes was armed before, for the arm_track log line", "[recording][loop-claim]")
+{
+    // Takes armed on the right input, another track armed too: the claim only disarms the
+    // other one. It armed nothing, so its JSONL must not say "arm_track true".
+    const auto onlyDisarms = planLoopClaim (pairWith ({ { kTakes, kMic, true, true }, { kLead, kMic, true, true } }));
+    REQUIRE_FALSE (onlyDisarms.isNoOp());
+    REQUIRE (onlyDisarms.disarm == std::vector<juce::String> { kLead });
+    REQUIRE (onlyDisarms.takesWasArmed);
+
+    // Armed on one input, moved to the chosen one: still not a new arm.
+    auto moved = pairWith ({ { kTakes, kMic, true, true } });
+    moved.takesPref = kUsb;
+    REQUIRE (planLoopClaim (moved).needsArm);          // not armed on the chosen input yet
+    REQUIRE (planLoopClaim (moved).takesWasArmed);
+
+    // The cases that DO arm it: the owner's (the Lead armed by hand), targeted but unarmed,
+    // nothing at all, and an armed MIDI keyboard on Takes (not a wave arm).
+    REQUIRE_FALSE (planLoopClaim (pairWith ({ { kLead, kMic, true, true } })).takesWasArmed);
+    REQUIRE_FALSE (planLoopClaim (pairWith ({ { kTakes, kMic, true, false } })).takesWasArmed);
+    REQUIRE_FALSE (planLoopClaim (pairWith ({})).takesWasArmed);
+    REQUIRE_FALSE (planLoopClaim (pairWith ({ { kTakes, "midi-keys", false, true } })).takesWasArmed);
+}
+
+TEST_CASE ("the monitor mode a track reports: its input, else what is queued, else its pair's microphone", "[recording]")
+{
+    using mosh::recording::reportedMonitorMode;
+    enum class Mode { off, automatic, on };
+    const std::optional<Mode> none;
+
+    // Nothing feeds it and it has no partner with a microphone: the default.
+    REQUIRE (reportedMonitorMode (none, none, none, Mode::automatic) == Mode::automatic);
+
+    // The bug: the microphone is on the Lead with Hear OFF; the Takes lane has no input and
+    // nothing queued. It used to report "automatic" -- a live microphone that is not there.
+    REQUIRE (reportedMonitorMode<Mode> (none, none, Mode::off, Mode::automatic) == Mode::off);
+    REQUIRE (reportedMonitorMode<Mode> (none, none, Mode::on, Mode::automatic) == Mode::on);
+
+    // A mode queued for the input-less lane is what it will have.
+    REQUIRE (reportedMonitorMode<Mode> (none, Mode::off, none, Mode::automatic) == Mode::off);
+    REQUIRE (reportedMonitorMode<Mode> (none, Mode::off, Mode::on, Mode::automatic) == Mode::off);
+
+    // Its own input always wins: that is the device it is heard through.
+    REQUIRE (reportedMonitorMode<Mode> (Mode::on, Mode::off, Mode::off, Mode::automatic) == Mode::on);
+    REQUIRE (reportedMonitorMode<Mode> (Mode::automatic, none, Mode::off, Mode::off) == Mode::automatic);
+}

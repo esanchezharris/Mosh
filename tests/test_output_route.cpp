@@ -277,3 +277,40 @@ TEST_CASE ("output route, live: every output device on this machine", "[.output-
     }
 }
 #endif
+
+TEST_CASE ("output restore: a timed-out open bars only THAT output", "[output-route][output-restore]")
+{
+    TimedOutOutputs timedOut;
+    CHECK_FALSE (timedOut.contains ("AirPods"));
+
+    // Launch stalls on the saved Bluetooth output; the app runs without audio.
+    timedOut.timedOut ("AirPods");
+    timedOut.timedOut ("AirPods");
+    CHECK (timedOut.contains ("AirPods"));
+
+    // The user picks the headphones by hand, unplugs them and plugs them back in: they
+    // never timed out, so they are put back. (This was a run-wide flag: nothing was.)
+    CHECK_FALSE (timedOut.contains ("External Headphones"));
+    auto f = fellBack();
+    f.intendedOutput = "External Headphones";
+    f.openTimedOut = timedOut.contains (f.intendedOutput);
+    CHECK (planOutputRestore (f) == OutputRestore::apply);
+    // The one that stalled is still never opened unasked.
+    f.intendedOutput = "AirPods";
+    f.openTimedOut = timedOut.contains (f.intendedOutput);
+    CHECK (planOutputRestore (f) == OutputRestore::nothing);
+
+    // A hand pick of another output clears nothing for the one that stalled...
+    timedOut.opened ("External Headphones");
+    CHECK (timedOut.contains ("AirPods"));
+    // ...and a hand pick (or a Retry) that opens the stalled one clears it: it works now.
+    timedOut.opened ("AirPods");
+    CHECK_FALSE (timedOut.contains ("AirPods"));
+    f.openTimedOut = timedOut.contains (f.intendedOutput);
+    CHECK (planOutputRestore (f) == OutputRestore::apply);
+
+    // A launch setup that named no output times out under the empty name: it bars no
+    // named output (the restore's own probe is bounded and records the real name).
+    timedOut.timedOut ({});
+    CHECK_FALSE (timedOut.contains ("External Headphones"));
+}
