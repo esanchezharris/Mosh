@@ -110,6 +110,8 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
 
   // ── read-only media plumbing — presentation data the model can't use ──────────
   get_clip_peaks: "waveform peak arrays for canvas drawing — meaningless to the model",
+  detect_clip_analysis:
+    "read-only tempo and key of a dropped beat, for the first-beat dialog that offers them; the agent keeps detect_clip_bpm (no AI feature in the friends build)",
   file_peaks: "waveform peak arrays for the file browser — meaningless to the model",
   audition_file: "pre-import audition is a listening affordance; the agent can't hear it",
   promote_lora_checkpoint: "the LoRA Lab's Keep verb — it makes one auditioned checkpoint permanent. The decision it records is a listening judgement the agent cannot make (the round that motivated the Lab found a 25-epoch adapter with better character than a 44-epoch one scoring 0.14 higher), and it is the one action in the Lab that is NOT disposable: it writes into the producer's library, outside the edit, where undo does not reach",

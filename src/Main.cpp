@@ -659,6 +659,12 @@ public:
         {
             return moshOps->fetchBeatRecipeProgram (cmd.getProperty ("args", juce::var()));
         });
+        // The listening half of detect_clip_analysis (worker thread). Static: it is
+        // handed a file path the message thread already resolved, and no engine.
+        bridge.setClipAnalysisWorker ([] (const juce::String& clipId, const juce::String& filePath)
+        {
+            return MoshOps::clipAnalysisResult (clipId, juce::File (filePath));
+        });
         bridge.setSnapshotProvider([this] { return moshOps->snapshot(); });
         bridge.setRemoteStartHandler ([this] (const juce::var& args) { return remoteServer->startPairing (args); });
         bridge.setRemoteStopHandler  ([this] (const juce::var&) { return remoteServer->stopServer(); });

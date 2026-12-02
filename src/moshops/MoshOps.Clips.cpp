@@ -19,6 +19,7 @@
 #include "engine/SourceRef.h"
 #include "files/ImportCopy.h"
 #include "audio/BpmEstimate.h"
+#include "audio/ClipAnalysis.h"
 #include <limits>
 
 namespace mosh
@@ -1190,27 +1191,11 @@ static constexpr double kBpmDetectConfidence = 0.10;
 // mosh::bpm::estimate (src/audio/BpmEstimate.h — log spectral flux, a 1/2/4-beat comb and
 // a 120 BPM prior). Pure + deterministic (no service) so it runs inside --selftest.
 // Returns {bpm, confidence}; confidence is the normalized autocorrelation at the winning
-// beat lag (0 == flat/no beat, up toward 1 == a strong periodic pulse).
+// beat lag (0 == flat/no beat, up toward 1 == a strong periodic pulse). The decode is
+// shared with detect_clip_analysis (src/audio/ClipAnalysis.h).
 static std::pair<double, double> detectBpmFromFile (const juce::File& file)
 {
-    juce::AudioFormatManager fm; fm.registerBasicFormats();
-    std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
-    if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0.0)
-        return { 0.0, 0.0 };
-
-    const double sr = reader->sampleRate;
-    const int chans = juce::jmax (1, (int) reader->numChannels);
-    // Analyse at most the first 30s — plenty for a loop, and it bounds the cost.
-    const int n = (int) juce::jmin ((double) reader->lengthInSamples, sr * 30.0);
-    juce::AudioBuffer<float> buf (chans, n);
-    reader->read (&buf, 0, n, 0, true, chans > 1);
-    std::vector<float> mono ((size_t) n, 0.0f);
-    for (int c = 0; c < chans; ++c)
-    {
-        const float* p = buf.getReadPointer (c);
-        for (int i = 0; i < n; ++i) mono[(size_t) i] += p[i] / (float) chans;
-    }
-    const auto est = mosh::bpm::estimate (mono.data(), n, sr);
+    const auto est = mosh::clipanalysis::tempoOf (mosh::clipanalysis::decodeMono (file, mosh::clipanalysis::kTempoSeconds));
     return { est.bpm, est.confidence };
 }
 
@@ -1341,6 +1326,64 @@ juce::var MoshOps::cmdDetectClipBpm (const juce::var& args)
     data->setProperty ("bpm", est.first);
     data->setProperty ("confidence", est.second);
     return okResult ("detect_clip_bpm", var (data));
+}
+
+juce::var MoshOps::cmdDetectClipAnalysis (const juce::var& args)
+{
+    // Read-only: what the first beat's audio says its tempo and key are, for the dialog
+    // that offers them (ui/src/v3/beatSuggest.ts). No transaction, no log line, no event,
+    // no snapshot change, like detect_clip_bpm. A beat with no pulse answers bpm 0 and a
+    // beat with no pitch answers key null; both are ok results, because "nothing heard"
+    // is an answer.
+    //
+    // Two halves. This one resolves the clip to its file and needs the Edit, so it runs
+    // here on the message thread behind execute()'s chokepoints (locks, the transaction
+    // pre-dispatch). The other, clipAnalysisResult, decodes and listens: about 0.17 s for
+    // a WAV and 0.23 s for an MP3 on an M1 Max, measured 2026-12-02, too long to hold the
+    // message thread. The WebView bridge therefore asks for this half alone
+    // (args.__resolveOnly, private to WebBridge.cpp) and runs the other on a worker.
+    // Every other caller (selftest, remote, conformance) gets both halves inline.
+    const auto id = args.getProperty ("clipId", var()).toString();
+    auto* wave = dynamic_cast<te::WaveAudioClip*> (findClip (id));
+    if (wave == nullptr) return errResult ("detect_clip_analysis", "no wave clip: " + id);
+
+    const auto file = wave->getCurrentSourceFile();
+    if ((bool) args.getProperty ("__resolveOnly", false))
+    {
+        auto* data = new DynamicObject();
+        data->setProperty ("clipId", id);
+        data->setProperty ("file", file.getFullPathName());
+        return okResult ("detect_clip_analysis", var (data));
+    }
+    return clipAnalysisResult (id, file);
+}
+
+// The engine-free half of detect_clip_analysis: static, holds no Edit or engine pointer,
+// safe on any thread. It returns the command's whole result envelope, so the worker path
+// and the inline path cannot drift apart.
+juce::var MoshOps::clipAnalysisResult (const juce::String& clipId, const juce::File& file)
+{
+    const auto analysis = mosh::clipanalysis::analyseFile (file);
+    if (! analysis.readable) return errResult ("detect_clip_analysis", "cannot read the audio file");
+
+    auto* data = new DynamicObject();
+    data->setProperty ("clipId", clipId);
+    data->setProperty ("bpm", analysis.tempo.bpm);
+    data->setProperty ("bpmConfidence", analysis.tempo.confidence);
+    if (analysis.key.tonic >= 0)
+    {
+        auto* key = new DynamicObject();
+        key->setProperty ("tonic", mosh::clipanalysis::tonicName (analysis.key.tonic));
+        key->setProperty ("mode", analysis.key.minor ? "minor" : "major");
+        key->setProperty ("confidence", analysis.key.confidence);
+        key->setProperty ("margin", analysis.key.margin);
+        data->setProperty ("key", var (key));
+    }
+    else
+    {
+        data->setProperty ("key", var());   // JSON null: no key was heard
+    }
+    return okResult ("detect_clip_analysis", var (data));
 }
 
 juce::var MoshOps::cmdDuplicateClip (const juce::var& args)

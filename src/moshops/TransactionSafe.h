@@ -150,7 +150,7 @@ inline Class classify (const juce::String& command, juce::String& reason)
         "reset_render_layer", "bypass_layer", "freeze_layer", "unfreeze_layer",
         "bounce_layer_to_clip", "remove_render_layer",
         "render_ahead_arm", "render_ahead_tick",
-        "detect_clip_bpm", "transcribe_clip", "sketch_beatbox", "generate_beat_recipe",
+        "detect_clip_bpm", "detect_clip_analysis", "transcribe_clip", "sketch_beatbox", "generate_beat_recipe",
         "analyze_lyrics", "complete_lyrics", "fill_lyric_gap", "suggest_next_line",
         "regenerate_lyric", "cancel_lyric_job", "accept_lyric_proposal",
         "reject_lyric_proposal", "assert_lyric_line", "get_rhymes",
