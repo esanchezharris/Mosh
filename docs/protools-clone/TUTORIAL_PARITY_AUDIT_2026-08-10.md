@@ -1,5 +1,10 @@
 # Pro Tools tutorial parity audit — 2026-08-10
 
+> **Archived 2026-12-02.** The Pro Tools shell this record describes was retired on 2026-11-23
+> ([shell retirement plan](../SHELL-RETIREMENT-PLAN-2026-11-17.md)); its code is preserved at the
+> tag `archive/shells-2026-11-23`. This is a historical record, not a current parity claim or
+> design commitment.
+
 Base: `f900934d` (`origin/main` after PR #639)
 
 Updated 2026-08-11 on `codex/protools-sa3-tutorial-parity`: the send-control,

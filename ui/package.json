@@ -47,7 +47,6 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.61.0",
-    "@storybook/react-vite": "^10.4.6",
     "@types/node": "^22.19.21",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^18.3.12",
@@ -58,7 +57,6 @@
     "react-doctor": "^0.9.12",
     "react-grab": "^0.2.0",
     "react-scan": "^0.5.7",
-    "storybook": "^10.4.6",
     "tsx": "^4.19.2",
     "typescript": "^5.6.3",
     "vite": "^5.4.11",

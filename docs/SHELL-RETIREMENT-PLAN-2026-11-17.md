@@ -1,9 +1,10 @@
 # Shell retirement plan — 2026-11-17
 
 **Status:** owner chose to retire all four shells (2026-11-17). Step 1 (move the shared
-pieces) merged as #818; step 2 (port the core specs to V3) merged as #819. Step 3 (delete) is
-on `claude/shells-3-delete`; see §5a. The archive tag `archive/shells-2026-11-23` is pushed on
-main 6db1875a. All four decisions in §6 are answered.
+pieces) merged as #818; step 2 (port the core specs to V3) merged as #819; step 3 (delete) merged as
+#820 (§5a); step 4 (docs) is §5b. The archive tag `archive/shells-2026-11-23` is pushed on
+main 6db1875a. All four decisions in §6 are answered. Only the lyrics removal remains, with
+friends slice 2.
 
 **Goal:** make V3 the only interface. Retire Classic, v2 ("Mosh (new)"), Live (clone) and
 Pro Tools, delete their code and tests together, and cut the gate's time to match.
@@ -150,6 +151,19 @@ Slice 2 (AI off) removes the group-3 specs along with the generative UI.
 - **Not done here (step 4):** CLAUDE.md, `CURRENT_STATUS.md`, `FEATURE_AUDIT.md`, and
   archiving the #667 and Pro Tools parity records. Dead skin CSS in `mosh.css` and the unused
   `@storybook/*` devDependencies remain.
+
+## 5b. Step 4 result (2026-12-02)
+
+- **Docs:** CLAUDE.md, AGENTS.md, ARCHITECTURE.md and `CURRENT_STATUS.md` say V3 is the only
+  shell and name the archive tag. `FEATURE_AUDIT.md` was regenerated in step 3 and is current.
+- **Parity records:** every file in `docs/live-clone/` and `docs/protools-clone/` carries an
+  "Archived 2026-12-02" banner and stays in place, so code comments and links that cite them
+  still resolve. The #667 row in CLAUDE.md and `CURRENT_STATUS.md` says archived.
+  `scripts/live11-parity/validate.py` is in no gate, and it already failed on main before this
+  step (a local August screenshot is missing). Its unit tests pass.
+- **Cleanup:** the `ableton`, `fl`, `protools` and `logic` skin token blocks are gone from
+  `mosh.css`. `data-skin="mosh"` stays as a marker. The `storybook` and
+  `@storybook/react-vite` devDependencies and the tsconfig stories exclusion are removed.
 
 ## 6. Owner decisions
 
