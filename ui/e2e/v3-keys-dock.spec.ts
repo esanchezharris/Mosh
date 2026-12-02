@@ -48,6 +48,80 @@ test("A2: Space in the empty Moshi field plays; once the field has text it types
   expect(await playing(page)).toBe(false);
 });
 
+// Space is the transport's from every control that is not a text field. The owner's report:
+// after touching the Grid menu or an AutoTune Key menu, Space re-opened the menu instead of
+// playing, and after "+ Audio track" it added another track. Chromium only: the packaged
+// WKWebView is the owner's WS-space row in docs/VERIFICATION.md.
+test("Space plays from the Grid menu, an AutoTune Key menu after a change, a button and a checkbox", async ({ page }) => {
+  await bootV3(page);
+  const tracks = page.getByTestId("v3-track");
+  const space = async (want: boolean) => {
+    await page.keyboard.press("Space");
+    await expect.poll(() => playing(page)).toBe(want);
+  };
+
+  // a focused button: "+ Audio track" keeps focus after its click
+  const add = page.getByTestId("v3-add-audio");
+  await add.click();
+  await expect(add).toBeFocused();
+  const count = await tracks.count();
+  await space(true);
+  await space(false);
+  await expect(tracks).toHaveCount(count);                 // Space did not click it again
+
+  // the Grid menu
+  const grid = page.getByTestId("v3-timeline-corner").getByLabel("Grid");
+  await grid.focus();
+  await expect(grid).toBeFocused();
+  const division = await grid.inputValue();
+  await space(true);
+  await space(false);
+  await expect(grid).toHaveValue(division);
+  await expect(grid).toBeFocused();
+
+  // an AutoTune Key menu, right after picking a key
+  const newTrack = tracks.last();
+  await newTrack.getByRole("button", { name: /^Select track/ }).click();
+  const inspector = page.getByTestId("v3-inspector");
+  await expect(inspector).toHaveAttribute("data-track-id", (await newTrack.getAttribute("data-track-id"))!);
+  await page.getByTestId("v3-add-plugin").click();
+  const dock = page.getByTestId("v2-plugin-dock");
+  await dock.getByTestId("v2-pb-search").fill("AutoTune");
+  await dock.getByTestId("v2-pb-row").first().click();
+  const tuner = inspector.getByTestId("v3-plugin").last();
+  await expect(tuner).toHaveAttribute("data-plugin-type", "moshAutoTune");
+  const key = tuner.getByLabel("Key", { exact: true });
+  await key.focus();
+  await key.selectOption({ label: "G" });
+  await expect(key).toBeFocused();
+  await space(true);
+  await space(false);
+  await expect(key.locator("option:checked")).toHaveText("G");
+
+  // a checkbox: the plugin browser's "Audio Units" box
+  const box = dock.getByTestId("v2-pb-scan-au");
+  await expect(box).toBeEnabled();
+  await box.focus();
+  await expect(box).toBeFocused();
+  const checked = await box.isChecked();
+  await space(true);
+  await space(false);
+  expect(await box.isChecked()).toBe(checked);             // Space did not toggle it
+
+  // Shift+Space from a control is the transport's too (continue play)
+  await add.focus();
+  await page.keyboard.press("Shift+Space");
+  await expect.poll(() => playing(page)).toBe(true);
+  await expect(tracks).toHaveCount(count);
+
+  // and a text field still types its space
+  const search = dock.getByTestId("v2-pb-search");
+  await search.fill("Auto");
+  await search.press("Space");
+  await expect(search).toHaveValue("Auto ");
+  expect(await playing(page)).toBe(true);                  // untouched by the typed space
+});
+
 test("A7: a live task shows step and elapsed with Stop; after it ends the next edit is its own undo step", async ({ page }) => {
   // Hold the loop's compile call (the second model call) so the task is observably live.
   // Every call answers 503, exactly as the hermetic dev server would, so the loop falls back

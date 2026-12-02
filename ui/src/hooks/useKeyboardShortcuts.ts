@@ -10,6 +10,7 @@ import { qwertyState } from "./useQwertyMidi";
 import { useLive } from "../liveState";
 import { useV3 } from "../v3/shellState";
 import { editorKeyFocused } from "./editorFocus";
+import { isTextEntryElement, keyRebindRecording, textEntryFocused } from "../interaction/textEntry";
 
 const ctx = (): ActionCtx => ({ store: useStore.getState(), pickFiles, pickSaveFile, chat: brainChat });
 
@@ -22,15 +23,17 @@ const NATIVE_MENU_ACTIONS = new Set<string>([EA.UNDO, EA.REDO, EA.CUT, EA.COPY, 
 
 // An EMPTY Moshi prompt passes Space to the transport (nothing to type yet). The classic/v2
 // composer is `.agent-composer`; the V3 dock field is `v3-moshi-field`.
-const emptyAgentPromptSpace = (target: EventTarget | null, action: string): boolean =>
-  action === EA.PLAY_PAUSE &&
+const emptyAgentPrompt = (target: EventTarget | null): boolean =>
   target instanceof HTMLInputElement &&
   (!!target.closest(".agent-composer") || target.matches('[data-testid="v3-moshi-field"]')) &&
   target.value.trim() === "";
+const emptyAgentPromptSpace = (target: EventTarget | null, action: string): boolean =>
+  action === EA.PLAY_PAUSE && emptyAgentPrompt(target);
 
 // A focused range slider owns its arrows (a fader nudge) but has no Space behaviour of its
-// own, so play/pause passes through — Space after touching a fader plays. Range ONLY:
-// checkbox and radio toggle natively on Space, and this hook is shared by every shell.
+// own, so play/pause passes through — Space after touching a fader plays. This is the
+// bubble-phase rule for a play key that is NOT Space-shaped; Space itself is taken earlier
+// by the capture-phase Space guard at the bottom of this hook, for every non-text control.
 const rangeSliderSpace = (target: EventTarget | null, action: string): boolean =>
   action === EA.PLAY_PAUSE
   && ((target instanceof HTMLInputElement && target.type === "range") || isAriaValueControl(target));
@@ -43,16 +46,7 @@ const rangeSliderSpace = (target: EventTarget | null, action: string): boolean =
 // and seed, which Pro Tools shares). Every other shell keeps main's behaviour: its inputs
 // commit on Enter and keep focus, so the menu's ⌘Z must still undo that edit.
 const TEXT_EDIT_MENU_ACTIONS = new Set<string>(["undo", "redo", "cut", "copy", "paste"]);
-const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "url", "number", "tel", "password"]);
 const OWNS_EDIT_KEYS = ".v3-shell, [data-owns-edit-keys]";
-
-/** True while a text-entry element owns focus (range sliders and checkboxes are NOT text). */
-function textEntryFocused(el: Element | null = document.activeElement): boolean {
-  if (!(el instanceof HTMLElement)) return false;
-  if (el instanceof HTMLTextAreaElement) return true;
-  if (el instanceof HTMLInputElement) return TEXT_INPUT_TYPES.has(el.type.toLowerCase());
-  return el.isContentEditable || el.getAttribute("contenteditable") === "true" || el.getAttribute("contenteditable") === "";
-}
 
 /** A focused text-entry element that owns the native-menu Edit actions (see above). */
 function editKeysOwnedByField(el: Element | null = document.activeElement): boolean {
@@ -123,14 +117,17 @@ export function useKeyboardShortcuts() {
       // Packaged WKWebView sometimes retargets a focused range input's Arrow keydown
       // to window. The DOM focus owner is still authoritative: inspector controls keep
       // their arrows until focus actually returns to the arrangement.
-      const keyboardOwner = isEditableTarget(e.target) ? e.target : document.activeElement;
-      if (isEditableTarget(keyboardOwner)
+      const ownsKeys = (el: EventTarget | null) => isEditableTarget(el) || isTextEntryElement(el);
+      const keyboardOwner = ownsKeys(e.target) ? e.target : document.activeElement;
+      if (ownsKeys(keyboardOwner)
         && !emptyAgentPromptSpace(keyboardOwner, action)
         && !rangeSliderSpace(keyboardOwner, action)) return;
-      // Enter and Space activate a focused native button. Let the browser synthesize
-      // its click instead of also running a mapped DAW command (Pro Tools maps Enter
-      // to Return-to-Zero). Custom clip buttons stop propagation in their own key
-      // handler, so arrangement-level keyboard behavior is unchanged.
+      // Enter activates a focused native button. Let the browser synthesize its click
+      // instead of also running a mapped DAW command (Pro Tools maps Enter to
+      // Return-to-Zero). Custom clip buttons stop propagation in their own key handler,
+      // so arrangement-level keyboard behavior is unchanged. Space only gets this far
+      // when it is NOT the play key (the Space guard below takes it otherwise); then it
+      // keeps its native button click too.
       if (nativeButtonActivation(e.target, e) || nativeButtonActivation(keyboardOwner, e)) return;
       if (nativeMenuPresent() && NATIVE_MENU_ACTIONS.has(action)) return;
 
@@ -293,6 +290,50 @@ export function useKeyboardShortcuts() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // The Space guard. Space (play/pause) and Shift+Space (continue play) belong to the
+  // transport wherever focus sits: a button, a checkbox, a radio, a <select>, a slider or
+  // the page. Only a field you type words into keeps them. Without this, clicking the Grid
+  // menu or "+ Audio track" and then pressing Space re-opens the menu or adds another track
+  // instead of playing.
+  //
+  // Capture phase on window, so it runs before any element handler (one that calls
+  // stopPropagation cannot hide the key) and before the browser's default action:
+  // preventDefault on the keydown stops a <select> opening and a button or checkbox arming
+  // its click, and the matching keyup is prevented too so no click is synthesised. The event
+  // is stopped here, so the bubble-phase handler above never sees a guarded Space and the
+  // transport is toggled exactly once.
+  useEffect(() => {
+    let swallowKeyup = false;
+    const isSpace = (e: KeyboardEvent) => e.key === " " || e.code === "Space" || /^(space|spacebar)$/i.test(e.key);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isSpace(e) || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      // The Settings recorder is waiting for the next key: Space must reach it to be bound.
+      if (keyRebindRecording()) return;
+      const action = resolveKey(liveKeymap(), e);
+      if (action !== EA.PLAY_PAUSE && action !== EA.CONTINUE_PLAY) return;   // Space rebound away
+      // WKWebView can retarget a keydown to window; the focus owner is then authoritative.
+      const owner = isTextEntryElement(e.target) ? e.target : document.activeElement;
+      // A text field keeps Space, except the EMPTY Moshi field (nothing to type yet).
+      if (isTextEntryElement(owner) && !emptyAgentPrompt(owner)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      swallowKeyup = true;
+      if (e.repeat) return;   // a held Space is one press, not a play/pause flutter
+      void dispatch(action === EA.PLAY_PAUSE ? "play_pause" : "continue_play");
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!swallowKeyup || !isSpace(e)) return;
+      swallowKeyup = false;
+      e.preventDefault();   // a focused button or checkbox clicks on Space keyup
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+    };
   }, []);
 
   useEffect(() => {

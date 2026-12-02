@@ -8,6 +8,7 @@ import type { CommandResult } from "../types";
 import { useSettings } from "../settings/store";
 import { useLive } from "../liveState";
 import { useV3 } from "../v3/shellState";
+import { beginKeyRebindRecording, endKeyRebindRecording, keyRebindRecording } from "../interaction/textEntry";
 
 const bridgeMock = vi.hoisted(() => ({
   eventHandlers: new Map<string, (raw: unknown) => void>(),
@@ -68,6 +69,7 @@ describe("useKeyboardShortcuts", () => {
     useLive.setState({ settingsOpen: false });
     act(() => root.unmount());
     host.remove();
+    while (keyRebindRecording()) endKeyRebindRecording();
     useStore.setState({
       exec: originalExec,
       selection: new Set<string>(),
@@ -188,21 +190,28 @@ describe("useKeyboardShortcuts", () => {
     promptWrap.remove();
   });
 
-  it("does not hijack Space from a focused native button", () => {
+  it("Space plays from a focused native button and never clicks it", async () => {
     act(() => {
       root.render(React.createElement(Harness));
     });
     const button = document.createElement("button");
+    const clicked = vi.fn();
+    button.addEventListener("click", clicked);
     document.body.appendChild(button);
     button.focus();
-    const event = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true, cancelable: true });
 
-    act(() => {
-      button.dispatchEvent(event);
-    });
+    act(() => { button.dispatchEvent(down); });
+    act(() => { button.dispatchEvent(up); });
 
-    expect(event.defaultPrevented).toBe(false);
-    expect(execCalls).toEqual([]);
+    await vi.waitFor(() =>
+      expect(execCalls).toContainEqual({ command: "set_transport", args: { action: "toggle" } }),
+    );
+    expect(execCalls.filter((c) => c.command === "set_transport")).toHaveLength(1);
+    expect(down.defaultPrevented).toBe(true);   // the button never arms its click
+    expect(up.defaultPrevented).toBe(true);     // and the keyup cannot synthesise one
+    expect(clicked).not.toHaveBeenCalled();
     button.remove();
   });
 
@@ -578,20 +587,200 @@ describe("useKeyboardShortcuts", () => {
     expect(event.defaultPrevented).toBe(true);
   });
 
-  it.each(["checkbox", "radio"])("A2: Space stays with a focused %s (native toggle, no transport)", async (type) => {
+  it.each(["checkbox", "radio"])("Space plays from a focused %s and does not toggle it", async (type) => {
     act(() => root.render(React.createElement(Harness)));
     const box = document.createElement("input");
     box.type = type;
     document.body.appendChild(box);
     box.focus();
-    const event = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true, cancelable: true });
 
-    act(() => { box.dispatchEvent(event); });
+    act(() => { box.dispatchEvent(down); });
+    act(() => { box.dispatchEvent(up); });
     await flushQueue();
 
+    const checked = box.checked;
     box.remove();
+    expect(execCalls).toEqual([toggle]);
+    expect(down.defaultPrevented).toBe(true);
+    expect(up.defaultPrevented).toBe(true);
+    expect(checked).toBe(false);
+  });
+
+  it("Space plays from a focused select (the menu does not open)", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const select = document.createElement("select");
+    select.append(new Option("1/4", "4"), new Option("1/8", "8"));
+    document.body.appendChild(select);
+    select.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+
+    act(() => { select.dispatchEvent(down); });
+    await flushQueue();
+
+    const value = select.value;
+    select.remove();
+    expect(execCalls).toEqual([toggle]);
+    expect(down.defaultPrevented).toBe(true);
+    expect(value).toBe("4");
+  });
+
+  it("Space plays even when the focused control stops propagation (capture beats stopPropagation)", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    const own = vi.fn((e: Event) => e.stopPropagation());
+    button.addEventListener("keydown", own);
+    document.body.appendChild(button);
+    button.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+
+    act(() => { button.dispatchEvent(down); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([toggle]);
+    expect(down.defaultPrevented).toBe(true);
+    expect(own).not.toHaveBeenCalled();   // the guard stopped the event before it got there
+  });
+
+  it("Shift+Space from a focused button continues play", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    const clicked = vi.fn();
+    button.addEventListener("click", clicked);
+    document.body.appendChild(button);
+    button.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", shiftKey: true, bubbles: true, cancelable: true });
+
+    act(() => { button.dispatchEvent(down); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([{ command: "set_transport", args: { action: "continue" } }]);
+    expect(down.defaultPrevented).toBe(true);
+    expect(clicked).not.toHaveBeenCalled();
+  });
+
+  it("a held Space is one press: repeats are swallowed, not dispatched", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    button.focus();
+    const first = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    const held = new KeyboardEvent("keydown", { key: " ", code: "Space", repeat: true, bubbles: true, cancelable: true });
+
+    act(() => { button.dispatchEvent(first); });
+    act(() => { button.dispatchEvent(held); });
+    act(() => { button.dispatchEvent(held); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([toggle]);
+    expect(held.defaultPrevented).toBe(true);
+  });
+
+  it.each(["text", "number", "search"])("Space stays with a focused %s input", async (type) => {
+    act(() => root.render(React.createElement(Harness)));
+    const field = document.createElement("input");
+    field.type = type;
+    document.body.appendChild(field);
+    field.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true, cancelable: true });
+
+    act(() => { field.dispatchEvent(down); });
+    act(() => { field.dispatchEvent(up); });
+    await flushQueue();
+
+    field.remove();
     expect(execCalls).toEqual([]);
-    expect(event.defaultPrevented).toBe(false);
+    expect(down.defaultPrevented).toBe(false);
+    expect(up.defaultPrevented).toBe(false);
+  });
+
+  it("Space stays with a focused textarea and a contentEditable element", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const area = document.createElement("textarea");
+    const rich = document.createElement("div");
+    rich.setAttribute("contenteditable", "true");
+    rich.tabIndex = 0;
+    document.body.append(area, rich);
+    const events: KeyboardEvent[] = [];
+    for (const el of [area, rich]) {
+      el.focus();
+      const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+      events.push(down);
+      act(() => { el.dispatchEvent(down); });
+    }
+    await flushQueue();
+
+    area.remove();
+    rich.remove();
+    expect(execCalls).toEqual([]);
+    expect(events.map((e) => e.defaultPrevented)).toEqual([false, false]);
+  });
+
+  it("Mod/Ctrl/Alt+Space is not the guard's: a focused button keeps it", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    button.focus();
+    const events = [{ metaKey: true }, { ctrlKey: true }, { altKey: true }].map((mod) =>
+      new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true, ...mod }));
+
+    for (const e of events) act(() => { button.dispatchEvent(e); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([]);
+    expect(events.map((e) => e.defaultPrevented)).toEqual([false, false, false]);
+  });
+
+  it("stands down while the Settings key-rebind recorder is waiting, so Space can be bound", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    button.focus();
+    // The recorder, as SettingsPanel installs it: a LATER capture listener on window.
+    const recorded: string[] = [];
+    const recorder = (ev: KeyboardEvent) => {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      recorded.push(ev.key);
+      window.removeEventListener("keydown", recorder, true);
+      endKeyRebindRecording();
+    };
+    beginKeyRebindRecording();
+    window.addEventListener("keydown", recorder, true);
+
+    act(() => { button.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true })); });
+    await flushQueue();
+
+    expect(recorded).toEqual([" "]);
+    expect(execCalls).toEqual([]);          // the recorder got Space; the transport did not
+
+    // Recorder done: the next Space is the transport's again.
+    act(() => { button.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true })); });
+    await flushQueue();
+    button.remove();
+    expect(execCalls).toEqual([toggle]);
+  });
+
+  it("when Space is rebound away from play, a focused button keeps its native Space", async () => {
+    useSettings.setState({ keyOverrides: { mosh: { "key.play_pause": "P" } } });
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    button.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+
+    act(() => { button.dispatchEvent(down); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([]);
+    expect(down.defaultPrevented).toBe(false);
   });
 
   function v3DockField(value: string): { dock: HTMLDivElement; field: HTMLInputElement } {
