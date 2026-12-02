@@ -3,6 +3,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MixInspector, acceptsTrackPreset, inspectorHasForbiddenTabs, pluginDropIndex, trackPresetLabel } from "./MixInspector";
 import { useStore } from "../store";
+import { ContextMenu } from "./ContextMenu";
+import { useV3 } from "./shellState";
 import type { CommandResult, Plugin, Snapshot, Track } from "../types";
 import { PANELS } from "./panels/registry";
 import type { PanelDef, PanelProps, SummaryContext } from "./panels/types";
@@ -49,6 +51,7 @@ describe("v3 Mix inspector", () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+    act(() => useV3.setState({ context: null }));
   });
 
   it("draws its sliders as the knob-less V3 range (.rng with the fill published as --pct)", () => {
@@ -185,6 +188,95 @@ describe("v3 Mix inspector", () => {
       { trackId: "t1", index: 2, toIndex: 3 },
       { trackId: "t1", index: 2, toIndex: 1 },
     ]);
+  });
+
+  // ── right-click a plugin's header: Move up / Move down / Remove ──
+  describe("plugin row menu", () => {
+    const menu = () => host.querySelector<HTMLElement>('[data-testid="v3-context"]');
+    const item = (id: "up" | "down" | "remove") => host.querySelector<HTMLButtonElement>(`[data-testid="v3-context-plugin-${id}"]`)!;
+    const rightClick = (el: Element) => {
+      const e = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 30, clientY: 40 });
+      act(() => { el.dispatchEvent(e); });
+      return e;
+    };
+    const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    const removes = () => calls.filter((c) => c.command === "remove_plugin").map((c) => c.args);
+    const open = () => {
+      const snap = chain();
+      useStore.setState({ snapshot: snap });
+      act(() => root.render(React.createElement(React.Fragment, null,
+        React.createElement(MixInspector, { snapshot: snap }), React.createElement(ContextMenu))));
+    };
+
+    it("opens from the header only, at the pointer, and takes the native menu's place", () => {
+      open();
+      expect(menu()).toBeNull();
+      // The body of the row (its controls) is not the handle: no plugin menu from there.
+      const body = rightClick(row(2));
+      expect(body.defaultPrevented).toBe(false);
+      expect(menu()).toBeNull();
+
+      const e = rightClick(handle(2));
+      expect(e.defaultPrevented).toBe(true);
+      expect(useV3.getState().context).toEqual({
+        kind: "plugin", x: 30, y: 40, chain: { kind: "track", trackId: "t1" }, index: 2, prevIndex: 1, nextIndex: 3,
+      });
+      expect(menu()!.getAttribute("data-kind")).toBe("plugin");
+      expect([...menu()!.querySelectorAll(".mi span")].map((el) => el.textContent)).toEqual(["Move up", "Move down", "Remove"]);
+      expect(item("up").disabled).toBe(false);
+      expect(item("down").disabled).toBe(false);
+      expect(calls.filter((c) => c.command !== "list_presets")).toEqual([]);   // opening the menu changes nothing
+    });
+
+    it("Move up and Move down send one reorder_plugin to the neighbour's chain index, then close", () => {
+      open();
+      rightClick(handle(2));
+      click(item("up"));
+      expect(menu()).toBeNull();
+      rightClick(handle(2));
+      click(item("down"));
+      expect(menu()).toBeNull();
+      expect(reorders()).toEqual([
+        { trackId: "t1", index: 2, toIndex: 1 },
+        { trackId: "t1", index: 2, toIndex: 3 },
+      ]);
+      expect(removes()).toEqual([]);
+    });
+
+    it("Move up is disabled on the first plugin and Move down on the last; a disabled item sends nothing", () => {
+      open();
+      rightClick(handle(1));
+      expect(item("up").disabled).toBe(true);
+      expect(item("down").disabled).toBe(false);
+      click(item("up"));
+      expect(menu()).not.toBeNull();        // a disabled item neither runs nor closes
+
+      rightClick(handle(3));
+      expect(item("up").disabled).toBe(false);
+      expect(item("down").disabled).toBe(true);
+      click(item("down"));
+      expect(reorders()).toEqual([]);
+    });
+
+    it("a chain of one has nowhere to move: both moves disabled, Remove still offered", () => {
+      const snap = snapshot();
+      useStore.setState({ snapshot: snap });
+      act(() => root.render(React.createElement(React.Fragment, null,
+        React.createElement(MixInspector, { snapshot: snap }), React.createElement(ContextMenu))));
+      rightClick(handle(0));
+      expect(item("up").disabled).toBe(true);
+      expect(item("down").disabled).toBe(true);
+      expect(item("remove").disabled).toBe(false);
+    });
+
+    it("Remove sends one remove_plugin for that row and closes", () => {
+      open();
+      rightClick(handle(3));
+      click(item("remove"));
+      expect(removes()).toEqual([{ trackId: "t1", index: 3 }]);
+      expect(reorders()).toEqual([]);
+      expect(menu()).toBeNull();
+    });
   });
 
   it("hands a panel its track, a run() scoped to that track, and its summary the track", async () => {

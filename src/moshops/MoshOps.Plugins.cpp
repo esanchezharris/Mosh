@@ -927,24 +927,78 @@ juce::var MoshOps::cmdRemovePlugin (const juce::var& args)
     return okResult ("remove_plugin");
 }
 
+// reorder_plugin {trackId, index, toIndex}: `index` is the plugin's raw chain index (the one
+// the snapshot publishes); `toIndex` is the raw index it ends up at once it has been taken
+// out of its old slot. Everything is decided before a transaction opens (2026-12-01):
+//  - `toIndex` is required. Tracktion's insertPlugin appends on a missing (-1) or
+//    out-of-range index, which put the plugin AFTER the hidden fader that
+//    ensureVolumePlugin adds lazily: a "move to the end" silently became post-fader.
+//  - The fader, the metering tap and the mute gate are fixed mixer elements, hidden from
+//    `plugins`; they are not rack plugins and cannot be moved.
+//  - `toIndex` is clamped to [first visible, last visible + 1] of the chain WITHOUT the
+//    moved plugin, so no request can land a plugin outside the span of the rack plugins.
+//  - A move that changes nothing answers ok {moved:false} and opens no transaction (an
+//    empty one is a dead undo step), logged undoable:false.
 juce::var MoshOps::cmdReorderPlugin (const juce::var& args)
 {
     auto* track = findTrack (args.getProperty ("trackId", var()).toString());
     if (track == nullptr) return errResult ("reorder_plugin", "no track");
     const int from = (int) args.getProperty ("index", -1);
-    const int to   = (int) args.getProperty ("toIndex", -1);
     auto plugins = track->pluginList.getPlugins();
-    if (from < 0 || from >= plugins.size()) return errResult ("reorder_plugin", "bad index");
+    if (from < 0 || from >= plugins.size() || plugins[from] == nullptr)
+        return errResult ("reorder_plugin", "bad index");
 
+    auto isFixedMixerElement = [] (te::Plugin* pl)
+    {
+        return dynamic_cast<te::VolumeAndPanPlugin*> (pl) != nullptr
+            || dynamic_cast<te::LevelMeterPlugin*> (pl) != nullptr
+            || dynamic_cast<TrackMutePlugin*> (pl) != nullptr;
+    };
     te::Plugin::Ptr p = plugins[from];
+    if (isFixedMixerElement (p.get()))
+        return errResult ("reorder_plugin", "that slot is a fixed mixer element");
+    const auto toArg = args.getProperty ("toIndex", var());
+    if (! (toArg.isInt() || toArg.isInt64() || toArg.isDouble()))
+        return errResult ("reorder_plugin", "missing 'toIndex'");
+
+    // The visible span in post-removal indices (what insertPlugin's index means once the
+    // plugin is out of the list).
+    int firstVisible = -1, lastVisible = -1;
+    for (int i = 0, j = 0; i < plugins.size(); ++i)
+    {
+        if (i == from) continue;
+        if (plugins[i] != nullptr && ! isFixedMixerElement (plugins[i].get()))
+        {
+            if (firstVisible < 0) firstVisible = j;
+            lastVisible = j;
+        }
+        ++j;
+    }
+    // Alone in the rack: there is nothing to be ordered against, so it stays put.
+    const double toRaw = (double) toArg;
+    const int dest = firstVisible < 0 ? from
+                   : toRaw <= (double) firstVisible ? firstVisible
+                   : toRaw >= (double) (lastVisible + 1) ? lastVisible + 1
+                   : (int) toRaw;
+
+    auto* data = new DynamicObject();
+    data->setProperty ("toIndex", dest);
+    if (dest == from)
+    {
+        data->setProperty ("moved", false);
+        logLine ("reorder_plugin", args, true, {}, false);
+        return okResult ("reorder_plugin", var (data));
+    }
+
     beginTxn ("reorder_plugin");
     p->removeFromParent();
-    track->pluginList.insertPlugin (p, to, nullptr);
+    track->pluginList.insertPlugin (p, dest, nullptr);
     synchronisePlaybackGraph();
+    data->setProperty ("moved", true);
     logLine ("reorder_plugin", args, true, {}, true);
     emitSnapshotInvalidated();
     reactiveTouchTrack (args.getProperty ("trackId", var()).toString());   // Phase 3
-    return okResult ("reorder_plugin");
+    return okResult ("reorder_plugin", var (data));
 }
 
 // ── Gesture coalescing ────────────────────────────────────────────────────────

@@ -117,13 +117,22 @@ function PluginRow({ plugin, trackId, track, sampleRate, scope, prevIndex, nextI
         if (toIndex !== null) void exec("reorder_plugin", { trackId, index: from, toIndex });
       }}>
       <div className="hdr" data-testid="v3-plugin-handle" draggable tabIndex={0}
-        title="Drag to reorder (or Alt+Up / Alt+Down)"
+        title="Drag to reorder (or Alt+Up / Alt+Down). Right-click for more."
         onDragStart={(e) => {
           draggingPlugin = { trackId, index: plugin.index };
           e.dataTransfer.setData("text/plain", plugin.name);   // a drag with no payload never starts
           e.dataTransfer.effectAllowed = "move";
         }}
         onDragEnd={() => { draggingPlugin = null; setDropSide(null); }}
+        onContextMenu={(e) => {
+          // The row's own menu (ContextMenu.tsx), from the header only: a right-click on a
+          // panel control below it is not a request to move or remove the plugin.
+          e.preventDefault();
+          useV3.getState().setContext({
+            kind: "plugin", x: e.clientX, y: e.clientY, chain: { kind: "track", trackId },
+            index: plugin.index, prevIndex, nextIndex,
+          });
+        }}
         onKeyDown={(e) => {
           // The keyboard path: a drag is not reachable without a pointer.
           if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;

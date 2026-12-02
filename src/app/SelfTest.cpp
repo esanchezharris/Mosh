@@ -4431,6 +4431,134 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "reorder_plugin with a bad from-index errors");
     }
 
+    // ─── PLG-REORDER-GUARD: reorder_plugin decides everything before a transaction ───
+    // The track's fader, metering tap and mute gate sit in the same Tracktion list as the
+    // rack plugins but are hidden from `plugins`. Before this guard a missing or too-large
+    // toIndex appended the plugin after the fader (post-fader, silently), `index` could
+    // address a hidden element, and a move to its own slot recorded a dead undo step.
+    section ("PLG-REORDER-GUARD: toIndex clamp, hidden mixer elements, no-op");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        // The rack as the snapshot shows it: type names in chain order.
+        auto rack = [&] (const String& tid) -> String {
+            StringArray order; auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty ("plugins", var()).getArray())
+                for (auto& p : *arr) order.add (p.getProperty ("type", var()).toString());
+            return order.joinIntoString (",");
+        };
+        auto idxOf = [&] (const String& tid, const String& list, const String& type) -> int {
+            auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty (juce::Identifier (list), var()).getArray())
+                for (auto& p : *arr) if (p.getProperty ("type", var()).toString() == type) return (int) p.getProperty ("index", -1);
+            return -1;
+        };
+        // Raw indices of the rack plugins, lowest and highest.
+        auto rackSpan = [&] (const String& tid) -> std::pair<int, int> {
+            int lo = 1 << 30, hi = -1; auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty ("plugins", var()).getArray())
+                for (auto& p : *arr)
+                { const int i = (int) p.getProperty ("index", -1); lo = juce::jmin (lo, i); hi = juce::jmax (hi, i); }
+            return { lo, hi };
+        };
+        auto reorder = [&] (const String& tid, int index, const var& toIndex) {
+            auto* o = new DynamicObject();
+            o->setProperty ("trackId", tid); o->setProperty ("index", index);
+            if (! toIndex.isVoid()) o->setProperty ("toIndex", toIndex);
+            return cmd (ops, "reorder_plugin", var (o));
+        };
+        auto movedOf = [] (const var& r) { return r["data"].getProperty ("moved", var()); };
+
+        const auto gt = cmd (ops, "create_track", args1 ("name", "Reorder Guard"))["data"].getProperty ("trackId", var()).toString();
+        check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "compressor" }})))
+                   && ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "reverb" }})))
+                   && ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "delay" }}))),
+               "PLG-REORDER-GUARD: three effects loaded");
+        // The first fader touch materialises the hidden fader at the raw end of the list.
+        check (ok (cmd (ops, "set_track_volume", objN ({{ "trackId", gt }, { "db", -3.0 }}))), "PLG-REORDER-GUARD: fader touched");
+        const int faderIdx = idxOf (gt, "mixerPlugins", "volume");
+        const auto span0 = rackSpan (gt);
+        check (rack (gt) == "compressor,reverb,delay", "PLG-REORDER-GUARD: rack is C,R,D (" + rack (gt) + ")");
+        check (faderIdx > span0.second, "PLG-REORDER-GUARD: the hidden fader sits after the rack (fader "
+                   + String (faderIdx) + ", rack " + String (span0.first) + ".." + String (span0.second) + ")");
+
+        // Too-large toIndex: the end of the RACK, never past the fader.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = reorder (gt, idxOf (gt, "plugins", "compressor"), 99);
+            check (ok (r) && (bool) movedOf (r), "PLG-REORDER-GUARD: toIndex 99 is ok and reports moved:true");
+            check (rack (gt) == "reverb,delay,compressor", "PLG-REORDER-GUARD: toIndex 99 lands last in the rack (" + rack (gt) + ")");
+            check (idxOf (gt, "mixerPlugins", "volume") > rackSpan (gt).second && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: ...and still ahead of the fader (rack span unchanged)");
+            check ((int) r["data"].getProperty ("toIndex", -1) == idxOf (gt, "plugins", "compressor"),
+                   "PLG-REORDER-GUARD: the result names the index it landed at");
+            check (undoDepth() == depthBefore + 1, "PLG-REORDER-GUARD: a real move is ONE undo step");
+            check (ok (cmd (ops, "undo")) && rack (gt) == "compressor,reverb,delay" && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: undo restores C,R,D (" + rack (gt) + ")");
+        }
+        // Negative toIndex: the front of the rack, never ahead of a hidden element before it.
+        {
+            const auto r = reorder (gt, idxOf (gt, "plugins", "delay"), -5);
+            check (ok (r) && (bool) movedOf (r) && rack (gt) == "delay,compressor,reverb" && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: a negative toIndex lands first in the rack, span unchanged (" + rack (gt) + ")");
+            check (ok (cmd (ops, "undo")) && rack (gt) == "compressor,reverb,delay", "PLG-REORDER-GUARD: ...and undoes");
+        }
+        // Refusals: nothing moves, no transaction opens.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const auto missing = reorder (gt, idxOf (gt, "plugins", "compressor"), var());
+            check (! ok (missing) && errorOf (missing) == "missing 'toIndex'",
+                   "PLG-REORDER-GUARD: no toIndex is an error, not an append (" + errorOf (missing) + ")");
+            const auto fader = reorder (gt, faderIdx, span0.first);
+            check (! ok (fader) && errorOf (fader) == "that slot is a fixed mixer element",
+                   "PLG-REORDER-GUARD: the hidden fader cannot be moved (" + errorOf (fader) + ")");
+            const int gateIdx = idxOf (gt, "mixerPlugins", "moshTrackMute");
+            const auto gate = reorder (gt, gateIdx, span0.second);
+            check (gateIdx >= 0 && ! ok (gate) && errorOf (gate) == "that slot is a fixed mixer element",
+                   "PLG-REORDER-GUARD: the hidden mute gate cannot be moved (" + errorOf (gate) + ")");
+            check (rack (gt) == "compressor,reverb,delay" && idxOf (gt, "mixerPlugins", "volume") == faderIdx
+                       && idxOf (gt, "mixerPlugins", "moshTrackMute") == gateIdx,
+                   "PLG-REORDER-GUARD: the refusals changed nothing");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "PLG-REORDER-GUARD: the refusals opened no transaction");
+        }
+        // No-ops: ok {moved:false}, no transaction, logged undoable:false.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const int reverbIdx = idxOf (gt, "plugins", "reverb");
+            const auto same = reorder (gt, reverbIdx, reverbIdx);
+            check (ok (same) && movedOf (same).isBool() && ! (bool) movedOf (same),
+                   "PLG-REORDER-GUARD: a move to its own slot is ok {moved:false}");
+            const auto last = cmd (ops, "get_command_log", args1 ("limit", 1))["data"].getProperty ("entries", var());
+            check (last.size() == 1 && last[0].getProperty ("command", var()).toString() == "reorder_plugin"
+                       && last[0].getProperty ("undoable", var()).isBool() && ! (bool) last[0].getProperty ("undoable", var()),
+                   "PLG-REORDER-GUARD: the no-op is logged undoable:false");
+            // The last rack plugin sent "to the end": before the guard this hopped the fader.
+            const auto end = reorder (gt, idxOf (gt, "plugins", "delay"), 99);
+            check (ok (end) && ! (bool) movedOf (end), "PLG-REORDER-GUARD: the last plugin sent to 99 stays put (moved:false)");
+            const auto front = reorder (gt, idxOf (gt, "plugins", "compressor"), -1);
+            check (ok (front) && ! (bool) movedOf (front), "PLG-REORDER-GUARD: the first plugin sent to -1 stays put (moved:false)");
+            check (rack (gt) == "compressor,reverb,delay" && rackSpan (gt) == span0 && idxOf (gt, "mixerPlugins", "volume") == faderIdx,
+                   "PLG-REORDER-GUARD: the no-ops changed nothing (" + rack (gt) + ")");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "PLG-REORDER-GUARD: the no-ops opened no transaction (undo depth unchanged)");
+        }
+        // Alone in the rack: nothing to be ordered against, wherever it is sent.
+        {
+            const auto solo = cmd (ops, "create_track", args1 ("name", "Reorder Solo"))["data"].getProperty ("trackId", var()).toString();
+            check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", solo }, { "type", "compressor" }})))
+                       && ok (cmd (ops, "set_track_volume", objN ({{ "trackId", solo }, { "db", -3.0 }}))),
+                   "PLG-REORDER-GUARD: a one-plugin track with a fader");
+            const int at = idxOf (solo, "plugins", "compressor"), soloFader = idxOf (solo, "mixerPlugins", "volume");
+            const int depthBefore = undoDepth();
+            const auto r = reorder (solo, at, 99);
+            check (ok (r) && ! (bool) movedOf (r) && idxOf (solo, "plugins", "compressor") == at
+                       && idxOf (solo, "mixerPlugins", "volume") == soloFader && undoDepth() == depthBefore,
+                   "PLG-REORDER-GUARD: the only rack plugin sent to 99 stays ahead of the fader, no undo step");
+        }
+    }
+
     // ─── Master-bus plugins: host plugins (limiter, bus EQ, …) on getMasterPluginList(),
     // mirroring the per-track plugin commands one level up (no trackId). Built-ins only
     // (compressor/reverb/4bandEq/delay) — deterministic, no VST3 dependency — plus one

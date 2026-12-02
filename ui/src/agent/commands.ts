@@ -210,7 +210,7 @@ export const AGENT_COMMANDS: AgentCommand[] = [
   { command: "load_preset", desc: "Load a preset onto a track's instrument as one undo step (file from list_presets). A .vital targets the track's hosted Vital only (never another synth); a .json targets the built-in 4OSC and sets its whole patch (waves, filter, unison and every parameter). This is how a melodic track gets a REAL sound instead of the default patch", args: [S("trackId"), S("file", true, "preset file path from list_presets"), N("index", false, "target a specific plugin chain position; omit to auto-find the instrument")] },
   { command: "set_plugin_param", desc: "Set a plugin parameter (0-1) by chain index + param index", args: [S("trackId"), N("index"), N("paramIndex"), N("value", true, "0-1")] },
   { command: "bypass_plugin", desc: "Bypass/enable a plugin in a track's chain", args: [S("trackId"), N("index"), B("bypassed")] },
-  { command: "reorder_plugin", desc: "Move a plugin to a new chain position", args: [S("trackId"), N("index"), N("toIndex")] },
+  { command: "reorder_plugin", desc: "Move a plugin to a new chain position: toIndex is the index it ends up at once taken out of its old slot, clamped to the visible chain (never past the track's hidden fader). A move that changes nothing is ok {moved:false} with no undo step", args: [S("trackId"), N("index"), N("toIndex")] },
   { command: "open_plugin_editor", desc: "Pop out a plugin's native editor window", args: [S("trackId"), N("index")] },
   { command: "remove_plugin", desc: "Remove a plugin from a track's chain", args: [S("trackId"), N("index")] },
 

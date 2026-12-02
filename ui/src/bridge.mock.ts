@@ -5110,8 +5110,15 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "remove_plugin": { const f = findPlugin(str(args.trackId), num(args.index)); if (!f) return err(command, "plugin not found"); pushUndo(); f.track.plugins!.splice(f.idx, 1); reindex(f.track); invalidate(); return ok(command); }
     case "reorder_plugin": {
       const f = findPlugin(str(args.trackId), num(args.index)); if (!f) return err(command, "plugin not found");
-      const to = num(args.toIndex); if (to < 0 || to >= f.track.plugins!.length) return ok(command);
-      pushUndo(); const [p] = f.track.plugins!.splice(f.idx, 1); f.track.plugins!.splice(to, 0, p); reindex(f.track); invalidate(); return ok(command);
+      // As the engine (cmdReorderPlugin): toIndex is required and clamped to the rack (the
+      // mock keeps no hidden mixer elements in `plugins`, so the rack is the whole list);
+      // a move that changes nothing is ok {moved:false} with no undo step.
+      if (typeof args.toIndex !== "number" || Number.isNaN(args.toIndex)) return err(command, "missing 'toIndex'");
+      const others = f.track.plugins!.length - 1;
+      const to = others === 0 ? f.idx : Math.trunc(Math.min(others, Math.max(0, args.toIndex)));
+      if (to === f.idx) return ok(command, { moved: false, toIndex: f.track.plugins![f.idx].index });
+      pushUndo(); const [p] = f.track.plugins!.splice(f.idx, 1); f.track.plugins!.splice(to, 0, p); reindex(f.track); invalidate();
+      return ok(command, { moved: true, toIndex: p.index });
     }
     case "set_plugin_param": {
       const badGesture = gestureArgError(args); if (badGesture) return err(command, badGesture);

@@ -18,6 +18,7 @@ export function clampMenu(x: number, y: number, width: number, height: number, v
 }
 
 type ClipMenu = Extract<V3ContextMenu, { kind: "clip" }>;
+type PluginMenu = Extract<V3ContextMenu, { kind: "plugin" }>;
 
 // The V3 context menu: one component, one open menu at a time (useV3.context), branching on
 // its kind. It closes on Escape (the shared Escape stack, so it is the topmost thing Escape
@@ -31,8 +32,8 @@ export function ContextMenu() {
   const setContext = useV3((s) => s.setContext);
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
-  // The plugin-row kind is in the union for the inspector's row menu; nothing opens it yet.
-  const open = ctx !== null && ctx.kind !== "plugin";
+  // A plugin row on the master chain has no menu yet (the master inspector opens it).
+  const open = ctx !== null && !(ctx.kind === "plugin" && ctx.chain.kind !== "track");
 
   useEffect(() => {
     if (!open) return;
@@ -67,7 +68,9 @@ export function ContextMenu() {
     <div ref={ref} className="ctx-menu open" role="menu" data-testid="v3-context" data-kind={ctx.kind}
       style={{ top: at.y - (origin?.top ?? 0), left: at.x - (origin?.left ?? 0) }} onMouseLeave={close}
       onContextMenu={(e) => e.preventDefault()}>
-      {ctx.kind === "clip" ? <ClipItems ctx={ctx} close={close} /> : <ArrangeItems close={close} />}
+      {ctx.kind === "clip" ? <ClipItems ctx={ctx} close={close} />
+        : ctx.kind === "plugin" ? <PluginItems ctx={ctx} close={close} />
+        : <ArrangeItems close={close} />}
     </div>
   );
 }
@@ -131,6 +134,37 @@ function ArrangeItems({ close }: { close: () => void }) {
       <button type="button" className="mi" role="menuitem" data-testid="v3-context-add-midi"
         disabled={editLocked} title={wait} onClick={() => add("insert_midi_track")}>
         <span>Add MIDI track</span>
+      </button>
+    </>
+  );
+}
+
+/** A plugin row's menu, opened from the row's header in the inspector. Move up / Move down
+ *  are the header's Alt+Up / Alt+Down (one reorder_plugin to the visible neighbour's chain
+ *  index) and are disabled at the ends of the chain; Remove is one undo step. A track the
+ *  engine will not edit (frozen) answers through lastError, as the drag does. */
+function PluginItems({ ctx, close }: { ctx: PluginMenu; close: () => void }) {
+  const exec = useStore((s) => s.exec);
+  if (ctx.chain.kind !== "track") return null;
+  const trackId = ctx.chain.trackId;
+  const move = (toIndex: number | undefined) => {
+    if (toIndex !== undefined) void exec("reorder_plugin", { trackId, index: ctx.index, toIndex });
+    close();
+  };
+  return (
+    <>
+      <button type="button" className="mi" role="menuitem" data-testid="v3-context-plugin-up"
+        disabled={ctx.prevIndex === undefined} onClick={() => move(ctx.prevIndex)}>
+        <span>Move up</span><kbd>⌥↑</kbd>
+      </button>
+      <button type="button" className="mi" role="menuitem" data-testid="v3-context-plugin-down"
+        disabled={ctx.nextIndex === undefined} onClick={() => move(ctx.nextIndex)}>
+        <span>Move down</span><kbd>⌥↓</kbd>
+      </button>
+      <div className="sep" />
+      <button type="button" className="mi danger" role="menuitem" data-testid="v3-context-plugin-remove"
+        onClick={() => { void exec("remove_plugin", { trackId, index: ctx.index }); close(); }}>
+        <span>Remove</span>
       </button>
     </>
   );

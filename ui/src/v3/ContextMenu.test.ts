@@ -140,8 +140,26 @@ describe("V3 context menu", () => {
     } finally { w.mockRestore(); h.mockRestore(); }
   });
 
-  it("the plugin-row kind is in the union but opens nothing yet", () => {
-    act(() => useV3.getState().setContext({ kind: "plugin", x: 1, y: 2, chain: { kind: "track", trackId: "keys" }, index: 3 }));
+  it("a plugin row's menu moves and removes on its track; Escape closes it without a command", () => {
+    const open = () => act(() => useV3.getState().setContext({ kind: "plugin", x: 1, y: 2, chain: { kind: "track", trackId: "keys" }, index: 3, nextIndex: 5 }));
+    open();
+    expect(menu()!.getAttribute("data-kind")).toBe("plugin");
+    expect(q<HTMLButtonElement>('[data-testid="v3-context-plugin-up"]')!.disabled).toBe(true);
+    act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(menu()).toBeNull();
+    expect(exec).not.toHaveBeenCalled();
+
+    open();
+    act(() => q('[data-testid="v3-context-plugin-down"]')!.click());
+    expect(exec.mock.calls).toEqual([["reorder_plugin", { trackId: "keys", index: 3, toIndex: 5 }]]);
+    expect(menu()).toBeNull();
+    open();
+    act(() => q('[data-testid="v3-context-plugin-remove"]')!.click());
+    expect(exec.mock.calls[1]).toEqual(["remove_plugin", { trackId: "keys", index: 3 }]);
+  });
+
+  it("a plugin row on the master chain opens nothing yet", () => {
+    act(() => useV3.getState().setContext({ kind: "plugin", x: 1, y: 2, chain: { kind: "master" }, index: 0 }));
     expect(menu()).toBeNull();
   });
 });
