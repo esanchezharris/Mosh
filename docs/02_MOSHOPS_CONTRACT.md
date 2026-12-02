@@ -49,6 +49,7 @@ Every command: **validate → begin a Tracktion undo transaction (if undoable) �
 | `set_clip_warp` | `{clipId, autoTempo, mode?, sourceBpm?, detect?}` | ✓ | `{clipId, autoTempo, stretchMode}` | `snapshot_invalidated` |
 | `stretch_clip` | `{clipId, length? \| bars?}` | ✓ | `{clipId, sourceBpm, length}` | `snapshot_invalidated` |
 | `detect_clip_bpm` | `{clipId}` | ✗ (read-only) | `{clipId, bpm, confidence}` | — |
+| `detect_clip_analysis` | `{clipId}` | ✗ (read-only) | `{clipId, bpm, bpmConfidence, key: {tonic, mode, confidence, margin} \| null}` | — |
 | `list_loras` | `{}` | ✗ (read-only) | `{loras: [{name, displayName, trigger, hint, notes, rank, sha12, valid, reason?}], dir}` | — |
 | `add_automation_point` | `{trackId, pluginIndex, paramIndex, time, value: 0-1}` | ✓ | `{pointIndex}` | `snapshot_invalidated` |
 | `remove_automation_point` | `{trackId, pluginIndex, paramIndex, pointIndex}` | ✓ | — | `snapshot_invalidated` |
@@ -530,4 +531,33 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
   controller is never mirrored, so it is checked against the named track alone.
 - The claim is validated before its first write: a retarget whose input is still recording is
   refused (`Stop recording before starting a take`) instead of failing after the disarms.
+
+## The first beat's tempo and key: `detect_clip_analysis`, `session.key.explicit` (2026-12-02)
+
+- `detect_clip_analysis {clipId}` reads a wave clip's source file once and answers its tempo (the
+  first 30 s, the same numbers as `detect_clip_bpm`) and its key (the first 45 s,
+  `src/audio/KeyEstimate.h`). Read-only like `detect_clip_bpm`: no transaction, no log line, no
+  event, no snapshot change. `bpm: 0` (no pulse) and `key: null` (nothing pitched) are ok answers.
+  `tonic` is spelt with sharps, as `set_key` takes it; `mode` is `major` or `minor`. `confidence`
+  is the correlation with the key's profile and `margin` its lead over the best key that is not
+  its relative; they only choose the UI's wording. Errors: `no wave clip: <id>`, `cannot read
+  the audio file`. `detect_clip_bpm` is unchanged.
+- It is a UI command (`UI_ONLY_COMMANDS`), not an agent command, `Class::Async` for agent
+  transactions and `Unguarded` for multiplayer locks.
+- From the WebView it runs in two halves, because listening to a four-minute file measured
+  170 ms (WAV) to 226 ms (MP3) on an M1 Max: the bridge sends the command through
+  `MoshOps::execute()` with a private `__resolveOnly` arg (clip → file, behind the usual
+  chokepoints) and runs `MoshOps::clipAnalysisResult` on a worker (`setClipAnalysisWorker`).
+  Selftest, remote and conformance callers get both halves inline; the result is the same
+  envelope either way (BEAT-KEY compares them).
+- Snapshot, additive: `session.key.explicit` is true once the project holds a stored tonic
+  (`set_key`), so the A minor the engine reports for a new song can be told from a key somebody
+  chose.
+- The estimator is checked against synthesised chords only (`MoshTests "[key]"`,
+  `"[clipanalysis]"`, BEAT-KEY). Its accuracy on real beats is unmeasured:
+  `scripts/verify-hardware/key_bakeoff.py` and the owner's START-key row are where that gets a
+  number.
+- Nothing new mutates. The UI's Accept is existing commands: `batch_begin {name:"Beat tempo and
+  key"}`, `set_tempo`, `set_plugin_param` (AutoTune Key / Scale on the Lead and Takes lanes),
+  `batch_end` (one undo step; no batch when nothing differs), then `set_key` (`undoable:false`).
 
