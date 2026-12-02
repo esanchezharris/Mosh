@@ -362,6 +362,10 @@
   width: auto; height: auto; min-height: 0; max-width: 100%; min-width: 0; overflow: hidden;
   color: var(--text); font-size: 10px;
 }
+/* The same collision hands every card the piano roll's pop-in (mosh.css `.pr`). It may play
+   once, as the card appears. A reorder moves the card's DOM node, which would restart it:
+   MixInspector marks a card settled when the first run ends, and from then on it is off. */
+.v3-shell .insp .pr[data-settled] { animation: none; }
 .v3-shell .insp .pr .hdr { display: flex; align-items: center; gap: 6px; min-width: 0; }
 /* The header is the drag handle for reordering the chain (MixInspector.tsx). WebKit needs
    -webkit-user-drag on a non-link element, and text selection must not win the gesture. */

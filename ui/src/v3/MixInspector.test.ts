@@ -121,6 +121,33 @@ describe("v3 Mix inspector", () => {
   const handle = (index: number) => row(index).querySelector<HTMLElement>('[data-testid="v3-plugin-handle"]')!;
   const reorders = () => calls.filter((c) => c.command === "reorder_plugin").map((c) => c.args);
 
+  // The card's entry animation plays once. A reorder moves the card's DOM node, and a moved
+  // node restarts a CSS animation unless something turns it off: the card says when it has
+  // settled, and shell.css keys `animation: none` on that.
+  it("a card is settled once its own entry animation ends, and stays settled when the chain is reordered", () => {
+    const snap = chain();
+    snap.tracks[0]!.plugins!.forEach((p, i) => { (p as { itemId?: string }).itemId = `item-${i}`; });
+    useStore.setState({ snapshot: snap });
+    act(() => root.render(React.createElement(MixInspector, { snapshot: snap })));
+    expect(row(1).hasAttribute("data-settled")).toBe(false);   // still settling in: the animation may run
+
+    fire(handle(1), "animationend");                           // a child's animation bubbling through is not the card's
+    expect(row(1).hasAttribute("data-settled")).toBe(false);
+    fire(row(1), "animationend");
+    expect(row(1).hasAttribute("data-settled")).toBe(true);
+    expect(row(2).hasAttribute("data-settled")).toBe(false);   // each card on its own
+
+    // The same card, moved to the end of the chain: still settled (so nothing replays).
+    const moved = chain();
+    const [tune, filter, comp] = snap.tracks[0]!.plugins!;
+    moved.tracks[0]!.plugins = [{ ...filter!, index: 1 }, { ...comp!, index: 2 }, { ...tune!, index: 3 }];
+    useStore.setState({ snapshot: moved });
+    act(() => root.render(React.createElement(MixInspector, { snapshot: moved })));
+    expect(row(3).textContent).toContain("Tune");
+    expect(row(3).hasAttribute("data-settled")).toBe(true);
+    expect(row(1).hasAttribute("data-settled")).toBe(false);
+  });
+
   it("dragging a plugin's header below another row moves it there", () => {
     const snap = chain();
     useStore.setState({ snapshot: snap });
