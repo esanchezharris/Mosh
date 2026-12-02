@@ -758,14 +758,34 @@ private:
     te::Clip* loopFindContribution (const juce::String& passId);
     te::AudioTrack* loopLeadTrack();
     te::AudioTrack* loopTakesTrack();
+    /** What a loop start did to the record targets: where the pass records (`trackId` is
+        the Takes lane, `deviceID` its wave input) and which tracks lost their wave arm to
+        make Takes the only one. `trackId` is empty when nothing was claimed. */
+    struct LoopClaim { juce::String trackId, deviceID; juce::StringArray disarmed; };
+    /** Makes the Takes lane the SOLE wave record target (recording::planLoopClaim): every
+        other wave arm comes off, Takes is targeted and armed on the planned input, and the
+        monitor mode follows a retarget. MIDI arms are left alone. A strict no-op -- no
+        writes, no log lines -- when Takes already is the sole target, which is what every
+        Keep / Again restart sees. Returns false with `reason` when Takes has no usable
+        input; nothing is changed in that case. */
+    bool loopClaimRecordTarget (LoopClaim& claim, juce::String& reason);
     /** Starts a capture at startQn. `bypassCountIn` is what makes Keep and Again feel
         continuous: the producer is already playing, so the pre-roll would be an
-        interruption. Returns false (with `reason` filled) when nothing could roll — no
-        audio device, no record-active input — and mints NO pass in that case. */
-    bool loopStartCapture (double startQn, bool bypassCountIn, juce::String& reason);
+        interruption. Claims the Takes lane first (loopClaimRecordTarget), then VERIFIES the
+        start: the transport is recording and the Takes input is recording. Returns false
+        (with `reason` filled) when nothing could roll — no audio device, no usable input,
+        a start that did not take — and mints NO pass in that case. */
+    bool loopStartCapture (double startQn, bool bypassCountIn, juce::String& reason, LoopClaim& claim);
+    /** Stamps a loop result with what the start did: data.recordTarget {trackId, deviceID}
+        when it is rolling, data.disarmed [trackId...] when the claim disarmed anything. */
+    void loopStampClaim (juce::DynamicObject& data, const LoopClaim& claim, bool rolling);
     /** Plays (never records) from startQn. Same graceful-false contract as above. */
     bool loopStartPlayback (double startQn, juce::String& reason);
-    struct LoopFinalized { bool landed = false; juce::String passId; juce::String clipId; juce::var stopResult; };
+    /** `strayTrackName`: a take landed, but on this track instead of Takes (landed stays
+        false). Unreachable while the claim holds; Keep / Again name it instead of saying
+        "Nothing was captured" (recording::loopLandingError). */
+    struct LoopFinalized { bool landed = false; juce::String passId; juce::String clipId; juce::var stopResult;
+                           juce::String strayTrackName; };
     /** Lands the current capture: a FRESH transaction, then the stop (stopRecordingAndLand
         with `stopArgs`, whose result is returned as stopResult), then identity on whatever
         landed and the "only the newest unkept take is audible" mute pass. */

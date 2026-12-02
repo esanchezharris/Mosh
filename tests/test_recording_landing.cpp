@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "moshops/LoopRecordTarget.h"
 #include "moshops/RecordingLanding.h"
 
 TEST_CASE ("recording landing reports new clips", "[recording]")
@@ -113,4 +114,201 @@ TEST_CASE ("an input-monitor change mid-take is deferred, not finalized", "[reco
     // Not recording: apply immediately, same as always.
     REQUIRE_FALSE (shouldDeferMonitorChange (false, true));
     REQUIRE_FALSE (shouldDeferMonitorChange (false, false));
+}
+
+// -- MOSHI-LOOP: the Takes lane is the sole wave record target (LoopRecordTarget.h) --------
+namespace
+{
+using mosh::recording::InputTarget;
+using mosh::recording::LoopClaimRequest;
+using mosh::recording::planLoopClaim;
+
+const juce::String kLead ("1010"), kTakes ("1013"), kAdlibs ("1020"), kKeys ("1030");
+const juce::String kMic ("wavein_31"), kUsb ("wavein_40"), kKeyboard ("midi_kbd");
+
+LoopClaimRequest pairWith (std::vector<InputTarget> targets)
+{
+    LoopClaimRequest request;
+    request.targets = std::move (targets);
+    request.takesId = kTakes;
+    request.leadId = kLead;
+    request.waveDevices = { kMic, kUsb };
+    return request;
+}
+}
+
+TEST_CASE ("loop claim: the owner case -- Lead armed by hand, Takes untargeted", "[recording][loop-claim]")
+{
+    // arm_track on the Lead moved the only microphone off Takes (setTarget move=true), then
+    // set_track_input stored the choice on the Lead. loop_record used to roll on the Lead.
+    auto request = pairWith ({ { kLead, kMic, true, true } });
+    request.leadPref = kMic;
+
+    const auto plan = planLoopClaim (request);
+    REQUIRE (plan.usable());
+    REQUIRE (plan.takesDevice == kMic);
+    REQUIRE (plan.disarm == std::vector<juce::String> { kLead });
+    REQUIRE (plan.needsRetarget);
+    REQUIRE (plan.needsArm);
+    REQUIRE (plan.dropTakesFrom.empty());
+    REQUIRE (plan.carryMonitorFrom.isEmpty());   // same microphone: its monitor mode is already right
+    REQUIRE_FALSE (plan.isNoOp());
+}
+
+TEST_CASE ("loop claim: Takes already the sole wave target is a strict no-op", "[recording][loop-claim]")
+{
+    // What every Keep / Again restart sees. Nothing to write, nothing to log.
+    auto request = pairWith ({ { kTakes, kMic, true, true } });
+    request.takesPref = kMic;
+    request.leadPref = kMic;
+
+    const auto plan = planLoopClaim (request);
+    REQUIRE (plan.isNoOp());
+    REQUIRE (plan.takesDevice == kMic);
+    REQUIRE (plan.disarm.empty());
+    REQUIRE_FALSE (plan.needsRetarget);
+    REQUIRE_FALSE (plan.needsArm);
+
+    // Still a no-op with no stored choice anywhere: the input Takes is wired to stands.
+    REQUIRE (planLoopClaim (pairWith ({ { kTakes, kUsb, true, true } })).isNoOp());
+    REQUIRE (planLoopClaim (pairWith ({ { kTakes, kUsb, true, true } })).takesDevice == kUsb);
+}
+
+TEST_CASE ("loop claim: nothing armed (a reopened project, a changed input device)", "[recording][loop-claim]")
+{
+    // No destinations at all: Takes takes the first wave input and is armed on it.
+    const auto bare = planLoopClaim (pairWith ({}));
+    REQUIRE (bare.usable());
+    REQUIRE (bare.takesDevice == kMic);
+    REQUIRE (bare.needsRetarget);
+    REQUIRE (bare.needsArm);
+    REQUIRE (bare.disarm.empty());
+
+    // Targeted but the arm is gone: arm only, no retarget.
+    const auto unarmed = planLoopClaim (pairWith ({ { kTakes, kMic, true, false } }));
+    REQUIRE (unarmed.takesDevice == kMic);
+    REQUIRE_FALSE (unarmed.needsRetarget);
+    REQUIRE (unarmed.needsArm);
+    REQUIRE_FALSE (unarmed.isNoOp());
+}
+
+TEST_CASE ("loop claim: device precedence", "[recording][loop-claim]")
+{
+    // Takes' own choice beats the Lead's, which beats whatever is wired.
+    auto request = pairWith ({ { kLead, kMic, true, true } });
+    request.takesPref = kUsb;
+    request.leadPref = kMic;
+    REQUIRE (planLoopClaim (request).takesDevice == kUsb);
+
+    request.takesPref.clear();
+    REQUIRE (planLoopClaim (request).takesDevice == kMic);
+
+    // No stored choice: the input live on Takes, then the one live on the Lead.
+    REQUIRE (planLoopClaim (pairWith ({ { kTakes, kUsb, true, false }, { kLead, kMic, true, true } })).takesDevice == kUsb);
+    REQUIRE (planLoopClaim (pairWith ({ { kLead, kUsb, true, true } })).takesDevice == kUsb);
+
+    // Nothing wired, nothing chosen: the first wave input.
+    REQUIRE (planLoopClaim (pairWith ({})).takesDevice == kMic);
+}
+
+TEST_CASE ("loop claim: a stored choice whose device is absent is no choice", "[recording][loop-claim]")
+{
+    // The interface the project was saved with is unplugged. Honouring the stale id would
+    // make every restart plan a retarget that can never complete (and log each time).
+    auto request = pairWith ({ { kTakes, kMic, true, true } });
+    request.takesPref = "wavein_gone";
+    request.leadPref = "wavein_gone";
+
+    const auto plan = planLoopClaim (request);
+    REQUIRE (plan.takesDevice == kMic);
+    REQUIRE (plan.isNoOp());
+
+    // A MIDI device id stored as the choice is not a wave input either.
+    request.takesPref = kKeyboard;
+    REQUIRE (planLoopClaim (request).takesDevice == kMic);
+
+    // And an input that is still listed on a destination but is no longer live is skipped.
+    auto stale = pairWith ({ { kTakes, "wavein_gone", true, true } });
+    const auto replanned = planLoopClaim (stale);
+    REQUIRE (replanned.takesDevice == kMic);
+    REQUIRE (replanned.needsRetarget);
+    REQUIRE (replanned.dropTakesFrom == std::vector<juce::String> { "wavein_gone" });
+}
+
+TEST_CASE ("loop claim: no wave input means nothing rolls", "[recording][loop-claim]")
+{
+    auto request = pairWith ({ { kKeys, kKeyboard, false, true } });
+    request.waveDevices.clear();
+    request.takesPref = kMic;
+
+    const auto plan = planLoopClaim (request);
+    REQUIRE_FALSE (plan.usable());
+    REQUIRE_FALSE (plan.isNoOp());
+    REQUIRE (plan.disarm.empty());   // refusing mutates nothing
+
+    // No Takes lane, no plan.
+    LoopClaimRequest unpaired;
+    unpaired.waveDevices = { kMic };
+    REQUIRE_FALSE (planLoopClaim (unpaired).usable());
+}
+
+TEST_CASE ("loop claim: every other wave arm comes off, MIDI arms stay", "[recording][loop-claim]")
+{
+    // Two armed tracks capture the same voice twice, and the copy off Takes is never a Part.
+    // An armed instrument track is a keyboard the producer is playing: left alone.
+    auto request = pairWith ({ { kTakes, kMic, true, true },
+                               { kAdlibs, kUsb, true, true },
+                               { kLead, kUsb, true, false },      // wired, not armed: nothing to take off
+                               { kKeys, kKeyboard, false, true },
+                               { kTakes, kKeyboard, false, true } });   // a MIDI input on Takes is not ours either
+    request.takesPref = kMic;
+
+    const auto plan = planLoopClaim (request);
+    REQUIRE (plan.takesDevice == kMic);
+    REQUIRE (plan.disarm == std::vector<juce::String> { kAdlibs });
+    REQUIRE (plan.dropTakesFrom.empty());
+    REQUIRE_FALSE (plan.needsRetarget);
+    REQUIRE_FALSE (plan.needsArm);
+    REQUIRE_FALSE (plan.isNoOp());
+
+    // A track armed on two inputs is disarmed once.
+    auto twice = pairWith ({ { kLead, kMic, true, true }, { kLead, kUsb, true, true } });
+    REQUIRE (planLoopClaim (twice).disarm == std::vector<juce::String> { kLead });
+}
+
+TEST_CASE ("loop claim: a retarget to another input drops the old one and carries the monitor mode", "[recording][loop-claim]")
+{
+    // Takes is wired to the built-in mic; the producer then chose the interface.
+    auto request = pairWith ({ { kTakes, kMic, true, true } });
+    request.takesPref = kUsb;
+
+    const auto plan = planLoopClaim (request);
+    REQUIRE (plan.takesDevice == kUsb);
+    REQUIRE (plan.needsRetarget);
+    REQUIRE (plan.needsArm);
+    REQUIRE (plan.dropTakesFrom == std::vector<juce::String> { kMic });
+    REQUIRE (plan.carryMonitorFrom == kMic);
+
+    // The singer was heard through the hand-armed Lead on another input: carry that one.
+    auto viaLead = pairWith ({ { kLead, kMic, true, true } });
+    viaLead.takesPref = kUsb;
+    REQUIRE (planLoopClaim (viaLead).carryMonitorFrom == kMic);
+}
+
+TEST_CASE ("loop: count-in, and the sentences Keep / Again answer with", "[recording][loop-claim]")
+{
+    using namespace mosh::recording;
+
+    REQUIRE (loopInCountIn (true, 1.5, 2.0));          // pre-roll before the entry
+    REQUIRE_FALSE (loopInCountIn (true, 2.0, 2.0));    // the downbeat itself is the take
+    REQUIRE_FALSE (loopInCountIn (true, 3.0, 2.0));
+    REQUIRE_FALSE (loopInCountIn (false, 1.5, 2.0));   // not recording: never a count-in
+
+    REQUIRE (loopLandingError ({}) == "Nothing was captured");
+    REQUIRE (loopLandingError ("Lead vocal") == "The take landed on \"Lead vocal\", not the Takes lane");
+
+    REQUIRE (loopCountInRefusal().startsWith ("Still counting in"));
+    REQUIRE (loopCountInRefusal().endsWith ("wait for the downbeat"));
+    REQUIRE (loopNoInputReason().startsWith ("The Takes lane has no usable input"));
+    REQUIRE (loopStartFailedReason() == "Recording did not start on the Takes lane");
 }

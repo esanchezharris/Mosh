@@ -2263,9 +2263,55 @@ function loopFinalizeCapture(): MockLoopClip | null {
   return clip;
 }
 
-/** Mint the next pass and roll. Mirrors the engine's loopStartCapture: the transport is
- *  recording AND playing, parked at the listening cursor. */
-function loopStartCapture(startQn: number): void {
+/** What a loop start did (MoshOps.Loop.cpp's LoopClaim plus whether it rolled). */
+interface MockLoopStart {
+  applied: boolean;
+  reason?: string;
+  recordTarget?: { trackId: string; deviceID: string };
+  disarmed?: string[];
+}
+
+/** The result fields a loop start adds: `recordTarget` only while rolling, `disarmed` only
+ *  when the claim took an arm off (the engine's loopStampClaim). */
+const loopStartFields = (start: MockLoopStart): Record<string, unknown> => ({
+  ...(start.applied && start.recordTarget ? { recordTarget: start.recordTarget } : {}),
+  ...(start.disarmed && start.disarmed.length > 0 ? { disarmed: start.disarmed } : {}),
+});
+
+/** Mirrors MoshOps::loopClaimRecordTarget (planned by src/moshops/LoopRecordTarget.h): the
+ *  Takes lane becomes the SOLE wave record target. Every other armed audio lane is disarmed
+ *  (instrument tracks keep their keyboard), Takes is armed, and the input is the first of:
+ *  Takes' own choice, the Lead's, the first enabled wave input. A stored choice that is not
+ *  a live wave input counts as no choice. Nothing changes when there is no usable input. */
+function loopClaimRecordTarget(): MockLoopStart {
+  const takes = loopTakesTrack();
+  if (!takes) return { applied: false, reason: "Pick a track on the Mac first" };
+  const outcome = mockArmOutcome();
+  if ("error" in outcome) return { applied: false, reason: outcome.error };
+  const live = MOCK_NO_INPUT ? [] : MOCK_WAVE_INPUTS.filter((input) => input.enabled).map((input) => input.deviceID);
+  const present = (deviceID: string | undefined): deviceID is string => !!deviceID && live.includes(deviceID);
+  const deviceID = [takes.input?.deviceID, loopLeadTrack()?.input?.deviceID].find(present) ?? live[0];
+  if (!deviceID)
+    return { applied: false, reason: "The Takes lane has no usable input — pick one in the track's In menu" };
+  const disarmed: string[] = [];
+  for (const track of snapshot.tracks) {
+    if (track.id === takes.id || !track.armed || track.isInstrument) continue;
+    track.armed = false;
+    disarmed.push(track.id);
+  }
+  takes.armed = true;
+  return { applied: true, recordTarget: { trackId: takes.id, deviceID }, disarmed };
+}
+
+/** Claim the Takes lane, then mint the next pass and roll. Mirrors the engine's
+ *  loopStartCapture: the transport is recording AND playing, parked at the listening cursor;
+ *  a start that cannot roll mints no pass and says why. */
+function loopStartCapture(startQn: number): MockLoopStart {
+  const claim = loopClaimRecordTarget();
+  if (!claim.applied) {
+    invalidate();
+    return claim;
+  }
   mockLoop.passCounter += 1;
   mockLoop.current = { passId: `mock-pass-${mockLoop.passCounter}`, entryQn: startQn, order: mockLoop.passCounter };
   mockLoop.entryQn = startQn;
@@ -2274,7 +2320,13 @@ function loopStartCapture(startQn: number): void {
   startPlayback();
   emit("transport", snapshot.transport);
   invalidate();
+  return claim;
 }
+
+/** recording::loopInCountIn — the playhead is still before the pass's entry. */
+const loopCountingIn = (): boolean =>
+  snapshot.transport.recording && mockLoop.current !== null
+  && snapshot.transport.position < loopQnToSeconds(mockLoop.current.entryQn);
 
 function loopStartPlayback(startQn: number): void {
   snapshot.transport = { ...snapshot.transport, recording: false, playing: true, position: loopQnToSeconds(startQn) };
@@ -4342,11 +4394,16 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         if (!setup.ok) return setup;
       }
       if (snapshot.transport.recording) return err(command, "Already recording — Stop first");
-      loopStartCapture(mockLoop.listeningQn);
+      const start = loopStartCapture(mockLoop.listeningQn);
+      // The engine's contract for a start that did not roll: ok, applied:false, a reason,
+      // and no pass named (MoshOps.Loop.cpp).
+      if (!start.applied)
+        return loopResult(command, args, `Not recording: ${start.reason}`,
+          { currentId: null, entryQn: mockLoop.listeningQn, reason: start.reason, ...loopStartFields(start) }, false);
       // currentId + entryQn: the engine's loop_record data shape (MoshOps.Loop.cpp).
       return loopResult(command, args, `Rolling from bar ${loopQnToBar(mockLoop.listeningQn).toFixed(1)}`,
         { passId: mockLoop.current?.passId ?? null, currentId: mockLoop.current?.passId ?? null,
-          entryQn: mockLoop.listeningQn });
+          entryQn: mockLoop.listeningQn, ...loopStartFields(start) });
     }
     case "loop_keep":
     case "loop_again": {
@@ -4359,6 +4416,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (recording) {
         if (requested && requested !== currentId)
           return err(command, "finish this pass first — only the current recording can be kept while rolling");
+        // Inside the count-in there is no take yet: refused, the transport untouched
+        // (recording::loopCountInRefusal; the phone gates the same moment as `busy`).
+        if (loopCountingIn()) return err(command, "Still counting in — wait for the downbeat");
       } else {
         const resolved = requested || mockLoop.lastId || "";
         if (!resolved || !loopFind(resolved))
@@ -4391,17 +4451,21 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       mockLoop.reviewId = targetId;
       // …and roll straight into the next pass. `applied` is the CLIP EDIT, which has
       // already committed by here; whether the loop could roll again is the separate,
-      // secondary `restarted` (MoshOps.Loop.cpp). The mock's transport always rolls.
-      loopStartCapture(mockLoop.listeningQn);
+      // secondary `restarted` (MoshOps.Loop.cpp), with its reason folded into `detail`.
+      const start = loopStartCapture(mockLoop.listeningQn);
+      const restart = { restarted: start.applied, ...(start.applied ? {} : { reason: start.reason }),
+        ...loopStartFields(start) };
       const label = mockLoopState().contributions.find((part) => part.id === targetId)?.label ?? "that part";
       const bar = loopQnToBar(mockLoop.listeningQn).toFixed(1);
-      return loopResult(command, args,
-        keeping ? `Kept ${label}; recording from bar ${bar}` : `Redoing ${label} from bar ${bar}`,
+      const detail = start.applied
+        ? (keeping ? `Kept ${label}; recording from bar ${bar}` : `Redoing ${label} from bar ${bar}`)
+        : `${keeping ? "Kept" : "Rejected"} ${label}; recording did not restart: ${start.reason}`;
+      return loopResult(command, args, detail,
         keeping
           ? { keptId: targetId, clipId: found.clip.id, listeningQn: mockLoop.listeningQn,
-              currentId: mockLoop.current?.passId ?? null, restarted: true }
+              currentId: mockLoop.current?.passId ?? null, ...restart }
           : { rejectedId: targetId, listeningQn: mockLoop.listeningQn,
-              currentId: mockLoop.current?.passId ?? null, restarted: true });
+              currentId: mockLoop.current?.passId ?? null, ...restart });
     }
     case "loop_hear": {
       if (!loopEngaged()) return err(command, "the loop is not set up — pick a Lead track first");

@@ -471,6 +471,19 @@ void MoshOps::timerCallback()
         emit ("transport", transportToVar());
     wasPlaying = playing;
 
+    // A Booth pass that some OTHER stop ended -- Tracktion's own stopIfRecording, a device
+    // that went away -- leaves loopCurrent_ naming a capture that is gone. Commands forget
+    // it when they next run (loopForgetStaleCapture); doing it here too means the Booth, the
+    // quick-record strip and the phone stop showing a pass the moment it stops existing,
+    // without waiting for a button. Never inside a command: loopFinalizeCapture stops the
+    // transport before it clears the pass, and a command that services the message loop
+    // (a render waiting on its sources) must not have the pass pulled from under it.
+    if (execDepth_ == 0 && loopForgetStaleCapture())
+    {
+        emit ("loop", loopStateVar());
+        emitSnapshotInvalidated();
+    }
+
     // Live-note safety net. Force-release any voice past its own TTL — which covers both
     // a blip's short lifetime and a held note whose note-off never arrived (WebView crash,
     // frozen page, dropped event). Running it here means it lives in the native process
