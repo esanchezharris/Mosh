@@ -4864,6 +4864,123 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (eng.edit().getMasterPluginList().getPlugins().isEmpty(), "synthetic internal plugin cleaned up -- master bus fully empty for later sections");
     }
 
+    // ─── The Master row (V3) puts the master chain under the mouse: a dial drag on a master
+    // plugin sends many set_master_plugin_param calls sharing one `gesture` id, and they
+    // must be ONE undo step, as set_plugin_param's are. Also here: a full master bus and a
+    // reorder that moves nothing are refused / answered BEFORE any transaction opens. ───
+    section ("MASTER-GESTURE: master param drag is one undo step");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        auto masterOrder = [&] () -> String {
+            StringArray order;
+            auto plugins = ops.snapshot().getProperty ("master", var()).getProperty ("plugins", var());
+            if (auto* arr = plugins.getArray())
+                for (auto& p : *arr) order.add (p.getProperty ("type", var()).toString());
+            return order.joinIntoString (",");
+        };
+        // Parameter 0 of the master plugin at `index`, normalised; -1 when absent.
+        auto param0 = [&] (int index) -> double {
+            auto plugins = ops.snapshot().getProperty ("master", var()).getProperty ("plugins", var());
+            if (auto* arr = plugins.getArray())
+                for (auto& p : *arr)
+                    if ((int) p.getProperty ("index", -1) == index)
+                    {
+                        auto params = p.getProperty ("params", var());
+                        if (auto* ps = params.getArray())
+                            for (auto& pp : *ps)
+                                if ((int) pp.getProperty ("index", -1) == 0)
+                                    return (double) pp.getProperty ("value", -1.0);
+                    }
+            return -1.0;
+        };
+        auto setParam = [&] (double value, const var& gesture) {
+            auto* o = new DynamicObject();
+            o->setProperty ("index", 0); o->setProperty ("paramIndex", 0); o->setProperty ("value", value);
+            if (! gesture.isVoid()) o->setProperty ("gesture", gesture);
+            return cmd (ops, "set_master_plugin_param", var (o));
+        };
+        auto near = [] (double a, double b) { return std::abs (a - b) < 0.02; };
+
+        check (masterOrder().isEmpty(), "MASTER-GESTURE starts with a clean master bus");
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "compressor" }}))), "compressor loaded on the master");
+        check (ok (setParam (0.2, var())), "a plain set_master_plugin_param (no gesture) ok");
+        check (near (param0 (0), 0.2), "the plain call set the value");
+
+        // One drag: three calls, one gesture id, one undo step.
+        const int beforeDrag = undoDepth();
+        check (ok (setParam (0.4, "master-drag-1")), "drag call 1 ok");
+        check (undoDepth() == beforeDrag + 1, "the first call of a drag opens one undo step");
+        check (ok (setParam (0.6, "master-drag-1")), "drag call 2 ok");
+        check (ok (setParam (0.8, "master-drag-1")), "drag call 3 ok");
+        check (undoDepth() == beforeDrag + 1, "the later calls of the drag join that step (still one)");
+        check (near (param0 (0), 0.8), "the drag's last value is the value");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.2), "ONE undo takes back the whole master drag");
+        check (undoDepth() == beforeDrag, "and the undo stack is back where the drag began");
+        check (ok (cmd (ops, "redo")) && near (param0 (0), 0.8), "ONE redo puts the whole drag back");
+
+        // A second drag (another id) is its own step; so is a call with no gesture.
+        const int beforeSecond = undoDepth();
+        check (ok (setParam (0.5, "master-drag-2")) && ok (setParam (0.3, "master-drag-2")), "a second drag ok");
+        check (undoDepth() == beforeSecond + 1, "a second drag is one more step, not part of the first");
+        check (ok (setParam (0.35, var())) && undoDepth() == beforeSecond + 2, "a call without a gesture is its own step");
+        check (ok (setParam (0.45, "master-drag-2")) && undoDepth() == beforeSecond + 3,
+               "a finished drag's id does not join across another step");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.35), "undo the late call");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.3), "undo the plain call");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.8), "undo the second drag in one step");
+
+        // A malformed gesture is refused before anything is touched.
+        {
+            const int depth = undoDepth();
+            auto bad = setParam (0.9, "not a valid id!");
+            check (! ok (bad) && errorOf (bad).startsWith ("bad gesture"), "a malformed gesture is refused");
+            auto notString = setParam (0.9, 7);
+            check (! ok (notString) && errorOf (notString).startsWith ("bad gesture"), "a non-string gesture is refused");
+            check (undoDepth() == depth && near (param0 (0), 0.8), "a refused gesture opens no step and changes nothing");
+        }
+
+        // A reorder that moves nothing: ok {moved:false}, no transaction.
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "reverb" }}))), "reverb loaded on the master");
+        {
+            const int depth = undoDepth();
+            auto same = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", 0 }}));
+            check (ok (same) && ! (bool) same["data"].getProperty ("moved", true), "reorder to the same slot answers moved:false");
+            auto front = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", -1 }}));
+            check (ok (front) && ! (bool) front["data"].getProperty ("moved", true), "the first plugin moved earlier stays (moved:false)");
+            auto end = cmd (ops, "reorder_master_plugin", objN ({{ "index", 1 }, { "toIndex", 99 }}));
+            check (ok (end) && ! (bool) end["data"].getProperty ("moved", true), "the last plugin moved later stays (moved:false)");
+            check (undoDepth() == depth && masterOrder() == "compressor,reverb", "a reorder that moves nothing opens no undo step");
+            auto moved = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", 1 }}));
+            check (ok (moved) && (bool) moved["data"].getProperty ("moved", false)
+                   && (int) moved["data"].getProperty ("toIndex", -1) == 1, "a real move answers moved:true and where it landed");
+            check (undoDepth() == depth + 1 && masterOrder() == "reverb,compressor", "a real move is one undo step");
+            check (ok (cmd (ops, "undo")) && masterOrder() == "compressor,reverb", "undo puts the master order back");
+        }
+
+        // A full master bus is refused before the transaction (four visible plugins: the
+        // fifth slot is the spectral tap's, whether or not it exists yet).
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "delay" }}))), "delay loaded (3)");
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "4bandEq" }}))), "4bandEq loaded (4)");
+        {
+            const int depth = undoDepth();
+            auto full = cmd (ops, "load_master_builtin", objN ({{ "type", "chorus" }}));
+            check (! ok (full) && errorOf (full) == "master bus is full", "a fifth master plugin is refused: master bus is full");
+            check (undoDepth() == depth, "the refused load opened no undo step");
+            check (masterOrder() == "compressor,reverb,delay,4bandEq", "the refused load changed nothing");
+            check (eng.edit().getMasterPluginList().getPlugins().size() == 4, "and left nothing behind in the physical list");
+            // The next real edit is still exactly one step (no empty transaction in between).
+            check (ok (cmd (ops, "bypass_master_plugin", objN ({{ "index", 0 }, { "bypassed", true }}))) && undoDepth() == depth + 1,
+                   "the edit after a refused load is exactly one step");
+            check (ok (cmd (ops, "undo")) && undoDepth() == depth, "and one undo takes it back");
+        }
+
+        for (int guard = 0; guard < 8 && masterOrder().isNotEmpty(); ++guard)
+            cmd (ops, "remove_master_plugin", objN ({{ "index", 0 }}));
+        check (masterOrder().isEmpty(), "MASTER-GESTURE leaves the master bus clean");
+    }
+
     // ─── The spectral tap is telemetry, not an undo step. In the 2026-09-23 real-app
     // walkthrough, ⌘Z after Direct Re-Imagine Keep did not revert Keep: the first Play in
     // the project made the playback timer insert the master spectral tap THROUGH the

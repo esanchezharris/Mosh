@@ -353,4 +353,5 @@ export const delayPanelDef: PanelDef = {
   Panel: DelayPanel,
   summary: (plugin) => delaySummary(plugin, useStore.getState().snapshot?.session?.sampleRate || 48000),
   Mini: DelayMini,
+  needsTrack: true,   // set_plugin_state: lengthMs and the sync settings
 };

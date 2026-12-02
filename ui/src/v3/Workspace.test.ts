@@ -54,6 +54,34 @@ describe("V3 ordinary workspace controls", () => {
     expect(useStore.getState().selection.size).toBe(0);
     expect(exec).not.toHaveBeenCalled();
   });
+  it("the Master row selects the master: no track row shows selected, and any track selection takes it back", () => {
+    act(() => root.render(React.createElement(Arrangement, { snapshot })));
+    const master = element('[data-testid="v3-master-row"]');
+    expect(master.closest("[data-track-id]")).toBeNull();          // not a track row: no clip or file lands on it
+    expect(host.querySelectorAll(".trk.sel")).toHaveLength(1);
+    act(() => master.dispatchEvent(new MouseEvent("click", { bubbles: true })));   // the row's padding
+    expect(useStore.getState().masterSelected).toBe(true);
+    expect(useStore.getState().selectedTrackId).toBe("keys");      // left as it was
+    expect(useStore.getState().selection.size).toBe(0);
+    expect(master.classList.contains("sel")).toBe(true);
+    expect(master.querySelector("button")!.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelectorAll(".trk.sel")).toHaveLength(0);
+    expect(host.querySelector('[data-track-id="keys"] .track-name')!.getAttribute("aria-pressed")).toBe("false");
+    // "+ MIDI clip" has no track to act on while the master is selected.
+    expect(element<HTMLButtonElement>('[data-testid="v3-add-midi-clip"]').disabled).toBe(true);
+    expect(exec).not.toHaveBeenCalled();                           // selecting is not a command
+    // The SAME track's header (already the selected id) takes the selection back.
+    act(() => element('[data-track-id="keys"] .hd').dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(useStore.getState().masterSelected).toBe(false);
+    expect(master.classList.contains("sel")).toBe(false);
+    expect(host.querySelectorAll(".trk.sel")).toHaveLength(1);
+    // The name button works too, and a lane click on another track clears it as well.
+    act(() => master.querySelector<HTMLButtonElement>("button")!.click());
+    expect(useStore.getState().masterSelected).toBe(true);
+    act(() => element('[data-track-id="audio"] .lane').dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(useStore.getState().masterSelected).toBe(false);
+    expect(useStore.getState().selectedTrackId).toBe("audio");
+  });
   it("a click anywhere in the header box selects the track; the buttons inside keep their own action", () => {
     act(() => root.render(React.createElement(Arrangement, { snapshot })));
     const header = element('[data-track-id="audio"] .hd');

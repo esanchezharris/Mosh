@@ -56,8 +56,9 @@ test("master fader and pan: set_master_volume / set_master_pan read back through
   expect((await snap(page)).master?.pan).toBe(0);
 });
 
-// NO-V3-UI — no master rack in V3; the commands the v2 RightRail MasterCard sent.
-test("master plugin chain: add builtin + VST3, reorder, bypass, set a param, remove, undo (NO-V3-UI)", async ({ page }) => {
+// The master-chain commands through the bridge (a hosted VST3 included). The mouse path is
+// the Master row: e2e/v3-master.spec.ts.
+test("master plugin chain: add builtin + VST3, reorder, bypass, set a param, remove, undo (bridge)", async ({ page }) => {
   await bootV3(page);
   const masterPlugins = async () => (await snap(page)).master?.plugins ?? [];
   expect(await masterPlugins()).toHaveLength(0);

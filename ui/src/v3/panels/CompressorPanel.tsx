@@ -213,4 +213,5 @@ export const compressorPanelDef: PanelDef = {
   Panel: CompressorPanel,
   summary: compSummary,
   Mini: CompressorMini,
+  needsTrack: true,   // the live gain-reduction meter
 };

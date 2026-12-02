@@ -4,6 +4,7 @@ import { pushEscapeHandler } from "../hooks/escapeStack";
 import { runAction, type RunActionOptions } from "../menuActions";
 import { useStore } from "../store";
 import { useAgentTaskLive } from "./agentTask";
+import { chainCommands } from "./pluginChain";
 import { useV3, type V3ContextMenu } from "./shellState";
 
 /** Gap kept between the menu and the window edge. */
@@ -32,8 +33,7 @@ export function ContextMenu() {
   const setContext = useV3((s) => s.setContext);
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
-  // A plugin row on the master chain has no menu yet (the master inspector opens it).
-  const open = ctx !== null && !(ctx.kind === "plugin" && ctx.chain.kind !== "track");
+  const open = ctx !== null;
 
   useEffect(() => {
     if (!open) return;
@@ -145,10 +145,10 @@ function ArrangeItems({ close }: { close: () => void }) {
  *  engine will not edit (frozen) answers through lastError, as the drag does. */
 function PluginItems({ ctx, close }: { ctx: PluginMenu; close: () => void }) {
   const exec = useStore((s) => s.exec);
-  if (ctx.chain.kind !== "track") return null;
-  const trackId = ctx.chain.trackId;
+  // A track's rack or the master bus: the same three items, each chain's own commands.
+  const cmds = chainCommands(ctx.chain);
   const move = (toIndex: number | undefined) => {
-    if (toIndex !== undefined) void exec("reorder_plugin", { trackId, index: ctx.index, toIndex });
+    if (toIndex !== undefined) void exec(...cmds.reorder(ctx.index, toIndex));
     close();
   };
   return (
@@ -163,7 +163,7 @@ function PluginItems({ ctx, close }: { ctx: PluginMenu; close: () => void }) {
       </button>
       <div className="sep" />
       <button type="button" className="mi danger" role="menuitem" data-testid="v3-context-plugin-remove"
-        onClick={() => { void exec("remove_plugin", { trackId, index: ctx.index }); close(); }}>
+        onClick={() => { void exec(...cmds.remove(ctx.index)); close(); }}>
         <span>Remove</span>
       </button>
     </>

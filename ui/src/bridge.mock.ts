@@ -1851,6 +1851,7 @@ function masterPlugins(): Plugin[] {
   snapshot.master.plugins = snapshot.master.plugins ?? [];
   return snapshot.master.plugins;
 }
+const MASTER_PLUGIN_CAP = 4;   // MoshOps::masterBusFull: the visible budget (the tap's slot is its own)
 const reindexMaster = () => masterPlugins().forEach((p, i) => (p.index = i));
 function findMasterPlugin(index: number): { idx: number } | null {
   const p = masterPlugins();
@@ -5185,12 +5186,15 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     // snapshot.master.plugins (no owning track).
     case "load_master_builtin": {
       const b = BUILTINS.find((x) => x.type === str(args.type)); if (!b) return err(command, "unknown builtin");
+      // As the engine (masterBusFull): four visible plugins, refused before any undo step.
+      if (masterPlugins().length >= MASTER_PLUGIN_CAP) return err(command, "master bus is full");
       pushUndo(); const list = masterPlugins();
       list.push(mkBuiltinPlugin(b, list.length));
       invalidate(); return ok(command, { index: list.length - 1 });
     }
     case "load_master_plugin": {
       const v = VST3S.find((x) => x.id === str(args.pluginId)); if (!v) return err(command, "unknown plugin");
+      if (masterPlugins().length >= MASTER_PLUGIN_CAP) return err(command, "master bus is full");
       pushUndo(); const list = masterPlugins();
       list.push({ index: list.length, name: v.name, type: v.format, enabled: true, external: true, isInstrument: v.isInstrument, params: mkParams(6) });
       invalidate(); return ok(command, { index: list.length - 1 });
@@ -5206,13 +5210,26 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "reorder_master_plugin": {
       const f = findMasterPlugin(num(args.index)); if (!f) return err(command, "plugin not found");
       const list = masterPlugins();
-      const to = num(args.toIndex); if (to < 0 || to >= list.length) return ok(command);
-      pushUndo(); const [p] = list.splice(f.idx, 1); list.splice(to, 0, p); reindexMaster(); invalidate(); return ok(command);
+      // As the engine (cmdReorderMasterPlugin): toIndex is clamped to the chain in
+      // post-removal indices (absent or negative is the front); the position it already
+      // has is ok {moved:false} with no undo step.
+      const asked = typeof args.toIndex === "number" && !Number.isNaN(args.toIndex) ? args.toIndex : -1;
+      const to = Math.trunc(Math.min(list.length - 1, Math.max(0, asked)));
+      if (to === f.idx) { mockOpenedNoTxn = true; return ok(command, { toIndex: to, moved: false }); }
+      pushUndo(); const [p] = list.splice(f.idx, 1); list.splice(to, 0, p); reindexMaster(); invalidate();
+      return ok(command, { toIndex: to, moved: true });
     }
     case "set_master_plugin_param": {
+      const badGesture = gestureArgError(args); if (badGesture) return err(command, badGesture);
       const f = findMasterPlugin(num(args.index)); if (!f) return err(command, "plugin not found");
-      const p = masterPlugins()[f.idx].params?.find((x) => x.index === num(args.paramIndex)); if (!p) return err(command, "bad paramIndex");
-      pushUndo(); p.value = num(args.value);   // one undo step per call (MoshOps: beginTxn, no gesture)
+      const pl = masterPlugins()[f.idx];
+      const p = pl.params?.find((x) => x.index === num(args.paramIndex)); if (!p) return err(command, "bad paramIndex");
+      // One undo step per call, or per drag when the calls share a `gesture` id (as MoshOps).
+      gestureUndoStep(str(args.gesture));
+      p.value = Math.min(1, Math.max(0, num(args.value)));
+      // The read-out follows the value, as on a track (only where the mock knows the wording).
+      if (p.choices?.length) p.value = Math.round(p.value * (p.choices.length - 1)) / (p.choices.length - 1);
+      const shown = builtinParamDisplay(pl.type, p.index, p.value); if (shown !== undefined) p.display = shown;
       invalidate(); return ok(command);
     }
     case "open_master_plugin_editor": return ok(command);
@@ -6549,9 +6566,9 @@ function mockExecuteSync(command: unknown): CommandResult {
     : -1;
 
   // A panel drag's undo window ends at the next command that is not a read (MoshOps::
-  // execute ends it, and closes its step, before any command but the two gesture
+  // execute ends it, and closes its step, before any command but the three gesture
   // commands and txnsafe's reads): the drag's next call then opens a new step.
-  if (c.command !== "set_plugin_param" && c.command !== "set_plugin_state"
+  if (c.command !== "set_plugin_param" && c.command !== "set_plugin_state" && c.command !== "set_master_plugin_param"
       && !MOCK_TXN_READS.has(c.command) && c.command !== "get_snapshot")
     mockGesture = null;
 

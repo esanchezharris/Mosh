@@ -224,5 +224,5 @@ function XfMini({ plugin, trackId, sampleRate }: PanelProps) {
 }
 
 export const xFeedbackPanelDef: PanelDef = {
-  title: "Feedback Suppressor", shortTitle: "Feedback", Panel: XFeedbackPanel, summary: xfSummary, Mini: XfMini,
+  title: "Feedback Suppressor", shortTitle: "Feedback", Panel: XFeedbackPanel, summary: xfSummary, Mini: XfMini, needsTrack: true,
 };

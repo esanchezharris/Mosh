@@ -224,13 +224,13 @@ export function useKeyboardShortcuts() {
         // (the engine renders offline and owns the group/return/master refusals).
         case EA.BOUNCE:
           if (s.editingClipId && editorKeyFocused()) break;
-          if (!s.selectedTrackId) break;
+          if (!s.selectedTrackId || s.masterSelected) break;
           prevent(); void dispatch("bounce_track"); break;
         // ⌥⇧⌘F — Freeze Track: a track command (toggle — unfreezes a frozen track);
         // inert with no track selected, same gate as bounce.
         case EA.FREEZE_TRACK:
           if (s.editingClipId && editorKeyFocused()) break;
-          if (!s.selectedTrackId) break;
+          if (!s.selectedTrackId || s.masterSelected) break;
           prevent(); void dispatch("freeze_track"); break;
         case EA.SNAP_TOGGLE:
           if (s.editingClipId && editorKeyFocused()) break;

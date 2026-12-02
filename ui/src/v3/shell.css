@@ -299,6 +299,19 @@
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .v3-shell .trk.sel .hd b { color: var(--accent); font-weight: 600; }
+/* The Master row: a track header's box with no lane, under the last track. It stays put
+   while the lanes scroll sideways, as the headers do. */
+.v3-shell .master-row {
+  position: sticky; left: 0; z-index: 2; width: 154px; flex-shrink: 0; box-sizing: border-box;
+  display: flex; align-items: center; padding: 7px 8px; border-radius: 6px;
+  background: #121414; border: 1px solid var(--fog-line); cursor: pointer;
+}
+.v3-shell .master-row b { font-size: 11px; font-weight: 500; }
+.v3-shell .master-row.sel {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.v3-shell .master-row.sel b { color: var(--accent); font-weight: 600; }
 .v3-shell .trk .lane {
   /* height: auto — the classic shell's global `.lane { height: var(--lane-h) }` (ui/mosh.css) leaked
      in and made lanes 4 px taller than their row, so grid marks peeked into the row gap. */

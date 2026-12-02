@@ -5,7 +5,8 @@ import { midiInputOptions, trackOutputOptions, currentTrackOutput, trackOutputPa
 import type { Plugin, Snapshot, Track } from "../types";
 import { PresetPicker } from "../ui/PresetPicker";
 import { Range } from "./Range";
-import { useV3 } from "./shellState";
+import { useV3, type V3PluginChain } from "./shellState";
+import { chainCommands } from "./pluginChain";
 import { usePresetMemory } from "./presetMemory";
 import { pluginHint, showsEveryParam } from "./pluginParams";
 import { PANELS } from "./panels/registry";
@@ -34,7 +35,7 @@ function Fader({ label, value, min, max, step, display, onChange }: {
 // the row under the pointer, whichever half it is over, and a line shows where.
 // The drag source lives here rather than in the DataTransfer payload: the drag never
 // leaves the page, and WebKit hides custom payload types while the drag is in flight.
-let draggingPlugin: { trackId: string; index: number } | null = null;
+let draggingPlugin: { chainId: string; index: number } | null = null;
 
 export type PluginDropSide = "above" | "below";
 
@@ -47,8 +48,10 @@ export function pluginDropIndex(from: number, target: number, side: PluginDropSi
   return to === from ? null : to;
 }
 
-function PluginRow({ plugin, trackId, track, sampleRate, scope, prevIndex, nextIndex }: {
-  plugin: Plugin; trackId: string;
+function PluginRow({ plugin, chain, track, sampleRate, scope, prevIndex, nextIndex }: {
+  plugin: Plugin;
+  /** The chain the plugin is on: a track's rack, or the master bus. */
+  chain: V3PluginChain;
   /** The track the plugin is on, for panels that read track state (a sampler's lanes). */
   track?: Track;
   /** The session's sample rate, for curves that depend on it. */
@@ -60,41 +63,56 @@ function PluginRow({ plugin, trackId, track, sampleRate, scope, prevIndex, nextI
   prevIndex?: number; nextIndex?: number;
 }) {
   const exec = useStore((s) => s.exec);
+  const cmds = chainCommands(chain);
+  const onMaster = chain.kind === "master";
+  const chainId = cmds.id;
+  const send = (call: readonly [string, Record<string, unknown>]) => exec(call[0], call[1]);
   const native = !!plugin.builtin && !plugin.external;
   const def = native ? PANELS[plugin.type] : undefined;
+  // On the master a panel that needs a track (PanelDef.needsTrack) stands down for the
+  // plain controls: there is no set_master_plugin_state and no master meter rail. Its
+  // title and one-line summary read the plugin only, so they stay.
+  const plain = onMaster && !!def?.needsTrack;
+  const Panel = plain ? undefined : def?.Panel;
   // Minimized is this viewer's view preference: never a command, never undoable.
-  const key = panelKey(trackId, plugin, scope);
+  const key = panelKey(chainId, plugin, scope);
   const collapsed = usePanelState((s) => !!s.collapsed[key]);
   const toggle = usePanelState((s) => s.toggle);
   const [dropSide, setDropSide] = useState<PluginDropSide | null>(null);
-  const acceptsDrag = () => draggingPlugin !== null && draggingPlugin.trackId === trackId;
+  const acceptsDrag = () => draggingPlugin !== null && draggingPlugin.chainId === chainId;
   const sideUnder = (e: DragEvent<HTMLDivElement>): PluginDropSide => {
     const box = e.currentTarget.getBoundingClientRect();
     return e.clientY < box.top + box.height / 2 ? "above" : "below";
   };
   const moveTo = (toIndex: number | undefined) => {
-    if (toIndex !== undefined) void exec("reorder_plugin", { trackId, index: plugin.index, toIndex });
+    if (toIndex !== undefined) void send(cmds.reorder(plugin.index, toIndex));
   };
   // Every change a panel makes goes through these two. A gesture id groups one drag into
   // one undo step (the engine coalesces calls that share it).
   const setParam: PanelProps["setParam"] = (paramIndex, value, opts) =>
-    void exec("set_plugin_param", { trackId, index: plugin.index, paramIndex, value, ...(opts?.gesture ? { gesture: opts.gesture } : {}) });
-  const setState: PanelProps["setState"] = (stateKey, value, opts) =>
-    void exec("set_plugin_state", { trackId, index: plugin.index, key: stateKey, value, ...(opts?.gesture ? { gesture: opts.gesture } : {}) });
+    void send(cmds.setParam(plugin.index, paramIndex, value, opts?.gesture));
+  // set_plugin_state is a track command; a panel that calls it is needsTrack, so on the
+  // master it is never drawn and this is never reached there.
+  const setState: PanelProps["setState"] = (stateKey, value, opts) => {
+    if (chain.kind !== "track") return;
+    void exec("set_plugin_state", { trackId: chain.trackId, index: plugin.index, key: stateKey, value, ...(opts?.gesture ? { gesture: opts.gesture } : {}) });
+  };
   // The sampler's own commands (pads, kits, lanes, auditions, peaks): the row adds this
   // track's id where the command takes one, so a panel cannot aim one at another track.
-  const run = ((command, args) => Promise.resolve(exec(command,
-    TRACK_SCOPED_COMMANDS.has(command) ? { ...args, trackId } : { ...args }))) as RunCommand;
-  const panelProps: PanelProps = { plugin, trackId, track, sampleRate, setParam, setState, run };
-  const hint = native && !def ? pluginHint(plugin) : null;
+  const run = chain.kind === "track" ? ((command, args) => Promise.resolve(exec(command,
+    TRACK_SCOPED_COMMANDS.has(command) ? { ...args, trackId: chain.trackId } : { ...args }))) as RunCommand : undefined;
+  const panelProps: PanelProps = { plugin, trackId: chainId, track, sampleRate, setParam, setState, run };
+  const hint = native && !def ? pluginHint(plugin)
+    : plain ? "On the master this plugin shows its plain controls." : null;
   const summary = def ? def.summary(plugin, { track }) : genericSummary(plugin);
-  const Mini = def?.Mini;
+  const Mini = plain ? undefined : def?.Mini;
   const title = (collapsed ? def?.shortTitle : undefined) ?? def?.title ?? plugin.name;
   return (
     <div className="pr" data-testid="v3-plugin" data-plugin-index={plugin.index}
       data-plugin-type={plugin.type}
       data-preset={plugin.preset ? plugin.preset.id : undefined}
-      data-units={native && showsEveryParam(plugin) ? "" : undefined}
+      data-units={native && (plain || showsEveryParam(plugin)) ? "" : undefined}
+      data-plain={plain ? "" : undefined}
       data-drop={dropSide ?? undefined}
       data-collapsed={collapsed ? "" : undefined}
       onDragOver={(e) => {
@@ -114,12 +132,12 @@ function PluginRow({ plugin, trackId, track, sampleRate, scope, prevIndex, nextI
         const toIndex = pluginDropIndex(from, plugin.index, sideUnder(e));
         draggingPlugin = null;
         setDropSide(null);
-        if (toIndex !== null) void exec("reorder_plugin", { trackId, index: from, toIndex });
+        if (toIndex !== null) void send(cmds.reorder(from, toIndex));
       }}>
       <div className="hdr" data-testid="v3-plugin-handle" draggable tabIndex={0}
         title="Drag to reorder (or Alt+Up / Alt+Down). Right-click for more."
         onDragStart={(e) => {
-          draggingPlugin = { trackId, index: plugin.index };
+          draggingPlugin = { chainId, index: plugin.index };
           e.dataTransfer.setData("text/plain", plugin.name);   // a drag with no payload never starts
           e.dataTransfer.effectAllowed = "move";
         }}
@@ -129,7 +147,7 @@ function PluginRow({ plugin, trackId, track, sampleRate, scope, prevIndex, nextI
           // panel control below it is not a request to move or remove the plugin.
           e.preventDefault();
           useV3.getState().setContext({
-            kind: "plugin", x: e.clientX, y: e.clientY, chain: { kind: "track", trackId },
+            kind: "plugin", x: e.clientX, y: e.clientY, chain,
             index: plugin.index, prevIndex, nextIndex,
           });
         }}
@@ -158,7 +176,7 @@ function PluginRow({ plugin, trackId, track, sampleRate, scope, prevIndex, nextI
         )}
         <button type="button" className={`btn ghost sm${plugin.enabled ? " on" : ""}`} aria-pressed={plugin.enabled}
           aria-label={plugin.enabled ? "Bypass" : "Enable"}
-          onClick={() => void exec("bypass_plugin", { trackId, index: plugin.index, bypassed: plugin.enabled })}>
+          onClick={() => void send(cmds.bypass(plugin.index, plugin.enabled))}>
           {plugin.enabled ? "on" : "off"}
         </button>
       </div>
@@ -172,15 +190,15 @@ function PluginRow({ plugin, trackId, track, sampleRate, scope, prevIndex, nextI
         </div>
       )}
       {/* A panel that owns its preset menu draws it in its own top row instead. */}
-      {plugin.isInstrument && !def?.ownsPresets && <PresetPicker plugin={plugin} trackId={trackId}
-        onLoaded={(pr) => usePresetMemory.getState().remember(trackId, plugin.index, pr.name)} />}
+      {chain.kind === "track" && plugin.isInstrument && !def?.ownsPresets && <PresetPicker plugin={plugin} trackId={chain.trackId}
+        onLoaded={(pr) => usePresetMemory.getState().remember(chain.trackId, plugin.index, pr.name)} />}
       {/* A plugin with a panel of its own (panels/registry.ts) draws it; any other native
           plugin keeps the plain list of controls. */}
-      {def ? <def.Panel {...panelProps} /> : native && <GenericParams plugin={plugin} setParam={setParam} />}
+      {Panel ? <Panel {...panelProps} /> : native && <GenericParams plugin={plugin} setParam={setParam} all={plain} />}
       {hint && <div className="set-hint" data-testid="v3-plugin-hint">{hint}</div>}
       {!native && (
         <button type="button" className="btn pri" data-testid="v3-open-editor"
-          onClick={() => void exec("open_plugin_editor", { trackId, index: plugin.index })}>
+          onClick={() => void send(cmds.openEditor(plugin.index))}>
           Open Editor
         </button>
       )}
@@ -188,6 +206,9 @@ function PluginRow({ plugin, trackId, track, sampleRate, scope, prevIndex, nextI
     </div>
   );
 }
+
+const panReadout = (pan: number): string =>
+  pan === 0 ? "C" : pan < 0 ? `L ${Math.round(-pan * 100)}` : `R ${Math.round(pan * 100)}`;
 
 /** Can a vocal-chain preset go on this track? Mirrors the engine's own preflight
  *  (cmdApplyTrackPreset), which stays the authority — this only decides whether to offer. */
@@ -246,11 +267,14 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
   const selectedTrackId = useStore((s) => s.selectedTrackId);
   const loadRouting = useStore((s) => s.loadRouting);
   const loadMidiInputs = useStore((s) => s.loadMidiInputs);
+  const masterSelected = useStore((s) => s.masterSelected);
   const track = snapshot.tracks.find((t) => t.id === selectedTrackId) ?? snapshot.tracks[0];
   const waveInputs = useStore((s) => s.waveInputs);
   const midiInputs = useStore((s) => s.midiInputs);
   const trackOutputs = useStore((s) => s.trackOutputs);
   const buses = snapshot.buses ?? [];
+
+  if (masterSelected) return <MasterInspector snapshot={snapshot} />;
 
   if (!track) {
     return <aside className="insp" data-testid="v3-inspector"><div className="ibody">Select a track</div></aside>;
@@ -258,7 +282,7 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
 
   const vol = track.volumeDb ?? 0;
   const pan = track.pan ?? 0;
-  const panLabel = pan === 0 ? "C" : pan < 0 ? `L ${Math.round(-pan * 100)}` : `R ${Math.round(pan * 100)}`;
+  const panLabel = panReadout(pan);
   const plugins = (track.plugins ?? []).filter((p) => p.external || p.builtin || p.rave);
   const outs = trackOutputOptions(trackOutputs, track.id);
   const outVal = currentTrackOutput(track);
@@ -329,7 +353,7 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
         <details className="grp quiet" open>
           <summary className="grphd"><span className="sec">Plugins</span></summary>
           <div className="grp-body chain" data-testid="v3-plugins">
-            {plugins.map((p, i) => <PluginRow key={p.itemId ?? `slot-${p.index}`} plugin={p} trackId={track.id} track={track}
+            {plugins.map((p, i) => <PluginRow key={p.itemId ?? `slot-${p.index}`} plugin={p} chain={{ kind: "track", trackId: track.id }} track={track}
               sampleRate={snapshot.session?.sampleRate || 48000} scope={snapshot.session?.editFile ?? ""}
               prevIndex={plugins[i - 1]?.index} nextIndex={plugins[i + 1]?.index} />)}
             <button type="button" className="pr add" data-testid="v3-add-plugin"
@@ -339,6 +363,42 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
                 never ride that fallback onto a track nobody chose. */}
             {selectedTrackId === track.id && acceptsTrackPreset(track)
               && <TrackPresetPicker key={track.id} trackId={track.id} recording={!!snapshot.transport?.recording} />}
+          </div>
+        </details>
+      </div>
+    </aside>
+  );
+}
+
+const MASTER_CHAIN: V3PluginChain = { kind: "master" };
+
+/** The inspector with the Master row selected: the master's level and pan, then its plugin
+ *  chain. Nothing that belongs to a track is here (Out, In, Sends, Re-Imagine, Preset). */
+function MasterInspector({ snapshot }: { snapshot: Snapshot }) {
+  const exec = useStore((s) => s.exec);
+  const vol = snapshot.master?.volumeDb ?? 0;
+  const pan = snapshot.master?.pan ?? 0;
+  const plugins = snapshot.master?.plugins ?? [];
+  return (
+    <aside className="insp" data-testid="v3-inspector" data-target="master">
+      <div className="ibody">
+        <details className="grp" open>
+          <summary className="grphd"><span className="sec">Master levels</span></summary>
+          <div className="grp-body">
+            <Fader label="Vol" value={vol} min={-60} max={6} step={0.5} display={`${vol.toFixed(1)} dB`}
+              onChange={(db) => void exec("set_master_volume", { db })} />
+            <Fader label="Pan" value={pan} min={-1} max={1} step={0.02} display={panReadout(pan)}
+              onChange={(p) => void exec("set_master_pan", { pan: p })} />
+          </div>
+        </details>
+        <details className="grp quiet" open>
+          <summary className="grphd"><span className="sec">Master plugins</span></summary>
+          <div className="grp-body chain" data-testid="v3-plugins">
+            {plugins.map((p, i) => <PluginRow key={p.itemId ?? `slot-${p.index}`} plugin={p} chain={MASTER_CHAIN}
+              sampleRate={snapshot.session?.sampleRate || 48000} scope={snapshot.session?.editFile ?? ""}
+              prevIndex={plugins[i - 1]?.index} nextIndex={plugins[i + 1]?.index} />)}
+            <button type="button" className="pr add" data-testid="v3-add-plugin"
+              onClick={() => useV3.getState().setPane("plugins")}>+ Add plugin</button>
           </div>
         </details>
       </div>

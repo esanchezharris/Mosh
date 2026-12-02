@@ -354,4 +354,5 @@ export const filterPanelDef: PanelDef = {
   Panel: FilterPanel,
   summary: filterSummary,
   Mini: FilterMini,
+  needsTrack: true,   // set_plugin_state: mode and slope
 };

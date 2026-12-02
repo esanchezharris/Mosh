@@ -1163,6 +1163,7 @@ private:
     // master signal.
     int              masterVisibleBoundary();
     te::Plugin*      findMasterPlugin (int index);
+    bool             masterBusFull();   // no room for another VISIBLE master plugin
     bool             mirrorMasterEditorParameter (te::AutomatableParameter&, float before, float after);
     void  emitSpectrum (bool playing);                    // drain tap → Goertzel bands → emit
     std::array<float, 1024> spectralRing {};              // rolling mono history
@@ -1225,7 +1226,7 @@ private:
         ++undoTxnSerial_;
     }
 
-    // ── Gesture coalescing (set_plugin_param / set_plugin_state) ─────────────────
+    // ── Gesture coalescing (set_plugin_param / set_plugin_state / set_master_plugin_param) ──
     // A drag sends many commands carrying one `gesture` id. The first opens a normal
     // transaction; each later call with the SAME id joins it instead of opening a new
     // one, as long as that transaction is still the current one and nothing else has

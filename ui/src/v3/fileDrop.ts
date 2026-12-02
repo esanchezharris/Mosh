@@ -246,7 +246,8 @@ export async function routeSampleDrop(path: string, point: FileDropPoint): Promi
  *  track when it can take audio, else a new audio track. */
 export function importTargetForSelection(): { trackId: string } | { newTrack: true } {
   const s = useStore.getState();
-  const track = s.snapshot?.tracks.find((t) => t.id === s.selectedTrackId);
+  // With the Master row selected no track is selected, so the file gets its own track.
+  const track = s.masterSelected ? undefined : s.snapshot?.tracks.find((t) => t.id === s.selectedTrackId);
   const locked = !!track && isTrackLockedByOther(track, s.locksByLogicalId, s.mp.selfPeer);
   return track && acceptsAudioDrop(track, locked) ? { trackId: track.id } : { newTrack: true };
 }

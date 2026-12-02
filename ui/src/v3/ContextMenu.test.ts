@@ -158,9 +158,20 @@ describe("V3 context menu", () => {
     expect(exec.mock.calls[1]).toEqual(["remove_plugin", { trackId: "keys", index: 3 }]);
   });
 
-  it("a plugin row on the master chain opens nothing yet", () => {
-    act(() => useV3.getState().setContext({ kind: "plugin", x: 1, y: 2, chain: { kind: "master" }, index: 0 }));
+  it("a plugin row on the master chain sends the master commands (no track id)", () => {
+    const openMaster = () => act(() => useV3.getState().setContext({ kind: "plugin", x: 1, y: 2, chain: { kind: "master" }, index: 1, prevIndex: 0 }));
+    openMaster();
+    expect(menu()!.getAttribute("data-kind")).toBe("plugin");
+    expect(q<HTMLButtonElement>('[data-testid="v3-context-plugin-down"]')!.disabled).toBe(true);
+    exec.mockClear();
+    act(() => q('[data-testid="v3-context-plugin-up"]')!.click());
     expect(menu()).toBeNull();
+    openMaster();
+    act(() => q('[data-testid="v3-context-plugin-remove"]')!.click());
+    expect(exec.mock.calls).toEqual([
+      ["reorder_master_plugin", { index: 1, toIndex: 0 }],
+      ["remove_master_plugin", { index: 1 }],
+    ]);
   });
 });
 

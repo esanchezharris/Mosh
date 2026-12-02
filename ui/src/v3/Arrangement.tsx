@@ -177,7 +177,8 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
   const lockOwner = lockOwnerOfTrack(track, locks);
   const lockedByOther = lockOwner !== null && lockOwner !== selfPeer;
   const lockName = lockedByOther ? (peers[lockOwner]?.name || lockOwner) : null;
-  const sel = selectedTrackId === track.id;
+  // While the Master row is selected no track shows as selected (store.masterSelected).
+  const sel = useStore((s) => !s.masterSelected) && selectedTrackId === track.id;
   const tempo = snapshot.session.tempo;
   const clips = track.clips.filter((c) => !c.hidden);
   const isMidiTrack = track.type === "midi" || track.type === "drum" || clips.some((c) => c.type === "midi");
@@ -390,9 +391,25 @@ function ClipBody({
   );
 }
 
+/** The Master row, under the tracks: the one way to the master bus. Selecting it turns the
+ *  inspector and the plugin browser to the master (store.masterSelected); selecting any
+ *  track turns them back. It has no lane, takes no clip and no dropped file. */
+function MasterRow() {
+  const sel = useStore((s) => s.masterSelected);
+  const pick = () => { useStore.getState().selectMaster(); useStore.getState().clearSelection(); };
+  return (
+    <div className={`master-row${sel ? " sel" : ""}`} data-testid="v3-master-row"
+      onClick={(e) => { if (!(e.target as Element).closest("button")) pick(); }}>
+      <button type="button" className="track-name" aria-label="Select master" aria-pressed={sel} onClick={pick}><b>Master</b></button>
+    </div>
+  );
+}
+
 export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
   const selectedTrackId = useStore((s) => s.selectedTrackId);
-  const selectedTrack = snapshot.tracks.find((track) => track.id === selectedTrackId);
+  const masterSelected = useStore((s) => s.masterSelected);
+  // With the Master row selected no track is the target of "+ MIDI clip".
+  const selectedTrack = masterSelected ? undefined : snapshot.tracks.find((track) => track.id === selectedTrackId);
   const canAddMidi = !!selectedTrack && (selectedTrack.type === "midi" || selectedTrack.type === "drum"
     || selectedTrack.clips.some((clip) => clip.type === "midi")
     || selectedTrack.plugins?.some((plugin) => plugin.isInstrument));
@@ -503,6 +520,7 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
           {tracks.map((t) => <TrackRow key={t.id} track={t} snapshot={snapshot} marks={marks} lanePx={lanePx} pxPerSec={pxPerSec} ghost={clipGhost} onGhost={setClipGhost} />)}
           {tracks.length > 0 && <Playhead />}
         </div>
+        <MasterRow />
       </div>
     </div>
   );

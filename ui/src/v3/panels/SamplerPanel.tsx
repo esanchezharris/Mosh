@@ -854,4 +854,5 @@ export const samplerPanelDef: PanelDef = {
   Panel: SamplerPanel,
   summary: (plugin, ctx) => samplerSummary(plugin, ctx?.track),
   Mini: SamplerMini,
+  needsTrack: true,
 };

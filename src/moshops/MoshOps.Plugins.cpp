@@ -1242,6 +1242,18 @@ juce::var MoshOps::cmdBypassPlugin (const juce::var& args)
 // trackId; findMasterPlugin()/masterVisibleBoundary() stand in for findPlugin() +
 // the track's pluginList). See docs/02_MOSHOPS_CONTRACT.md for the full contract.
 
+// The master bus holds maxNumMasterPlugins - 1 VISIBLE plugins: MoshEngineBehaviour's
+// getEditLimits adds one slot for the internal spectral tap, and that slot stays the tap's
+// whether or not it exists yet (a fifth visible plugin loaded before the first Play would
+// leave ensureMasterSpectralTap no room). Asked BEFORE beginTxn, so a full bus opens no
+// transaction (G14): the Master row makes this reachable by mouse.
+bool MoshOps::masterBusFull()
+{
+    const int limit = eng.engine().getEngineBehaviour().getEditLimits().maxNumMasterPlugins;
+    return masterVisibleBoundary() >= limit - 1
+        || eng.edit().getMasterPluginList().size() >= limit;
+}
+
 juce::var MoshOps::cmdLoadMasterPlugin (const juce::var& args)
 {
     // A2 — persist any unsaved work BEFORE an op that can crash the process in-place
@@ -1252,9 +1264,15 @@ juce::var MoshOps::cmdLoadMasterPlugin (const juce::var& args)
     juce::PluginDescription desc;
     if (! pluginHost.findDescription (pluginId, desc))
         return errResult ("load_master_plugin", "unknown plugin: " + pluginId);
+    if (masterBusFull())
+        return errResult ("load_master_plugin", "master bus is full");
 
     beginTxn ("load_master_plugin");
     // Same PluginCache path as cmdLoadPlugin — the inserted plugin IS the one we hold.
+    // The create cannot move above beginTxn: a new plugin writes its defaults (`enabled`,
+    // `remapOnTempoChange`) through the Edit's UndoManager, so creating first would fold
+    // them into the PREVIOUS command's undo step. A null here has performed nothing, and
+    // JUCE opens the action set lazily, so the refusal still leaves no undo step.
     auto plugin = eng.edit().getPluginCache().createNewPlugin (te::ExternalPlugin::xmlTypeName, desc);
     if (plugin == nullptr) return errResult ("load_master_plugin", "create failed");
 
@@ -1274,6 +1292,7 @@ juce::var MoshOps::cmdLoadMasterPlugin (const juce::var& args)
     // result describing a plugin that was never actually added (indexOf would be -1).
     if (list.indexOf (plugin.get()) < 0)
         return errResult ("load_master_plugin", "master bus is full");
+    synchronisePlaybackGraph();
 
     auto* data = new DynamicObject();
     data->setProperty ("index", list.indexOf (plugin.get()));
@@ -1291,10 +1310,13 @@ juce::var MoshOps::cmdLoadMasterBuiltin (const juce::var& args)
     const auto type = args.getProperty ("type", var()).toString();
     const auto* spec = findBuiltin (type);
     if (spec == nullptr) return errResult ("load_master_builtin", "unknown builtin: " + type);
+    if (masterBusFull())
+        return errResult ("load_master_builtin", "master bus is full");
 
     beginTxn ("load_master_builtin");
     // Same cache path as cmdLoadMasterPlugin/cmdLoadBuiltin. See cmdLoadBuiltin's
     // comment — "highpass" creates as "lowpass" and is then flipped into high-pass mode.
+    // (The create stays below beginTxn for the reason given in cmdLoadMasterPlugin.)
     auto plugin = eng.edit().getPluginCache().createNewPlugin (builtinCreationXmlType (type), {});
     if (plugin == nullptr) return errResult ("load_master_builtin", "create failed: " + type);
     if (type == "highpass")
@@ -1320,6 +1342,7 @@ juce::var MoshOps::cmdLoadMasterBuiltin (const juce::var& args)
     // it too); turn that into a clean error rather than a bogus "ok".
     if (list.indexOf (plugin.get()) < 0)
         return errResult ("load_master_builtin", "master bus is full");
+    synchronisePlaybackGraph();
 
     auto* data = new DynamicObject();
     data->setProperty ("index", list.indexOf (plugin.get()));
@@ -1339,6 +1362,7 @@ juce::var MoshOps::cmdRemoveMasterPlugin (const juce::var& args)
     pluginHost.closeEditor (*plugin);
     beginTxn ("remove_master_plugin");
     plugin->deleteFromParent();
+    synchronisePlaybackGraph();
     logLine ("remove_master_plugin", args, true, {}, true);
     emitSnapshotInvalidated();
     return okResult ("remove_master_plugin");
@@ -1353,25 +1377,38 @@ juce::var MoshOps::cmdReorderMasterPlugin (const juce::var& args)
     if (from < 0 || from >= masterVisibleBoundary()) return errResult ("reorder_master_plugin", "bad index");
 
     te::Plugin::Ptr p = plugins[from];
+    // Decided BEFORE the transaction, in post-removal indices (one fewer visible plugin):
+    // clamp INSIDE the visible prefix so an out-of-range toIndex lands before any internal
+    // tap, never after it (insertPlugin's raw out-of-range clamp would append past the tap
+    // and break its "sees the final output" invariant). Negative clamps to the FRONT (0),
+    // too-large to the END — e.g. a "move earlier" on the first plugin sends toIndex -1 and
+    // stays at 0, it does not wrap to the end.
+    const int last = masterVisibleBoundary() - 1;
+    const int dest = juce::jlimit (0, last, to);
+    auto* data = new DynamicObject();
+    data->setProperty ("toIndex", dest);
+    // The position it already has: nothing to move, so no transaction (as reorder_plugin).
+    if (dest == from)
+    {
+        data->setProperty ("moved", false);
+        logLine ("reorder_master_plugin", args, true, {}, false);
+        return okResult ("reorder_master_plugin", var (data));
+    }
     beginTxn ("reorder_master_plugin");
     p->removeFromParent();
-    // Recomputed post-removal (one fewer visible plugin) — clamp INSIDE the visible
-    // prefix so an out-of-range toIndex lands before any internal tap, never after it
-    // (unlike cmdReorderPlugin, we can't rely on insertPlugin's raw out-of-range clamp:
-    // that would append past the tap and break its "sees the final output" invariant).
-    // Negative clamps to the FRONT (0), too-large clamps to the END (boundary) — e.g. a
-    // "move earlier" UI action on the first plugin sends toIndex -1 and should land it
-    // back at 0, not wrap it to the end.
-    const int boundary = masterVisibleBoundary();
-    const int dest = to < 0 ? 0 : (to > boundary ? boundary : to);
     list.insertPlugin (p, dest, nullptr);
+    synchronisePlaybackGraph();
+    data->setProperty ("moved", true);
     logLine ("reorder_master_plugin", args, true, {}, true);
     emitSnapshotInvalidated();
-    return okResult ("reorder_master_plugin");
+    return okResult ("reorder_master_plugin", var (data));
 }
 
 juce::var MoshOps::cmdSetMasterPluginParam (const juce::var& args)
 {
+    if (const auto gestureError = gestureArgError (args); gestureError.isNotEmpty())
+        return errResult ("set_master_plugin_param", gestureError);
+    const auto gesture = args.getProperty ("gesture", var()).toString();
     auto* plugin = findMasterPlugin ((int) args.getProperty ("index", -1));
     if (plugin == nullptr) return errResult ("set_master_plugin_param", "no plugin");
     const int pi = (int) args.getProperty ("paramIndex", -1);
@@ -1382,11 +1419,15 @@ juce::var MoshOps::cmdSetMasterPluginParam (const juce::var& args)
     const float norm = juce::jlimit (0.0f, 1.0f, (float) (double) args.getProperty ("value", 0.0));
     const float raw  = param->valueRange.convertFrom0to1 (norm);
 
-    beginTxn ("set_master_plugin_param");
+    // A drag that carries one `gesture` id joins the transaction its first call opened, as
+    // set_plugin_param does: the Master row's dials and sliders are one undo step per drag.
+    if (! joinGestureTxn (gesture))
+        beginTxn ("set_master_plugin_param");
     // Same undo-correct replay action cmdSetPluginParam uses — resolve() keys off the
     // plugin's stable EditItemID via the Edit's PluginCache, not a track, so it works
     // unchanged for a master-bus plugin (see the action's comment above for why).
     undoManager().perform (new SetPluginParamValueAction (*param, pi, raw));
+    noteGestureTxn (gesture);
     logLine ("set_master_plugin_param", args, true, {}, true);
     emitSnapshotInvalidated();
     return okResult ("set_master_plugin_param");
