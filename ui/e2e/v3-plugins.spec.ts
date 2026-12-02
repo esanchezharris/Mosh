@@ -128,16 +128,38 @@ test("drag a plugin's header above or below another row to reorder the chain; un
   await expect(rows.nth(first)).toHaveAttribute("data-plugin-type", "highpass");   // anti-vacuity baseline: the starting order
   await expect(rows.nth(first + 1)).toContainText("Compressor");
 
+  // A card settles in once, when it first appears, and never again. A reorder moves a card's
+  // DOM node, and a moved node restarts its CSS animation: the card blinks, and a drag onto
+  // it while it is still moving is unreliable here (Playwright retries a drop on a moving
+  // target with a forced scroll between mouse-down and the first move, and the browser then
+  // never starts the drag: this spec failed about one run in three that way). So: wait for
+  // the entry animations, then count every card animation that starts from here on.
+  const cardsAtRest = () => rows.evaluateAll((cards) =>
+    Promise.all(cards.flatMap((card) => card.getAnimations().map((a) => a.finished))).then(() => undefined));
+  await cardsAtRest();
+  await inspector.evaluate((root) => {
+    const w = window as unknown as { __cardAnimationStarts: number };
+    w.__cardAnimationStarts = 0;
+    root.addEventListener("animationstart", (e) => {
+      if ((e.target as HTMLElement).dataset.testid === "v3-plugin") w.__cardAnimationStarts += 1;
+    });
+  });
+  const cardAnimationStarts = () => page.evaluate(() => (window as unknown as { __cardAnimationStarts: number }).__cardAnimationStarts);
+
   // Compressor up: drop on the UPPER half of the High-Pass row.
   await rows.nth(first + 1).getByTestId("v3-plugin-handle").dragTo(rows.nth(first), { targetPosition: { x: 24, y: 4 } });
   await expect(rows.nth(first)).toContainText("Compressor");
   await expect(rows.nth(first + 1)).toHaveAttribute("data-plugin-type", "highpass");
+  await cardsAtRest();
+  expect(await cardAnimationStarts(), "the reorder replays no card's entry animation").toBe(0);
 
   // And back down: drop on the LOWER half of the row now beneath it.
   const lower = (await rows.nth(first + 1).boundingBox())!;
   await rows.nth(first).getByTestId("v3-plugin-handle").dragTo(rows.nth(first + 1), { targetPosition: { x: 24, y: lower.height - 4 } });
   await expect(rows.nth(first)).toHaveAttribute("data-plugin-type", "highpass");
   await expect(rows.nth(first + 1)).toContainText("Compressor");
+  await cardsAtRest();
+  expect(await cardAnimationStarts(), "nor does the move back").toBe(0);
 
   // Each move is its own undo step.
   await page.keyboard.press("ControlOrMeta+z");
