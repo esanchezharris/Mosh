@@ -238,7 +238,11 @@ TEST_CASE ("output route watcher: builds and lets go; a name nothing has reads u
         CHECK (watcher.facts().name.isEmpty());
         CHECK (watcher.route() == OutputRoute::unknown);
     }
-    CHECK (OutputRouteWatcher::supported() == (bool) JUCE_MAC);
+   #if JUCE_MAC
+    CHECK (OutputRouteWatcher::supported());
+   #else
+    CHECK_FALSE (OutputRouteWatcher::supported());
+   #endif
 }
 
 #if JUCE_MAC
