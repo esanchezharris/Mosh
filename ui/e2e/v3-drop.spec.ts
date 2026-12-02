@@ -223,25 +223,56 @@ test("a drop on an open dialog is refused; a file that is not audio is named, an
   expect(clipCounts(await snap(page))).toEqual(clipCounts(before));
 });
 
+// The drag starts on a REAL sample-browser row, so the row's own dragstart announces it
+// (ui/sampleBrowserUtil). The dragover and drop then carry an EMPTY DataTransfer, which is
+// how WKWebView shows an in-flight drag (custom payload types are hidden until the drop):
+// the hover and the landing must not depend on reading the sample type from the event.
 test("a row dragged from Mosh's sample browser onto a lane follows the same rule, as an import by path", async ({ page }) => {
   await bootV3(page);
+  await page.getByTestId("v3-import-audio").click();
+  const browser = page.getByTestId("v3-browser");
+  await expect(browser.getByTestId("sample-row").first()).toBeVisible();
   const before = await snap(page);
-  const dropSample = async (x: number, y: number, path: string) => page.evaluate(({ x, y, path }) => {
-    const dt = new DataTransfer();
-    dt.setData("application/x-mosh-sample", path);
+  const fire = (x: number, y: number, events: string[]) => page.evaluate(({ x, y, events }) => {
     const el = document.elementFromPoint(x, y) ?? document.body;
-    for (const type of ["dragover", "drop"]) el.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true, clientX: x, clientY: y }));
-  }, { x, y, path });
+    return events.map((type) => el.dispatchEvent(new DragEvent(type, { dataTransfer: new DataTransfer(), bubbles: true, cancelable: true, clientX: x, clientY: y })));
+  }, { x, y, events });
+  const sampleRow = (file: string) => browser.getByTestId("sample-row").filter({ hasText: file });
+  const dragSample = async (file: string, x: number, y: number) => {
+    await sampleRow(file).dispatchEvent("dragstart", { dataTransfer: await page.evaluateHandle(() => new DataTransfer()) });
+    await fire(x, y, ["dragover"]);
+  };
+  const dropSample = async (file: string, x: number, y: number) => {
+    await fire(x, y, ["drop"]);
+    await sampleRow(file).dispatchEvent("dragend");
+  };
 
-  const onKeys = await lanePoint(page, "Keys", 550);
-  await dropSample(onKeys.x, onKeys.y, "/mock/samples/clap.wav");
+  // Before any row is dragged, the same empty drag is nobody's: no veil, nothing lands.
+  const onKeys = await lanePoint(page, "Keys", 150)   // the open browser narrows the lanes;
+  // (The veil belongs to OS file drags; an in-app drag marks the row, or the arrangement.)
+  const marked = page.locator('[data-testid="v3-track"][data-drop-target], .tracks[data-drop-target]');
+  await fire(onKeys.x, onKeys.y, ["dragover"]);
+  await expect(marked).toHaveCount(0);
+  await fire(onKeys.x, onKeys.y, ["drop"]);
+  expect(clipCounts(await snap(page))).toEqual(clipCounts(before));
+
+  await dragSample("kick.wav", onKeys.x, onKeys.y);
+  await expect(row(page, "Keys")).toHaveAttribute("data-drop-target", "true");
+  await dropSample("kick.wav", onKeys.x, onKeys.y);
   await expect.poll(async () => named(await snap(page), "Keys")!.clips.length).toBe(named(before, "Keys")!.clips.length + 1);
-  expect(named(await snap(page), "Keys")!.clips.find((c) => c.name === "clap")!.start).toBeCloseTo(onKeys.time, 6);
+  expect(named(await snap(page), "Keys")!.clips.find((c) => c.name === "kick")!.start).toBeCloseTo(onKeys.time, 6);
+  await expect(marked).toHaveCount(0);
 
-  const onDrums = await lanePoint(page, "Drums", 300);
-  await dropSample(onDrums.x, onDrums.y, "/mock/samples/snap.wav");
+  const onDrums = await lanePoint(page, "Drums", 100);
+  await dragSample("snare.wav", onDrums.x, onDrums.y);
+  await expect(page.locator(".tracks")).toHaveAttribute("data-drop-target", "new");
+  await dropSample("snare.wav", onDrums.x, onDrums.y);
   await expect(page.getByTestId("v3-track")).toHaveCount(before.tracks.length + 1);
   const after = await snap(page);
   expect(named(after, "Drums")!.clips).toHaveLength(named(before, "Drums")!.clips.length);
-  expect(named(after, "snap")!.clips).toHaveLength(1);
+  expect(named(after, "snare")!.clips).toHaveLength(1);
+
+  // The drag is over: the next empty drag is nobody's again.
+  await fire(onKeys.x, onKeys.y, ["dragover", "drop"]);
+  expect(clipCounts(await snap(page))).toEqual(clipCounts(after));
 });

@@ -1,7 +1,7 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { lastFileDragPoint, setFileDragHover, setFileDropIntercept, setFileDropRouter, useFileDrop } from "./useFileDrop";
+import { NO_DROP_TARGET_NOTE, setFileDragHover, setFileDropIntercept, setFileDropRouter, useFileDrop } from "./useFileDrop";
 import { useStore } from "../store";
 import type { CommandResult } from "../types";
 
@@ -18,8 +18,8 @@ if (typeof File.prototype.arrayBuffer !== "function") {
 }
 
 // A drop is offered to the intercept (a screen that wants it for itself), then to the router
-// (a shell that places it by where it landed), and only then to the legacy import (selected
-// track, playhead).
+// (a shell that places it by where it landed). With neither registered it is refused with a
+// plain note: it never lands on the selected track.
 
 function Probe({ seen }: { seen: (dragging: boolean) => void }) {
   seen(useFileDrop());
@@ -37,7 +37,7 @@ function dragEvent(type: string, files: File[], init: { x?: number; y?: number }
 const wav = () => new File([new Uint8Array([82, 73, 70, 70])], "loop.wav", { type: "audio/wav" });
 const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 
-describe("useFileDrop: intercept, then router, then legacy", () => {
+describe("useFileDrop: intercept, then router, else refused", () => {
   let host: HTMLDivElement;
   let root: Root;
   let exec: ReturnType<typeof vi.fn>;
@@ -52,7 +52,7 @@ describe("useFileDrop: intercept, then router, then legacy", () => {
     dragging = [];
     cleanups = [];
     exec = vi.fn(async (command: string): Promise<CommandResult> => ({ ok: true, command }));
-    useStore.setState({ exec: exec as never, refresh: vi.fn(async () => {}), selectedTrackId: "sel" });
+    useStore.setState({ exec: exec as never, refresh: vi.fn(async () => {}), selectedTrackId: "sel", lastError: null });
     useStore.setState((s) => ({ transport: { ...s.transport, position: 2.5 } }));
     await act(async () => { root.render(React.createElement(Probe, { seen: (d) => dragging.push(d) })); });
   });
@@ -62,13 +62,16 @@ describe("useFileDrop: intercept, then router, then legacy", () => {
     host.remove();
   });
 
-  it("with neither set, the legacy import runs: selected track, playhead", async () => {
-    window.dispatchEvent(dragEvent("drop", [wav()]));
+  it("with neither set, the drop is refused with a plain note and nothing is imported", async () => {
+    const e = dragEvent("drop", [wav()]);
+    window.dispatchEvent(e);
     await settle();
-    expect(exec).toHaveBeenCalledWith("import_clip_data", { name: "loop.wav", dataBase64: "UklGRg==", trackId: "sel", start: 2.5 });
+    expect(e.defaultPrevented).toBe(true);
+    expect(exec).not.toHaveBeenCalled();                 // a track IS selected: it is not used
+    expect(useStore.getState().lastError).toBe(NO_DROP_TARGET_NOTE);
   });
 
-  it("a router takes the drop instead of the legacy import, with the files and where they fell", async () => {
+  it("a router takes the drop, with the files and where they fell", async () => {
     const router = vi.fn();
     cleanups.push(setFileDropRouter(router));
     const over = document.createElement("div");
@@ -93,7 +96,7 @@ describe("useFileDrop: intercept, then router, then legacy", () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
-  it("clearing the intercept hands drops back to the router; clearing the router, back to legacy", async () => {
+  it("clearing the intercept hands drops back to the router; clearing the router, drops are refused", async () => {
     const router = vi.fn();
     const clearRouter = setFileDropRouter(router);
     const clearIntercept = setFileDropIntercept(vi.fn());
@@ -105,7 +108,8 @@ describe("useFileDrop: intercept, then router, then legacy", () => {
     window.dispatchEvent(dragEvent("drop", [wav()]));
     await settle();
     expect(router).toHaveBeenCalledTimes(1);
-    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec).not.toHaveBeenCalled();
+    expect(useStore.getState().lastError).toBe(NO_DROP_TARGET_NOTE);
   });
 
   it("a stale cleanup does not clear a newer router", async () => {
@@ -137,13 +141,11 @@ describe("useFileDrop: intercept, then router, then legacy", () => {
     await act(async () => { over.dispatchEvent(dragEvent("dragenter", [])); });
     over.dispatchEvent(dragEvent("dragover", [], { x: 10, y: 20 }));
     expect(hover).toHaveBeenLastCalledWith({ x: 10, y: 20, target: over });
-    expect(lastFileDragPoint()).toEqual({ x: 10, y: 20, target: over });
     await act(async () => { over.dispatchEvent(dragEvent("dragleave", [])); });
     expect(hover).toHaveBeenLastCalledWith(null);
-    expect(lastFileDragPoint()).toBeNull();
 
     over.dispatchEvent(dragEvent("dragover", [], { x: 30, y: 40 }));
-    expect(lastFileDragPoint()).toEqual({ x: 30, y: 40, target: over });
+    expect(hover).toHaveBeenLastCalledWith({ x: 30, y: 40, target: over });
     await act(async () => { over.dispatchEvent(dragEvent("drop", [])); });
     expect(hover).toHaveBeenLastCalledWith(null);
 

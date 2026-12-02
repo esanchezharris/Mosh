@@ -2269,6 +2269,70 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                    "CLIP-XTRACK: with no trackId the clip stays on its track (" + whereIs (clipId) + ")");
         }
 
+        // (5) Multiplayer locks (MP-LOCK-DROP). A drop that creates a track is structural:
+        // the peer's session lock refuses it, as it refuses create_track. A move onto
+        // another track answers to THAT track's lock as well as the clip's own.
+        {
+            auto logicalIdOf = [&] (const String& trackId) -> String {
+                auto snap = ops.snapshot();
+                if (auto* arr = snap["tracks"].getArray())
+                    for (auto& tr : *arr)
+                        if (tr.getProperty ("id", var()).toString() == trackId) return tr.getProperty ("logicalId", var()).toString();
+                return {};
+            };
+            auto syncLocks = [&] (const String& key) {
+                auto* locks = new DynamicObject();
+                if (key.isNotEmpty()) locks->setProperty (juce::Identifier (key), "peer-b");
+                return cmd (ops, "mp_sync_locks", objN ({ { "active", true }, { "selfPeer", "peer-a" }, { "locks", var (locks) } }));
+            };
+            auto trackCount = [&] { return te::getAudioTracks (eng.edit()).size(); };
+            const auto toKey = logicalIdOf (to);
+            check (toKey.isNotEmpty(), "MP-LOCK-DROP: the destination track has a logicalId");
+
+            // The peer holds the session lock.
+            check (ok (syncLocks (mosh::LockManager::sessionKey())), "MP-LOCK-DROP: session locked by the peer");
+            {
+                const int depthBefore = undoDepth(), tracksBefore = trackCount();
+                const auto made = cmd (ops, "create_track", args1 ("name", "Locked Out"));
+                check (! ok (made) && errorOf (made).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: create_track is blocked (" + errorOf (made) + ")");
+                const auto dropped = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "newTrack", true } }));
+                check (! ok (dropped) && errorOf (dropped).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip {newTrack} is blocked the same way (" + errorOf (dropped) + ")");
+                MemoryBlock bytes; wav.loadFileAsData (bytes);
+                const auto data = cmd (ops, "import_clip_data", objN ({ { "name", "locked.wav" }, { "newTrack", true },
+                                                                         { "dataBase64", juce::Base64::toBase64 (bytes.getData(), bytes.getSize()) } }));
+                check (! ok (data) && errorOf (data).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip_data {newTrack} is blocked the same way (" + errorOf (data) + ")");
+                check (trackCount() == tracksBefore && undoDepth() == depthBefore,
+                       "MP-LOCK-DROP: nothing was created and no transaction opened");
+                // The session lock does not own a track: an import onto an existing, free track still lands.
+                const auto onTrack = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", to }, { "startSeconds", 6.0 } }));
+                check (ok (onTrack), "MP-LOCK-DROP: an import onto a free track is still allowed");
+                check (ok (cmd (ops, "undo")), "MP-LOCK-DROP: ...and undone");
+            }
+
+            // The peer holds the DESTINATION track only.
+            check (ok (syncLocks (toKey)), "MP-LOCK-DROP: destination track locked by the peer");
+            {
+                const int depthBefore = undoDepth();
+                const auto moved = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 3.0 }, { "trackId", to } }));
+                check (! ok (moved) && errorOf (moved).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: move_clip onto the peer's track is blocked (" + errorOf (moved) + ")");
+                check (whereIs (clipId) == at (from, 1.0) && undoDepth() == depthBefore,
+                       "MP-LOCK-DROP: the clip did not move and no transaction opened (" + whereIs (clipId) + ")");
+                check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 2.0 } }))) && whereIs (clipId) == at (from, 2.0),
+                       "MP-LOCK-DROP: a move in time on its own free track is still allowed");
+                check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "MP-LOCK-DROP: ...and undone");
+            }
+
+            const auto off = cmd (ops, "mp_sync_locks", objN ({ { "active", false } }));
+            check (ok (off) && ! ops.lockManager().isActive(), "MP-LOCK-DROP: session left, guard off");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 }, { "trackId", to } }))) && whereIs (clipId) == at (to, 1.0)
+                       && ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0),
+                   "MP-LOCK-DROP: with no session the same move lands (and undoes)");
+        }
+
         check (ok (cmd (ops, "remove_track", args1 ("trackId", from))) && ok (cmd (ops, "remove_track", args1 ("trackId", to))),
                "CLIP-XTRACK: tidy (both tracks removed)");
     }
@@ -4556,6 +4620,42 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             check (ok (r) && ! (bool) movedOf (r) && idxOf (solo, "plugins", "compressor") == at
                        && idxOf (solo, "mixerPlugins", "volume") == soloFader && undoDepth() == depthBefore,
                    "PLG-REORDER-GUARD: the only rack plugin sent to 99 stays ahead of the fader, no undo step");
+        }
+        // The fader BETWEEN two rack plugins (touch the fader, then load another plugin):
+        // the span of the other rack plugins then excludes the moved plugin's own slot.
+        // Sending the first to the front, or the last to the end, must not hop the fader.
+        {
+            const auto mid = cmd (ops, "create_track", args1 ("name", "Reorder Mid"))["data"].getProperty ("trackId", var()).toString();
+            check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", mid }, { "type", "compressor" }})))
+                       && ok (cmd (ops, "set_track_volume", objN ({{ "trackId", mid }, { "db", -3.0 }})))
+                       && ok (cmd (ops, "load_builtin", objN ({{ "trackId", mid }, { "type", "delay" }}))),
+                   "PLG-REORDER-GUARD: compressor, fader touch, then delay");
+            const int cAt = idxOf (mid, "plugins", "compressor"), dAt = idxOf (mid, "plugins", "delay"),
+                      fAt = idxOf (mid, "mixerPlugins", "volume");
+            const bool between = cAt < fAt && fAt < dAt;
+            check (between, "PLG-REORDER-GUARD: the hidden fader sits between the two rack plugins (compressor "
+                       + String (cAt) + ", fader " + String (fAt) + ", delay " + String (dAt) + ")");
+            if (between)
+            {
+                const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+                const auto front = reorder (mid, cAt, 0);
+                check (ok (front) && movedOf (front).isBool() && ! (bool) movedOf (front),
+                       "PLG-REORDER-GUARD: fader between: the first plugin sent to 0 stays put (moved:false)");
+                const auto end = reorder (mid, dAt, 99);
+                check (ok (end) && movedOf (end).isBool() && ! (bool) movedOf (end),
+                       "PLG-REORDER-GUARD: fader between: the last plugin sent to 99 stays put (moved:false)");
+                check (idxOf (mid, "plugins", "compressor") == cAt && idxOf (mid, "plugins", "delay") == dAt
+                           && idxOf (mid, "mixerPlugins", "volume") == fAt,
+                       "PLG-REORDER-GUARD: fader between: neither no-op crossed the fader");
+                check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                       "PLG-REORDER-GUARD: fader between: the no-ops opened no transaction");
+                // A real swap still works and is one undo step.
+                const auto swap = reorder (mid, dAt, 0);
+                check (ok (swap) && (bool) movedOf (swap) && rack (mid) == "delay,compressor" && undoDepth() == depthBefore + 1,
+                       "PLG-REORDER-GUARD: fader between: a real swap is one undo step (" + rack (mid) + ")");
+                check (ok (cmd (ops, "undo")) && rack (mid) == "compressor,delay" && idxOf (mid, "mixerPlugins", "volume") == fAt,
+                       "PLG-REORDER-GUARD: fader between: ...and undoes");
+            }
         }
     }
 

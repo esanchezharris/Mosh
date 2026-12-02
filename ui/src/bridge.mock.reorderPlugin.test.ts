@@ -49,7 +49,16 @@ describe("reorder_plugin guard, as the engine makes it", () => {
     for (const r of [await reorder(at, at), await reorder(await indexOf("delay"), 99), await reorder(await indexOf("compressor"), -1)]) {
       expect(r.ok).toBe(true);
       expect((r.data as { moved: boolean }).moved).toBe(false);
+      // As the engine logs it (PLG-REORDER-GUARD): no transaction, so not undoable.
+      const log = (await run("get_command_log", { limit: 1 })).data as { entries: { command: string; undoable: boolean }[] };
+      expect(log.entries).toHaveLength(1);
+      expect(log.entries[0]).toMatchObject({ command: "reorder_plugin", undoable: false });
     }
+    // ...while a real move is logged undoable.
+    expect((await reorder(await indexOf("compressor"), 99)).ok).toBe(true);
+    const moved = (await run("get_command_log", { limit: 1 })).data as { entries: { command: string; undoable: boolean }[] };
+    expect(moved.entries[0]).toMatchObject({ command: "reorder_plugin", undoable: true });
+    expect(await undone()).toBe(true);
     expect(await rack()).toEqual(["compressor", "reverb", "delay"]);
     // The newest undo step is still the last load_builtin: one undo removes the delay.
     expect(await undone()).toBe(true);

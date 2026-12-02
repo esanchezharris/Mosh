@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useStore } from "../store";
+import { targetTrackId, useStore } from "../store";
 import { pickFiles, pickSaveFile, onEvent, nativeMenuPresent, brainChat } from "../bridge";
 import { runAction, type ActionCtx, type ActionId } from "../menuActions";
 import { EditorAction as EA } from "../interaction/actions";
@@ -224,13 +224,13 @@ export function useKeyboardShortcuts() {
         // (the engine renders offline and owns the group/return/master refusals).
         case EA.BOUNCE:
           if (s.editingClipId && editorKeyFocused()) break;
-          if (!s.selectedTrackId || s.masterSelected) break;
+          if (!targetTrackId(s)) break;
           prevent(); void dispatch("bounce_track"); break;
         // ⌥⇧⌘F — Freeze Track: a track command (toggle — unfreezes a frozen track);
         // inert with no track selected, same gate as bounce.
         case EA.FREEZE_TRACK:
           if (s.editingClipId && editorKeyFocused()) break;
-          if (!s.selectedTrackId || s.masterSelected) break;
+          if (!targetTrackId(s)) break;
           prevent(); void dispatch("freeze_track"); break;
         case EA.SNAP_TOGGLE:
           if (s.editingClipId && editorKeyFocused()) break;

@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { pickFiles } from "../bridge";
 import { useStore } from "../store";
 import type { DirListing } from "../types";
-import { filterEntries, loadRecents, addRecentSample, importedFilePath, SAMPLE_DND_MIME } from "./sampleBrowserUtil";
+import { filterEntries, loadRecents, addRecentSample, importedFilePath, SAMPLE_DND_MIME, beginSampleDrag, endSampleDrag } from "./sampleBrowserUtil";
 import { IconArrowUp, IconDrum, IconFolder, IconWaveform } from "./icons";
 import { SketchBeatboxDialog } from "./SketchBeatboxDialog";
 import { aiToolsOf } from "../aiTools";
@@ -89,6 +89,7 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
     e.dataTransfer.setData(SAMPLE_DND_MIME, path);
     e.dataTransfer.setData("text/plain", path);
     e.dataTransfer.effectAllowed = "copy";
+    beginSampleDrag(path);   // drop targets read this during dragover (WebKit hides the MIME)
   };
   const auditionBtn = (path: string) => (
     <button
@@ -171,7 +172,7 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
             <span className="sb-section-count">{Math.min(recents.length, 6)}</span>
           </div>
           {recents.slice(0, 6).map((p) => (
-            <div key={p} className="plugin-row cb-file" draggable onDragStart={onDragStart(p)} title={hidePaths ? baseName(p) : p}>
+            <div key={p} className="plugin-row cb-file" draggable onDragStart={onDragStart(p)} onDragEnd={endSampleDrag} title={hidePaths ? baseName(p) : p}>
               {auditionBtn(p)}
               <span className="sb-row-icon" aria-hidden><IconWaveform size={14} /></span>
               <div className="pr-name sb-row-copy">
@@ -221,6 +222,7 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
                 data-testid="sample-row"
                 draggable
                 onDragStart={onDragStart(f.path)}
+                onDragEnd={endSampleDrag}
                 title="Drag onto a track, or import it directly."
               >
                 {auditionBtn(f.path)}

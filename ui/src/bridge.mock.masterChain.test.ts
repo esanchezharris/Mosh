@@ -78,6 +78,8 @@ describe("master bus capacity and reorder, as the engine makes them", () => {
     for (const [index, toIndex] of [[0, 0], [0, -1], [2, 2], [2, 99]] as const) {
       const same = await run("reorder_master_plugin", { index, toIndex });
       expect(same).toMatchObject({ ok: true, data: { moved: false, toIndex: index } });
+      const log = (await run("get_command_log", { limit: 1 })).data as { entries: { command: string; undoable: boolean }[] };
+      expect(log.entries[0]).toMatchObject({ command: "reorder_master_plugin", undoable: false });
     }
     expect(await chain()).toEqual(["compressor", "reverb", "delay"]);
     expect(await undone()).toBe(true);                  // the delay load: none of those opened a step

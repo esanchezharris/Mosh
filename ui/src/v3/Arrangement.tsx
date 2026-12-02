@@ -512,8 +512,7 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
         const target = e.target as Element;
         if (e.defaultPrevented || target.closest('[data-testid="v3-clip"]')) return;
         e.preventDefault();
-        const trackId = target.closest("[data-track-id]")?.getAttribute("data-track-id") ?? undefined;
-        useV3.getState().setContext({ kind: "arrange", x: e.clientX, y: e.clientY, trackId });
+        useV3.getState().setContext({ kind: "arrange", x: e.clientX, y: e.clientY });
       }}>
         {tracks.length === 0 && <div className="workspace-empty"><b>Start your session</b><p>Add an audio track to record, a MIDI track to write notes, drop in a drum beat or a chord progression, or import audio from the browser.</p></div>}
         <div className="rows">

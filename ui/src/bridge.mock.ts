@@ -5117,7 +5117,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (typeof args.toIndex !== "number" || Number.isNaN(args.toIndex)) return err(command, "missing 'toIndex'");
       const others = f.track.plugins!.length - 1;
       const to = others === 0 ? f.idx : Math.trunc(Math.min(others, Math.max(0, args.toIndex)));
-      if (to === f.idx) return ok(command, { moved: false, toIndex: f.track.plugins![f.idx].index });
+      if (to === f.idx) { mockOpenedNoTxn = true; return ok(command, { moved: false, toIndex: f.track.plugins![f.idx].index }); }
       pushUndo(); const [p] = f.track.plugins!.splice(f.idx, 1); f.track.plugins!.splice(to, 0, p); reindex(f.track); invalidate();
       return ok(command, { moved: true, toIndex: p.index });
     }
@@ -6020,7 +6020,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (!file) return err(command, "preset file not found: ");
       // Mirrors native: a track-chain preset is refused by name on the instrument seam.
       if (file.includes("/track-chain/"))
-        return err(command, "this is a track preset, not an instrument patch -- apply it from the track's Vocal preset menu");
+        return err(command, "this is a track preset, not an instrument patch -- apply it from the track's Preset menu");
       const isVital = file.endsWith(".vital");
       if (!isVital) {
         // The .json branch, as cmdLoadPreset runs it on the built-in 4OSC: the file must

@@ -61,19 +61,20 @@ describe("V3 context menu", () => {
   it("a right-click on a lane opens the arrange menu for that row, with the two add-track items", () => {
     const e = rightClick(q('[data-track-id="audio"] .lane')!);
     expect(e.defaultPrevented).toBe(true);
-    expect(useV3.getState().context).toEqual({ kind: "arrange", x: 40, y: 50, trackId: "audio" });
+    expect(useV3.getState().context).toEqual({ kind: "arrange", x: 40, y: 50 });
     expect(menu()?.getAttribute("data-kind")).toBe("arrange");
     expect([...menu()!.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Add audio track", "Add MIDI track"]);
   });
 
   it("a right-click on a track header and on the empty space under the rows open it too", () => {
     rightClick(q('[data-track-id="keys"] .hd')!);
-    expect(useV3.getState().context).toMatchObject({ kind: "arrange", trackId: "keys" });
+    expect(useV3.getState().context).toMatchObject({ kind: "arrange" });
+    expect(menu()?.getAttribute("data-kind")).toBe("arrange");
     act(() => useV3.getState().setContext(null));
+    expect(menu()).toBeNull();
     rightClick(q(".tracks")!);
-    const ctx = useV3.getState().context;
-    expect(ctx).toMatchObject({ kind: "arrange" });
-    expect(ctx && "trackId" in ctx ? ctx.trackId : undefined).toBeUndefined();
+    expect(useV3.getState().context).toMatchObject({ kind: "arrange" });
+    expect(menu()?.getAttribute("data-kind")).toBe("arrange");
   });
 
   it("a right-click on a clip still opens the clip menu, not the arrange menu", () => {

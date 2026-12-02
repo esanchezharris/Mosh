@@ -61,6 +61,8 @@ for (const width of [900, 1440]) {
     await expect(page.getByTestId("v3-mixer")).toBeVisible();
     await expect(page.getByTestId("channel-strip")).toHaveCount(trackCount);
     const strip = page.getByTestId("channel-strip").last();
+    await expect(strip.locator(".strip-db")).toHaveCSS("white-space", "nowrap");
+    await expect(strip.locator(".strip-db")).toHaveCSS("font-variant-numeric", "tabular-nums");
     const volume = strip.getByRole("slider", { name: /volume$/ });
     await volume.focus();
     await page.keyboard.press("ArrowDown");

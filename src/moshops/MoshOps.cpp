@@ -1155,6 +1155,23 @@ std::vector<juce::String> MoshOps::lockKeysFor (LockManager::Scope scope,
 
     if (scope == Scope::Track)
     {
+        // import_clip / import_clip_data {newTrack:true} create a track: structural, so
+        // the peer's session lock decides it, exactly as it decides create_track.
+        if (LockManager::createsTrack (command, args))
+        {
+            keys.push_back (LockManager::sessionKey());
+            return keys;
+        }
+        // The same two commands with NO trackId (legacy) land on the first audio track,
+        // or create one when there is none: guard what they will actually touch.
+        if ((command == "import_clip" || command == "import_clip_data")
+            && args.getProperty ("trackId", var()).toString().isEmpty())
+        {
+            auto tracks = te::getAudioTracks (eng.edit());
+            if (tracks.isEmpty()) keys.push_back (LockManager::sessionKey());
+            else                  addTrackKey (tracks.getFirst());
+            return keys;
+        }
         if (auto* trackIds = args.getProperty ("trackIds", var()).getArray())
             for (const auto& trackId : *trackIds)
                 addTrackKey (findTrack (trackId.toString()));
@@ -1179,6 +1196,10 @@ std::vector<juce::String> MoshOps::lockKeysFor (LockManager::Scope scope,
         };
         if (auto* c = findClip (args.getProperty ("clipId", var()).toString()))
             addTrackKey (c->getTrack());
+        // move_clip {trackId} lands the clip on ANOTHER track: that track's lock guards
+        // it too (an unresolved trackId adds nothing; the handler refuses it).
+        if (command == "move_clip")
+            addTrackKey (findTrack (args.getProperty ("trackId", var()).toString()));
         if (auto* clipIds = args.getProperty ("clipIds", var()).getArray())
             for (auto& clipId : *clipIds)
                 addClipTrack (clipId);

@@ -1,8 +1,8 @@
 import { useEffect } from "react";
-import { useStore } from "../store";
-import { looksLikeAudio, setFileDragHover, setFileDropRouter, toBase64, type FileDropPoint } from "../hooks/useFileDrop";
+import { targetTrackId, useStore } from "../store";
+import { dropPointOf, looksLikeAudio, setFileDragHover, setFileDropRouter, toBase64, type FileDropPoint } from "../hooks/useFileDrop";
 import { isTrackLockedByOther } from "../multiplayer/sync";
-import { SAMPLE_DND_MIME, addRecentSample, importedFilePath } from "../ui/sampleBrowserUtil";
+import { SAMPLE_DND_MIME, activeSampleDrag, addRecentSample, endSampleDrag, importedFilePath } from "../ui/sampleBrowserUtil";
 import type { CommandResult, Track } from "../types";
 import { agentTaskLive } from "./agentTask";
 import { DROP_CAP_BYTES, looksLikeAudioName } from "./beatImport";
@@ -247,16 +247,20 @@ export async function routeSampleDrop(path: string, point: FileDropPoint): Promi
 export function importTargetForSelection(): { trackId: string } | { newTrack: true } {
   const s = useStore.getState();
   // With the Master row selected no track is selected, so the file gets its own track.
-  const track = s.masterSelected ? undefined : s.snapshot?.tracks.find((t) => t.id === s.selectedTrackId);
+  const target = targetTrackId(s);
+  const track = target ? s.snapshot?.tracks.find((t) => t.id === target) : undefined;
   const locked = !!track && isTrackLockedByOther(track, s.locksByLogicalId, s.mp.selfPeer);
   return track && acceptsAudioDrop(track, locked) ? { trackId: track.id } : { newTrack: true };
 }
 
-const carriesSample = (e: DragEvent): boolean => Array.from(e.dataTransfer?.types ?? []).includes(SAMPLE_DND_MIME);
-const pointOf = (e: DragEvent): FileDropPoint => ({
-  x: e.clientX, y: e.clientY,
-  target: e.target instanceof Element ? e.target : document.elementFromPoint?.(e.clientX, e.clientY) ?? null,
-});
+/** Whether the drag in flight is a sample-browser row. Read from the module state the rows
+ *  set on dragstart (ui/sampleBrowserUtil), NOT from dataTransfer.types: WebKit hides
+ *  custom payload types during dragover, so in the packaged app that check never matched.
+ *  An OS file drag ("Files") is never a sample row, whatever a stale state says. */
+export function sampleDragInFlight(e: Pick<DragEvent, "dataTransfer">): boolean {
+  if (activeSampleDrag() === null) return false;
+  return !Array.from(e.dataTransfer?.types ?? []).includes("Files");
+}
 
 /** Mount once in the V3 shell: OS file drops are routed by where they land, the row (or
  *  the arrangement, for a new track) under a drag is marked, and sample-browser rows can be
@@ -278,25 +282,29 @@ export function useV3FileDrop(): void {
     // take the same drag for themselves, on their own elements, and neither is inside it.
     // (defaultPrevented says nothing here: useFileDrop's window listener prevents every
     // drop first, to stop the webview navigating to a dropped file.)
-    const overArrangement = (e: DragEvent) => carriesSample(e)
+    const overArrangement = (e: DragEvent) => sampleDragInFlight(e)
       && e.target instanceof Element && !!e.target.closest(ARRANGEMENT_SELECTOR);
     const onDragOver = (e: DragEvent) => {
-      if (!carriesSample(e)) return;
+      if (!sampleDragInFlight(e)) return;
       if (!overArrangement(e)) { setHover(null); return; }
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-      hover(pointOf(e));
+      hover(dropPointOf(e));
     };
     const onDrop = (e: DragEvent) => {
-      if (!carriesSample(e)) return;
+      if (!sampleDragInFlight(e)) return;
       setHover(null);
-      if (!overArrangement(e)) return;
-      const path = e.dataTransfer?.getData(SAMPLE_DND_MIME);
-      if (!path) return;
+      const over = overArrangement(e);
+      // The path is the one the row announced; the payload (readable on drop) is the
+      // fallback. Either way this drag is over.
+      const path = activeSampleDrag() ?? e.dataTransfer?.getData(SAMPLE_DND_MIME);
+      endSampleDrag();
+      if (!over || !path) return;
       e.preventDefault();
-      void routeSampleDrop(path, pointOf(e));
+      void routeSampleDrop(path, dropPointOf(e));
     };
-    const onDragEnd = () => setHover(null);
+    // The row's own dragend clears the state too; this covers a row that unmounted mid-drag.
+    const onDragEnd = () => { endSampleDrag(); setHover(null); };
     window.addEventListener("dragover", onDragOver);
     window.addEventListener("drop", onDrop);
     window.addEventListener("dragend", onDragEnd);

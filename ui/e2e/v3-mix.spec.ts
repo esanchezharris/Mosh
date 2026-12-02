@@ -93,6 +93,11 @@ test("+ Bus creates a return, Add routes a send, the level reads back, and each 
   await level.blur();
   await expect(sends.first()).toHaveAttribute("data-send-db", "-6");
   expect((await trackState(page, id))?.sends?.[0]?.db).toBe(-6);
+  // The send's readout neither wraps nor jitters as its digits change (the fader rule's second half).
+  const sendReadout = sends.first().locator(".v");
+  await expect(sendReadout).toHaveText("-6");
+  await expect(sendReadout).toHaveCSS("white-space", "nowrap");
+  await expect(sendReadout).toHaveCSS("font-variant-numeric", "tabular-nums");
 
   await page.keyboard.press("ControlOrMeta+z");                            // one undo: level back to 0
   await expect(sends.first()).toHaveAttribute("data-send-db", "0");

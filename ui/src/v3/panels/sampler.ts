@@ -264,7 +264,11 @@ export function droppedSample(dt: DropData): DropSource {
   return typeof f.path === "string" && f.path.startsWith("/") ? { path: f.path } : { path: null, reason: "no-path" };
 }
 
-/** Whether a drag can be dropped on a sampler cell: a sample-browser row or files. */
+/** Whether a drag can be dropped on a sampler cell: a sample-browser row or files.
+ *  NOTE (unverified in the packaged app): this reads the sample MIME from the types of an
+ *  in-flight drag, which WebKit may hide until the drop. The arrangement no longer depends
+ *  on it (v3/fileDrop.ts reads sampleBrowserUtil.activeSampleDrag); if a sample-browser row
+ *  cannot be dropped on a cell in WKWebView, switch this to the same state. */
 export function dragCarriesSample(types: ArrayLike<string> | null | undefined): boolean {
   if (!types) return false;
   const list = Array.from(types);

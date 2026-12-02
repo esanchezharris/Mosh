@@ -20,6 +20,27 @@ async function addFromBrowser(page: Page, name: string) {
   await dock.getByTestId("v2-pb-row").first().click();
 }
 
+test("with the Master row selected, no Mixer strip shows as selected either", async ({ page }) => {
+  await bootV3(page);
+  const firstTrack = page.getByTestId("v3-track").first();
+  await firstTrack.getByRole("button", { name: /^Select track/ }).click();
+  const id = (await firstTrack.getAttribute("data-track-id"))!;
+  await page.getByTestId("v3-rail-mixer").click();
+  const strip = page.locator(`[data-testid="channel-strip"][data-track-id="${id}"]`);
+  await expect(strip).toHaveClass(/\bsel\b/);                             // anti-vacuity: the strip does mark a selected track
+  await page.getByRole("button", { name: "Back to arrangement" }).click();
+
+  await selectMaster(page);
+  await page.getByTestId("v3-rail-mixer").click();
+  await expect(page.getByTestId("v3-mixer")).toBeVisible();
+  await expect(inspector(page)).toHaveAttribute("data-target", "master");  // the master is still what is selected
+  await expect(page.locator('[data-testid="channel-strip"].sel')).toHaveCount(0);
+  await expect(strip).toHaveAttribute("data-selected", "false");
+  // Touching a strip selects that track again, as anywhere else.
+  await strip.locator(".strip-db").click();
+  await expect(strip).toHaveClass(/\bsel\b/);
+});
+
 test("the Master row selects the master: the inspector shows only the master, and a track takes it back", async ({ page }) => {
   await bootV3(page);
   const firstTrack = page.getByTestId("v3-track").first();
@@ -116,12 +137,16 @@ test("master chain by mouse: add, bypass, reorder, drag a parameter, remove; eac
   const before = (await readout.textContent())!;
   const box = (await slider.boundingBox())!;
   const y = box.y + box.height / 2;
-  const sentBefore = (await commandTrace(page)).filter((c) => c.command === "set_master_plugin_param").length;
+  const sent = async () => (await commandTrace(page)).filter((c) => c.command === "set_master_plugin_param").length;
+  const sentBefore = await sent();
   await page.mouse.move(box.x + box.width * 0.2, y);
   await page.mouse.down();
+  let seen = sentBefore;
   for (const f of [0.35, 0.5, 0.65, 0.8]) {
     await page.mouse.move(box.x + box.width * f, y, { steps: 3 });
-    await page.waitForTimeout(40);                                        // more than one animation frame: several sends
+    // Sends are frame-throttled: wait for THIS segment's send rather than for a time.
+    await expect.poll(sent, { message: `the drag to ${f} sent a value` }).toBeGreaterThan(seen);
+    seen = await sent();
   }
   await page.mouse.up();
   await expect(readout).not.toHaveText(before);
@@ -132,8 +157,21 @@ test("master chain by mouse: add, bypass, reorder, drag a parameter, remove; eac
   expect(gestures.size).toBe(1);                                          // one id for the whole drag
   expect(typeof [...gestures][0]).toBe("string");
   expect((await commandTrace(page)).some((c) => c.command === "set_plugin_param")).toBe(false);
-  await page.waitForTimeout(400);                                         // the drag's optimistic value has settled
-  const after = (await readout.textContent())!;
+  // The readout is the snapshot's display string: wait until it shows what the store holds
+  // for the value the drag ended on (the last send has landed and been read back).
+  const paramIndex = Number(await param.getAttribute("data-param-index"));
+  const stored = () => page.evaluate((index) => {
+    type Store = { getState: () => { snapshot?: { master?: { plugins?: { params?: { index: number; value: number; display?: string }[] }[] } } } };
+    const p = (window as unknown as { __moshStore: Store }).__moshStore.getState().snapshot?.master?.plugins?.[0]?.params?.find((x) => x.index === index);
+    return p ? { value: p.value, text: p.display ?? p.value.toFixed(2) } : null;
+  }, paramIndex);
+  await expect.poll(async () => {
+    const last = (await commandTrace(page)).filter((c) => c.command === "set_master_plugin_param").at(-1)!.args.value as number;
+    const held = await stored();
+    return held !== null && Math.abs(held.value - last) < 1e-3;
+  }, { message: "the store holds the value the drag ended on" }).toBe(true);
+  const after = (await stored())!.text;
+  await expect(readout).toHaveText(after);
   expect(after).not.toBe(before);
   await slider.blur();
   await page.keyboard.press("ControlOrMeta+z");

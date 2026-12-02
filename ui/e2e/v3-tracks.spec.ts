@@ -4,9 +4,10 @@ import { bootV3, expectDispatched } from "./helpers";
 // Ported from master-bus, record-arm, uireach-input-monitor and uireach-remove-track
 // (v2 shell, retired).
 //
-//   master-bus       master fader/pan: PORT (V3 Mixer view). Master plugin chain: NO-V3-UI (the
-//                    V3 Mixer has a master volume/pan strip but no master rack) — kept through
-//                    the store. Sends: ALREADY COVERED by v3-mix.spec.ts ("+ Bus creates a
+//   master-bus       master fader/pan: PORT (V3 Mixer view). Master plugin chain: by mouse in
+//                    v3-master.spec.ts (the Master row under the tracks and its inspector);
+//                    the bridge-level test below stays as the command contract.
+//                    Sends: ALREADY COVERED by v3-mix.spec.ts ("+ Bus creates a
 //                    return, Add routes a send ..." — create_bus / add_send / set_send_level).
 //                    Meters: V3's Mixer draws no meters; the only V3 meter is the Booth input
 //                    meter (v3-keys-dock / v3-record), so the v2 ".v2-meter" check has no home.

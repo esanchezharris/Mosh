@@ -443,6 +443,13 @@ async function refreshSnapshot(
   }
 }
 
+/** The track a track-targeted action lands on: the selected track, or none while the
+ *  Master row is selected. `selectMaster` leaves `selectedTrackId` as it was (so leaving
+ *  the master restores the selection), which makes the raw id a hidden target. Every
+ *  action that acts "on the selected track" reads this instead. */
+export const targetTrackId = (s: { selectedTrackId?: string | null; masterSelected?: boolean }): string | null =>
+  s.masterSelected ? null : (s.selectedTrackId ?? null);
+
 export const useStore = create<State>((set, get, api) => ({
   // RFC 004 slices — field groups + their actions along the existing rails.
   // Composed FIRST so the core fields below read as the remainder; no key overlaps.
@@ -807,7 +814,10 @@ export const useStore = create<State>((set, get, api) => ({
   },
 
   pasteClipboard: async () => {
-    const { clipboard, selectedTrackId, snapshot } = get();
+    const { clipboard, snapshot } = get();
+    // With the Master row selected there is no selected track: clips paste onto the track
+    // they were copied from, never onto the hidden selection.
+    const selectedTrackId = targetTrackId(get());
     if (!clipboard || clipboard.clips.length === 0) return;
     const at = get().transport.position;
     const trackExists = (id: string) => !!snapshot?.tracks.some((t) => t.id === id);

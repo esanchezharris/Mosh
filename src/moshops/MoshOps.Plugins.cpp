@@ -936,7 +936,8 @@ juce::var MoshOps::cmdRemovePlugin (const juce::var& args)
 //  - The fader, the metering tap and the mute gate are fixed mixer elements, hidden from
 //    `plugins`; they are not rack plugins and cannot be moved.
 //  - `toIndex` is clamped to [first visible, last visible + 1] of the chain WITHOUT the
-//    moved plugin, so no request can land a plugin outside the span of the rack plugins.
+//    moved plugin, widened to take in the plugin's own slot, so no request can land a
+//    plugin outside the span of the rack plugins (its own position included).
 //  - A move that changes nothing answers ok {moved:false} and opens no transaction (an
 //    empty one is a dead undo step), logged undoable:false.
 juce::var MoshOps::cmdReorderPlugin (const juce::var& args)
@@ -975,10 +976,14 @@ juce::var MoshOps::cmdReorderPlugin (const juce::var& args)
         ++j;
     }
     // Alone in the rack: there is nothing to be ordered against, so it stays put.
+    // The range also takes in the plugin's own slot: with a hidden element between it and
+    // the other rack plugins ([gate, meter, A, fader, C]) the span of the OTHERS excludes
+    // where it already is, and "send the first to the front" would hop it over the fader.
     const double toRaw = (double) toArg;
+    const int lo = juce::jmin (firstVisible, from), hi = juce::jmax (lastVisible + 1, from);
     const int dest = firstVisible < 0 ? from
-                   : toRaw <= (double) firstVisible ? firstVisible
-                   : toRaw >= (double) (lastVisible + 1) ? lastVisible + 1
+                   : toRaw <= (double) lo ? lo
+                   : toRaw >= (double) hi ? hi
                    : (int) toRaw;
 
     auto* data = new DynamicObject();
@@ -2247,7 +2252,7 @@ juce::var MoshOps::cmdLoadPreset (const juce::var& args)
         // than "no 4OSC instrument" on the vocal track it was meant for; and by the
         // file's own `kind` once it is parsed, for one that was copied somewhere else.
         static const juce::String wrongSeam ("this is a track preset, not an instrument patch -- "
-                                             "apply it from the track's Vocal preset menu");
+                                             "apply it from the track's Preset menu");
         if (file.getParentDirectory().getFileName() == trackpreset::kLibraryKey)
             return errResult ("load_preset", wrongSeam);
 
