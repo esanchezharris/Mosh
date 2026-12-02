@@ -5,6 +5,7 @@
 #include "files/DirectoryListing.h"
 #include "MoshOpsInternal.h"
 #include "LoopRecordTarget.h"
+#include "RecordingLanding.h"
 #include "AgentMemoryStore.h"
 #include "DrumPattern.h"
 #include "AutomationMode.h"
