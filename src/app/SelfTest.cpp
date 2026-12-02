@@ -4687,6 +4687,24 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         }
     }
 
+    // ─── LYR-CANCEL: cancel_lyric_job with nothing in flight. It only bumps an epoch so an
+    // in-flight generation skips its landing; with none running it is an honest no-op:
+    // ok, no undo step, nothing in the edit changes. (This is the hermetic cover the
+    // 2026-10-02 coverage waiver named; the in-flight effect needs the generative service.)
+    section ("LYR-CANCEL: cancel_lyric_job with no generation in flight is an ok no-op");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto depth = [&] { return um.getUndoDescriptions().size(); };
+        const int before = depth();
+        const int tracksBefore = te::getAudioTracks (eng.edit()).size();
+        const auto r = cmd (ops, "cancel_lyric_job", var (new DynamicObject()));
+        check (ok (r), "LYR-CANCEL: cancel_lyric_job answers ok with nothing to cancel");
+        check (depth() == before && te::getAudioTracks (eng.edit()).size() == tracksBefore,
+               "LYR-CANCEL: it opened no undo step and changed nothing");
+        const auto again = cmd (ops, "cancel_lyric_job", var (new DynamicObject()));
+        check (ok (again), "LYR-CANCEL: it is repeatable");
+    }
+
     // ─── Master-bus plugins: host plugins (limiter, bus EQ, …) on getMasterPluginList(),
     // mirroring the per-track plugin commands one level up (no trackId). Built-ins only
     // (compressor/reverb/4bandEq/delay) — deterministic, no VST3 dependency — plus one
