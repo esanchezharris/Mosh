@@ -1,5 +1,10 @@
 # QuickPunch and arbitrary pre/post-roll contract
 
+> **Archived 2026-12-02.** The Pro Tools shell this record describes was retired on 2026-11-23
+> ([shell retirement plan](../SHELL-RETIREMENT-PLAN-2026-11-17.md)); its code is preserved at the
+> tag `archive/shells-2026-11-23`. This is a historical record, not a current parity claim or
+> design commitment.
+
 Status: design contract only. This document does not authorize a shell-only
 QuickPunch simulation or a parity claim before the native acceptance matrix is
 green.

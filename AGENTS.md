@@ -10,8 +10,9 @@ selected product head **7eb0d617** (PR #668). The annotated tag
 final verification and publication. It is not a definition of the next product
 direction or a product-acceptance claim.
 
-Fresh settings open the **Pro Tools** shell (uiShell: "protools"). Existing
-explicit preferences remain intact, and Live, v2, and classic remain selectable.
+V3 is the only UI shell. Classic, v2, Live and Pro Tools were retired on 2026-11-23
+(docs/SHELL-RETIREMENT-PLAN-2026-11-17.md) and are preserved at the tag
+`archive/shells-2026-11-23`.
 
 The selected baseline includes the owner-Mac recovery (#663), Owner Music Night
 (#664), Serum playback recovery (#665), Live 11 grid parity (#667), Re-Imagine

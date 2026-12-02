@@ -7,9 +7,9 @@ baseline through origin/main **7eb0d617**; it does not define the next product
 direction. The annotated tag **pre-pivot-baseline-2026-08-23** identifies the
 final docs-only baseline after final verification and publication.
 
-Fresh settings use the **Pro Tools** UI shell (uiShell: "protools"). Live, v2,
-and classic are selectable, and existing explicit preferences are retained. The
-default is a UI configuration fact, not a declaration of manual parity or
+V3 is the only UI shell. Classic, v2, Live and Pro Tools were retired on 2026-11-23
+([plan](docs/SHELL-RETIREMENT-PLAN-2026-11-17.md)) and are preserved at the tag
+`archive/shells-2026-11-23`. This is a UI fact, not a declaration of manual parity or
 physical-audio acceptance.
 
 ## System shape
@@ -48,7 +48,7 @@ thread. The real-time RAVE/anira insert is a separately build-gated option
 | Generative rendering | src/generative/, service/ | Local service lifecycle, fake/SA3 adapters, rendering, LoRA/colour paths, and result manifests. |
 | Re-Imagine VST3 | src/reimagine/ | Separate VST3 processor/editor and its service protocol; native/bundle evidence is not by-ear Ableton acceptance. |
 | DAWN controller | src/dawn_bridge/, resources/ableton/MoshDawnController/, ui/src/companion/ | Native bridge, Ableton Live 11 Remote Script, and phone controller. The iPhone is a controller, not an audio recorder/uploader. |
-| UI shells | ui/src/ | Pro Tools fresh-settings default plus selectable Live, v2, and classic shells; UI-local view state remains outside MoshOps. |
+| UI shell | ui/src/ | V3 (`ui/src/v3/`, mounted by `App.tsx`) is the only shell; UI-local view state remains outside MoshOps. |
 | Remote companion | src/remote/, ui/src/companion/ | Pairing, owner-local command/event paths, and phone surfaces. |
 | Brain and telemetry | src/brain/, src/telemetry/ | Local agent integration with opt-in telemetry and no repository secrets. |
 

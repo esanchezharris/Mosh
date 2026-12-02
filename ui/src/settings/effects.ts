@@ -1,5 +1,5 @@
 // Side-effect application for UI-local settings: project effective values onto the
-// document so a chosen skin/theme/scale reskins the running app. Kept separate from
+// document so a chosen theme/scale reskins the running app. Kept separate from
 // the value store so the persistence logic stays pure and head-lessly testable.
 //
 //   (always)       → <html data-skin="mosh"> (V3 is the only shell and has no skin axis)
@@ -25,8 +25,8 @@ export function applySettingEffects(values: Record<string, SettingValue>): void 
   void setTelemetryOptIn(Boolean(values.telemetryOptIn));
 
   const root = document.documentElement;
-  // V3 is one Mosh-native design with no skin axis: pin data-skin so mosh.css's shared
-  // rules (piano roll, mixer) always resolve the Mosh token set.
+  // V3 is one Mosh-native design with no skin axis. The other skins' token sets are gone
+  // from mosh.css, so this attribute is only a stable marker (pinned by the store test).
   root.setAttribute("data-skin", "mosh");
   if (typeof values.theme === "string") root.setAttribute("data-theme", values.theme);
   if (typeof values.uiScale === "number")
