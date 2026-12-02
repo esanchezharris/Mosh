@@ -321,7 +321,8 @@ describe("v3 Mix inspector — vocal preset", () => {
     const select = picker();
     expect(select).not.toBeNull();
     expect(select!.disabled).toBe(false);
-    expect([...select!.options].map((o) => o.textContent)).toEqual(["Vocal preset\u2026", "Mosh Clean Lead v0"]);
+    expect([...select!.options].map((o) => o.textContent)).toEqual(["Preset\u2026", "Mosh Clean Lead v0"]);
+    expect(select!.getAttribute("aria-label")).toBe("Apply a preset to this track");
 
     select!.value = FILE;
     await act(async () => { select!.dispatchEvent(new Event("change", { bubbles: true })); });

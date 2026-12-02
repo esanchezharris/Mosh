@@ -149,7 +149,14 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec }: { track: Track; 
   return (
     <div className={`trk${sel ? " sel" : ""}`} data-testid="v3-track" data-track-id={track.id}
       data-locked-by={lockedByOther ? lockOwner : undefined} data-mute={track.mute || undefined}>
-      <div className="hd">
+      {/* The whole header box selects the track, not just the name: the name is a small
+          target and the padding around it looked clickable. The buttons inside (the name, R,
+          HEAR, M, S) keep their own action and nothing else. */}
+      <div className="hd" data-testid="v3-track-header" onClick={(e) => {
+        if ((e.target as Element).closest("button")) return;
+        useStore.getState().setSelectedTrack(track.id);
+        useStore.getState().clearSelection();
+      }}>
         <button type="button" className="track-name" aria-label={`Select track ${track.name}`} aria-pressed={sel}
           onClick={() => { useStore.getState().setSelectedTrack(track.id); useStore.getState().clearSelection(); }}><b>{track.name}</b></button>
         {isMidiTrack ? <span className="midi-tag">MIDI</span> : null}
@@ -186,7 +193,7 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec }: { track: Track; 
               useStore.getState().setSelectedTrack(track.id);
               useStore.getState().select([clip.id]);
             }}
-            onContext={(x, y, time) => setContext({ x, y, clipId: clip.id, trackId: track.id, time })}
+            onContext={(x, y, time) => setContext({ kind: "clip", x, y, clipId: clip.id, trackId: track.id, time })}
           />
         ))}
       </div>
@@ -387,7 +394,16 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
           </div>
         </div>
       </div>
-      <div className="tracks" ref={scrollerRef} onScroll={onScroll}>
+      {/* ONE contextmenu handler for the whole arrangement body: track headers, lanes and the
+          empty space under the rows. A clip opens its own menu and prevents the event first,
+          so this stands down for it. */}
+      <div className="tracks" ref={scrollerRef} onScroll={onScroll} onContextMenu={(e) => {
+        const target = e.target as Element;
+        if (e.defaultPrevented || target.closest('[data-testid="v3-clip"]')) return;
+        e.preventDefault();
+        const trackId = target.closest("[data-track-id]")?.getAttribute("data-track-id") ?? undefined;
+        useV3.getState().setContext({ kind: "arrange", x: e.clientX, y: e.clientY, trackId });
+      }}>
         {tracks.length === 0 && <div className="workspace-empty"><b>Start your session</b><p>Add an audio track to record, a MIDI track to write notes, drop in a drum beat or a chord progression, or import audio from the browser.</p></div>}
         <div className="rows">
           {tracks.map((t) => <TrackRow key={t.id} track={t} snapshot={snapshot} marks={marks} lanePx={lanePx} pxPerSec={pxPerSec} />)}

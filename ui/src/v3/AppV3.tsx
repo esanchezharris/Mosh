@@ -4,6 +4,7 @@ import { isNative } from "../bridge";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useQwertyMidi } from "../hooks/useQwertyMidi";
 import { useFileDrop } from "../hooks/useFileDrop";
+import { useNativeContextMenuGuard } from "../hooks/useNativeContextMenuGuard";
 import { formatPeerError } from "../multiplayer/peerErrors";
 import { RecoveryNotice } from "../ui/RecoveryNotice";
 import { AudioDeviceNotice } from "../ui/AudioDeviceNotice";
@@ -45,6 +46,7 @@ export function AppV3() {
   const colorway = colorwayAttr(useSettings((s) => s.get("colorway")));
 
   useKeyboardShortcuts();
+  useNativeContextMenuGuard();
   useQwertyMidi();
   const dragging = useFileDrop();
 

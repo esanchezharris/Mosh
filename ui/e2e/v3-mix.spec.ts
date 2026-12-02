@@ -50,6 +50,30 @@ test("level, pan, mute and solo read back from the snapshot and each undo in one
   await expect(solo).toHaveAttribute("aria-pressed", "false");
 });
 
+// "-10.0 dB" is one character longer than "-9.5 dB": the readout used to wrap or push the
+// slider beside it. The box and the slider must not move with the value.
+test("the level readout box and its slider keep their width at -9.5, -10.0, -60.0 and +6.0", async ({ page }) => {
+  await bootV3(page);
+  await selectBass(page);
+  const inspector = page.getByTestId("v3-inspector");
+  const vol = inspector.getByLabel("Vol");
+  const readout = inspector.getByTestId("v3-fader-vol");
+  const sizes: Record<string, { readoutW: number; readoutH: number; sliderW: number; sliderX: number }> = {};
+  for (const [value, text] of [["-9.5", "-9.5 dB"], ["-10", "-10.0 dB"], ["-60", "-60.0 dB"], ["6", "6.0 dB"]] as const) {
+    await vol.fill(value);
+    await expect(readout).toHaveText(text);
+    const r = (await readout.boundingBox())!, s = (await vol.boundingBox())!;
+    sizes[text] = { readoutW: r.width, readoutH: r.height, sliderW: s.width, sliderX: s.x };
+    // The text fits its box: nothing clipped, nothing wrapped to a second line.
+    expect(await readout.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), `${text} fits`).toBe(true);
+  }
+  const first = sizes["-9.5 dB"]!;
+  expect(first.readoutW).toBeGreaterThan(30);
+  for (const [text, size] of Object.entries(sizes)) expect(size, text).toEqual(first);
+  await expect(readout).toHaveCSS("white-space", "nowrap");
+  await expect(readout).toHaveCSS("font-variant-numeric", "tabular-nums");
+});
+
 test("+ Bus creates a return, Add routes a send, the level reads back, and each step undoes", async ({ page }) => {
   await bootV3(page);
   const { id } = await selectBass(page);

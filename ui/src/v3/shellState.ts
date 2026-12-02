@@ -10,14 +10,25 @@ export type V3BrowserTab = "files" | "midi" | "presets";
 /** The top bar's LoRA button: the training dialog hands focus back to it on close. */
 export const TRAINING_TRIGGER_ID = "v3-training-trigger";
 
-export interface V3ContextMenu {
-  x: number;
-  y: number;
-  clipId: string;
-  trackId: string;
-  /** Session seconds under the pointer when the menu opened (snapped) — for Split here. */
-  time?: number;
-}
+/** Which plugin chain a plugin-row menu acts on: a track's, or the master's. */
+export type V3PluginChain = { kind: "track"; trackId: string } | { kind: "master" };
+
+/** The one V3 context menu (ContextMenu.tsx). x / y are viewport px where it was asked for;
+ *  the menu clamps itself inside the window.
+ *  - clip: a clip's own menu (Split here, Duplicate, Freeze, Bounce, Delete).
+ *  - arrange: the arrangement background or a track row outside its clips (add a track).
+ *    trackId is the row under the pointer, absent over empty space.
+ *  - plugin: a plugin row's header in the inspector (move up / down, remove). index is the
+ *    plugin's raw chain index; prevIndex / nextIndex are its visible neighbours', absent at
+ *    the ends. */
+export type V3ContextMenu =
+  | {
+    kind: "clip"; x: number; y: number; clipId: string; trackId: string;
+    /** Session seconds under the pointer when the menu opened (snapped) — for Split here. */
+    time?: number;
+  }
+  | { kind: "arrange"; x: number; y: number; trackId?: string }
+  | { kind: "plugin"; x: number; y: number; chain: V3PluginChain; index: number; prevIndex?: number; nextIndex?: number };
 
 interface V3ShellState {
   pane: V3Pane;

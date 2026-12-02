@@ -82,6 +82,26 @@ for (const width of [900, 1440]) {
   });
 }
 
+test("a click on a track header's padding selects the track; its buttons do not", async ({ page }) => {
+  await bootV3(page);
+  const rows = page.getByTestId("v3-track");
+  const first = rows.nth(0), second = rows.nth(1);
+  await first.getByRole("button", { name: /^Select track/ }).click();
+  await expect(first).toHaveClass(/\bsel\b/);
+  const id = (await second.getAttribute("data-track-id"))!;
+  const box = (await second.getByTestId("v3-track-header").boundingBox())!;
+  await page.mouse.click(box.x + box.width - 3, box.y + 3);                  // top-right corner: padding, no control there
+  await expect(second).toHaveClass(/\bsel\b/);
+  await expect(first).not.toHaveClass(/\bsel\b/);
+  await expect(page.getByTestId("v3-inspector")).toHaveAttribute("data-track-id", id);
+  // Mute on the OTHER header mutes it and leaves the selection where it is.
+  const mute = first.getByRole("button", { name: "Mute" });
+  await mute.click();
+  await expect(mute).toHaveAttribute("aria-pressed", "true");
+  await expect(second).toHaveClass(/\bsel\b/);
+  await expect(first).not.toHaveClass(/\bsel\b/);
+});
+
 test("empty V3 session offers existing track and import actions", async ({ page }, info) => {
   await bootV3(page);
   await page.getByTestId("v3-file-trigger").click();

@@ -54,6 +54,23 @@ describe("V3 ordinary workspace controls", () => {
     expect(useStore.getState().selection.size).toBe(0);
     expect(exec).not.toHaveBeenCalled();
   });
+  it("a click anywhere in the header box selects the track; the buttons inside keep their own action", () => {
+    act(() => root.render(React.createElement(Arrangement, { snapshot })));
+    const header = element('[data-track-id="audio"] .hd');
+    act(() => header.dispatchEvent(new MouseEvent("click", { bubbles: true })));           // the padding
+    expect(useStore.getState().selectedTrackId).toBe("audio");
+    expect(useStore.getState().selection.size).toBe(0);
+    expect(exec).not.toHaveBeenCalled();
+    // Mute on ANOTHER track's header mutes it and leaves the selection alone.
+    act(() => useStore.setState({ selection: new Set(["melody"]) }));
+    act(() => element<HTMLButtonElement>('[data-track-id="keys"] .hd [aria-label="Mute"]').click());
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledWith("set_track_mute", { trackId: "keys", mute: true });
+    expect(useStore.getState().selectedTrackId).toBe("audio");
+    expect(useStore.getState().selection.has("melody")).toBe(true);
+    for (const label of ["Arm", "Solo"]) act(() => element<HTMLButtonElement>(`[data-track-id="keys"] .hd [aria-label="${label}"]`).click());
+    expect(useStore.getState().selectedTrackId).toBe("audio");
+  });
   it("opens an existing MIDI clip with a double click or Enter", () => {
     act(() => root.render(React.createElement(Arrangement, { snapshot })));
     act(() => element('[data-clip-id="melody"]').dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));

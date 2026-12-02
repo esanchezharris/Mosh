@@ -209,7 +209,7 @@ function TrackPresetPicker({ trackId, recording }: { trackId: string; recording:
   return (
     <>
       <select className="preset-pick" data-testid="v3-track-preset" value="" disabled={recording}
-        aria-label="Apply a vocal preset to this track"
+        aria-label="Apply a preset to this track"
         title={recording ? "Stop recording to apply a preset" : "Adds the preset\u2019s effects to this track as one undo step"}
         onChange={(e) => {
           const file = e.target.value;
@@ -219,7 +219,7 @@ function TrackPresetPicker({ trackId, recording }: { trackId: string; recording:
             if (r && !r.ok) setFailed(r.error ?? "Could not apply the preset");
           });
         }}>
-        <option value="" disabled>{recording ? "Vocal preset (stop recording first)" : "Vocal preset\u2026"}</option>
+        <option value="" disabled>{recording ? "Preset (stop recording first)" : "Preset\u2026"}</option>
         {presets.map((p) => <option key={p.file} value={p.file}>{trackPresetLabel(p.name)}</option>)}
       </select>
       {failed && <div className="set-hint" role="alert" data-testid="v3-track-preset-error">{failed}</div>}

@@ -1,20 +1,80 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { pickFiles, pickSaveFile } from "../bridge";
+import { pushEscapeHandler } from "../hooks/escapeStack";
 import { runAction, type RunActionOptions } from "../menuActions";
 import { useStore } from "../store";
-import { useV3 } from "./shellState";
+import { useAgentTaskLive } from "./agentTask";
+import { useV3, type V3ContextMenu } from "./shellState";
 
-// The clip context menu. No item may use window.confirm / window.prompt: JUCE's macOS WKWebView
+/** Gap kept between the menu and the window edge. */
+export const MENU_EDGE_PX = 6;
+
+/** Where a `width` x `height` menu asked for at (x, y) is drawn so all of it stays inside a
+ *  `viewW` x `viewH` window: pushed back from the right and bottom edges, never past the
+ *  top-left. Pure; the menu measures itself and calls this before the first paint. */
+export function clampMenu(x: number, y: number, width: number, height: number, viewW: number, viewH: number, edge = MENU_EDGE_PX): { x: number; y: number } {
+  const fit = (at: number, size: number, view: number) => Math.max(edge, Math.min(at, view - size - edge));
+  return { x: fit(x, width, viewW), y: fit(y, height, viewH) };
+}
+
+type ClipMenu = Extract<V3ContextMenu, { kind: "clip" }>;
+
+// The V3 context menu: one component, one open menu at a time (useV3.context), branching on
+// its kind. It closes on Escape (the shared Escape stack, so it is the topmost thing Escape
+// closes), on a pointer press anywhere outside it, when the pointer leaves it, and after any
+// item runs. No item may use window.confirm / window.prompt: JUCE's macOS WKWebView
 // delegate implements neither (confirm answers false, prompt null), so a dialog-gated item does
 // nothing in the packaged app. Delete is one undo step, so ⌘Z is its safety net; there is no
 // Rename here until V3 has an inline field for it.
 export function ContextMenu() {
   const ctx = useV3((s) => s.context);
   const setContext = useV3((s) => s.setContext);
-  const exec = useStore((s) => s.exec);
-  const frozen = useStore((s) => s.snapshot?.tracks.find((t) => t.id === ctx?.trackId)?.frozen === true);
-  if (!ctx) return null;
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  // The plugin-row kind is in the union for the inspector's row menu; nothing opens it yet.
+  const open = ctx !== null && ctx.kind !== "plugin";
 
+  useEffect(() => {
+    if (!open) return;
+    const close = () => useV3.getState().setContext(null);
+    const disposeEscape = pushEscapeHandler(close);
+    // Capture phase: a press on something that stops propagation (a clip does) still closes.
+    const onDown = (e: Event) => {
+      if (e.target instanceof Node && ref.current?.contains(e.target)) return;
+      close();
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => { disposeEscape(); window.removeEventListener("pointerdown", onDown, true); };
+  }, [open, ctx]);
+
+  // Keep the whole menu on screen. Measured with offsetWidth / offsetHeight (layout size),
+  // which the opening scale transition does not shrink.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || !ctx) { setPos(null); return; }
+    const next = clampMenu(ctx.x, ctx.y, el.offsetWidth, el.offsetHeight, window.innerWidth, window.innerHeight);
+    setPos((cur) => (cur && cur.x === next.x && cur.y === next.y ? cur : next));
+  }, [ctx]);
+
+  if (!ctx || !open) return null;
   const close = () => setContext(null);
+  // x / y are viewport px; the menu is positioned inside the shell, so take off the shell's
+  // own origin (0,0 in the app, but not assumed).
+  const origin = ref.current?.offsetParent?.getBoundingClientRect();
+  const at = pos ?? { x: ctx.x, y: ctx.y };
+
+  return (
+    <div ref={ref} className="ctx-menu open" role="menu" data-testid="v3-context" data-kind={ctx.kind}
+      style={{ top: at.y - (origin?.top ?? 0), left: at.x - (origin?.left ?? 0) }} onMouseLeave={close}
+      onContextMenu={(e) => e.preventDefault()}>
+      {ctx.kind === "clip" ? <ClipItems ctx={ctx} close={close} /> : <ArrangeItems close={close} />}
+    </div>
+  );
+}
+
+function ClipItems({ ctx, close }: { ctx: ClipMenu; close: () => void }) {
+  const exec = useStore((s) => s.exec);
+  const frozen = useStore((s) => s.snapshot?.tracks.find((t) => t.id === ctx.trackId)?.frozen === true);
   // Freeze and Bounce go through the shared menu actions (the Edit-menu path): they refresh after
   // the engine answers, surface a refusal through lastError, freeze_track toggles to unfreeze on a
   // frozen track, and bounce_track always carries a mode (engine and mock refuse one without).
@@ -22,10 +82,8 @@ export function ContextMenu() {
     void runAction(id, { store: useStore.getState(), pickFiles, pickSaveFile }, opts);
     close();
   };
-
   return (
-    <div className="ctx-menu open" role="menu" data-testid="v3-context"
-      style={{ top: ctx.y, left: ctx.x }} onMouseLeave={close}>
+    <>
       {ctx.time !== undefined && (
         <button type="button" className="mi" data-testid="v3-context-split"
           onClick={() => { void exec("split_clip", { clipId: ctx.clipId, time: ctx.time }); close(); }}>
@@ -48,6 +106,32 @@ export function ContextMenu() {
         onClick={() => { void exec("remove_clip", { clipId: ctx.clipId }); close(); }}>
         <span>Delete</span><kbd>⌫</kbd>
       </button>
-    </div>
+    </>
+  );
+}
+
+/** The arrangement's own menu: a right-click on a track header, a lane outside its clips, or
+ *  the empty space under the rows. The same two actions as the "+ Audio track" / "+ MIDI
+ *  track" buttons above the tracks, with the same wait while Moshi holds an undo step. */
+function ArrangeItems({ close }: { close: () => void }) {
+  const taskLive = useAgentTaskLive();
+  const agentBusy = useStore((s) => s.agentBusy);
+  const editLocked = taskLive || agentBusy;
+  const add = (id: "insert_audio_track" | "insert_midi_track") => {
+    void runAction(id, { store: useStore.getState(), pickFiles, pickSaveFile });
+    close();
+  };
+  const wait = editLocked ? "Moshi is working — add a track when it finishes" : undefined;
+  return (
+    <>
+      <button type="button" className="mi" role="menuitem" data-testid="v3-context-add-audio"
+        disabled={editLocked} title={wait} onClick={() => add("insert_audio_track")}>
+        <span>Add audio track</span>
+      </button>
+      <button type="button" className="mi" role="menuitem" data-testid="v3-context-add-midi"
+        disabled={editLocked} title={wait} onClick={() => add("insert_midi_track")}>
+        <span>Add MIDI track</span>
+      </button>
+    </>
   );
 }
