@@ -1,5 +1,10 @@
 # Mosh Live — interaction parity audit (Phase 3 + Wave 0)
 
+> **Archived 2026-12-02.** The Live shell this record describes was retired on 2026-11-23
+> ([shell retirement plan](../SHELL-RETIREMENT-PLAN-2026-11-17.md)); its code is preserved at the
+> tag `archive/shells-2026-11-23`. This is a historical record, not a current parity claim, and
+> `scripts/live11-parity/` validates it as text only.
+
 Live 11 parity status: NOT PROVEN
 
 This is a historical Live 12 interaction audit, not a whole-product parity
