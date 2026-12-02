@@ -274,6 +274,21 @@ function clearProjectLocalShellRange(): void {
   shell.setTimeRangeDragging(false);
 }
 
+/** The lane Record arms when nothing is armed. A vocal loop's Lead never records itself:
+ *  its takes land on the Takes lane below it, and arming the Lead instead takes the only
+ *  microphone off Takes (the engine moves an input, it does not share it), which is how
+ *  "Keep just stops the recording" started. Any other track records onto itself. */
+export function recordLaneFor(
+  snap: Pick<Snapshot, "tracks" | "loop"> | null | undefined, trackId: string | null | undefined,
+): string | undefined {
+  if (!trackId) return undefined;
+  const loop = snap?.loop;
+  if (loop?.leadTrackId === trackId && loop.takesTrackId && loop.takesTrackId !== trackId
+      && snap?.tracks.some((track) => track.id === loop.takesTrackId))
+    return loop.takesTrackId;
+  return trackId;
+}
+
 async function startRecording(
   get: StateGet, set: StateSet, projectEpoch: number, bar?: number,
 ): Promise<RecordingStoreOutcomeV1> {
@@ -286,10 +301,12 @@ async function startRecording(
   const s = get();
   const snap = s.snapshot;
   const armedTrack = snap?.tracks.find((track) => track.armed);
-  const trackId = armedTrack?.id
-    ?? s.selectedTrackId
+  // With the Master row selected there is no selected track (targetTrackId), so Record
+  // falls to the first audio track rather than a selection the producer cannot see.
+  const pickedId = targetTrackId(s)
     ?? snap?.tracks.find((track) => track.type === "audio")?.id
     ?? snap?.tracks[0]?.id;
+  const trackId = armedTrack?.id ?? recordLaneFor(snap, pickedId);
   if (!trackId) {
     s.pushAgentUtter("HUH", "no track to record into");
     set({ lastError: "Add a track before recording." });

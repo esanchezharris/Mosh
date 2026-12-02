@@ -181,4 +181,59 @@ inline juce::String loopLandingError (const juce::String& landedOnTrackName)
     return "The take landed on \"" + landedOnTrackName + "\", not the Takes lane";
 }
 
+// ── set_track_input on a Lead / Takes pair ──────────────────────────────────────────────
+// The two lanes of a vocal loop are one voice with one microphone: the Lead is what you
+// hear, Takes is what records. An input picked on either therefore belongs to both, and it
+// is applied live to whichever lane records next.
+
+struct TrackInputPairRequest
+{
+    juce::String trackId;            // the track the command named
+    juce::String leadId, takesId;    // the loop's pair ("" when the song has none)
+    bool leadArmed = false, takesArmed = false;   // wave record arms
+    bool isMidiDevice = false;       // a controller is never a pair's microphone
+};
+
+struct TrackInputPairPlan
+{
+    bool paired = false;
+    juce::String effectiveId;   // the lane the input is retargeted to
+    juce::String partnerId;     // the other lane of the pair ("" when unpaired)
+};
+
+/** Which lane an In choice lands on. Unpaired, or a MIDI device: the named track, literally.
+    On a pair: the Lead only when the Lead is the one armed (the producer is recording
+    straight onto it), otherwise Takes, where every loop pass is recorded. */
+inline TrackInputPairPlan planTrackInputPair (const TrackInputPairRequest& request)
+{
+    TrackInputPairPlan plan;
+    plan.effectiveId = request.trackId;
+    const bool onLead  = request.trackId == request.leadId;
+    const bool onTakes = request.trackId == request.takesId;
+    if (request.isMidiDevice || request.leadId.isEmpty() || request.takesId.isEmpty()
+        || request.leadId == request.takesId || ! (onLead || onTakes))
+        return plan;
+
+    plan.paired = true;
+    plan.partnerId = onLead ? request.takesId : request.leadId;
+    plan.effectiveId = (request.leadArmed && ! request.takesArmed) ? request.leadId : request.takesId;
+    return plan;
+}
+
+/** set_track_input while a take is rolling: Tracktion cannot move an input that is
+    recording, so the whole command is refused before the preference is written. */
+inline juce::String trackInputRecordingRefusal (bool transportRecording)
+{
+    return transportRecording ? juce::String ("Stop recording before changing the input") : juce::String();
+}
+
+/** Why an In choice was stored but is not live. */
+inline juce::String trackInputNotAppliedReason (bool audioRunning, bool devicePresent, bool deviceEnabled)
+{
+    if (! audioRunning)  return "audio is not running";
+    if (! devicePresent) return "that input is not connected";
+    if (! deviceEnabled) return "that input is switched off";
+    return "that input is not open yet";
+}
+
 }

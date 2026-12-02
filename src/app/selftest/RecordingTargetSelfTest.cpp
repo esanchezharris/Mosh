@@ -70,9 +70,8 @@ var partNamed (MoshOps& ops, const String& passId)
                 return part;
     return {};
 }
-} // namespace
 
-void runRecordingTargetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
+void runKeepOwner (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
 {
     const auto& section = callbacks.section;
     const auto& check = callbacks.check;
@@ -209,5 +208,138 @@ void runRecordingTargetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
         check (! (bool) ops.snapshot().getProperty ("transport", var()).getProperty ("recording", true),
                "nothing is recording at the end");
     }
+}
+
+/** The In menu on the vocal loop's pair. Headless there are no input instances, so the
+    choice can only ever be stored: what is provable here is where it is stored, what the
+    result and the snapshot say about it, and that none of it is an undo step. The live half
+    (the input really moves to the lane that records, the monitor mode comes with it, and the
+    command is refused while a take rolls) is `Mosh --v3-booth-smoke`; the lane choice and
+    the refusal sentence are pure and covered by tests/test_recording_landing.cpp. */
+void runInPair (MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
+{
+    const auto& section = callbacks.section;
+    const auto& check = callbacks.check;
+
+    section ("REC-IN-PAIR: set_track_input on Lead/Takes mirrors, clears, refuses while recording");
+
+    const auto made = command (ops, "new_project", object ({ { "template", "vocal" } }));
+    const auto lead  = dataOf (made).getProperty ("leadTrackId", var()).toString();
+    const auto takes = dataOf (made).getProperty ("takesTrackId", var()).toString();
+    check (ok (made) && lead.isNotEmpty() && takes.isNotEmpty() && lead != takes,
+           "a fresh recording template with a Lead vocal and its Takes lane" + why (made));
+    if (lead.isEmpty() || takes.isEmpty())
+        return;
+
+    // A track outside the pair, to prove the mirroring stops at the pair.
+    String other;
+    {
+        const auto tracks = ops.snapshot().getProperty ("tracks", var());   // bound, never a temporary
+        if (auto* arr = tracks.getArray())
+            for (auto& t : *arr)
+            {
+                const auto id = t.getProperty ("id", var()).toString();
+                if (id != lead && id != takes && t.getProperty ("type", var()).toString() == "audio"
+                    && ! (bool) t.getProperty ("isInstrument", false))
+                    other = id;
+            }
+    }
+    check (other.isNotEmpty(), "the template has an audio track outside the pair");
+
+    auto inputOf = [&ops] (const String& id) { return trackVar (ops, id).getProperty ("input", var()); };
+    auto storedOn = [&inputOf] (const String& id) { return inputOf (id).getProperty ("deviceID", var()).toString(); };
+    auto setInput = [&ops] (const String& id, const String& device)
+    {
+        return command (ops, "set_track_input", object ({ { "trackId", id }, { "deviceID", device } }));
+    };
+
+    const int revisionAtStart = revisionOf (ops);
+
+    // -- picked on the Lead: written on both lanes --
+    {
+        const auto picked = setInput (lead, "wavein_pair_a");
+        const auto data = dataOf (picked);
+        check (ok (picked), "set_track_input on the Lead is accepted" + why (picked));
+        check (storedOn (lead) == "wavein_pair_a" && storedOn (takes) == "wavein_pair_a",
+               "the Lead's choice is stored on the Lead AND on Takes (lead '" + storedOn (lead)
+                   + "', takes '" + storedOn (takes) + "')");
+        check (data.getProperty ("mirroredTo", var()).toString() == takes,
+               "the result names Takes as the lane it was mirrored to");
+        check (data.getProperty ("appliedTo", var()).toString() == takes,
+               "with the Lead not armed the effective record lane is Takes (appliedTo "
+                   + data.getProperty ("appliedTo", var()).toString() + ")");
+        // No instance of that device exists (headless: none at all; with a device: not this
+        // one), so the choice is saved, not live -- and both answers say so.
+        check (data.hasProperty ("applied") && ! (bool) data.getProperty ("applied", true)
+                   && data.getProperty ("reason", var()).toString().isNotEmpty(),
+               "the result is applied:false with a reason (" + data.getProperty ("reason", var()).toString() + ")");
+        check (inputOf (lead).hasProperty ("applied") && ! (bool) inputOf (lead).getProperty ("applied", true)
+                   && inputOf (takes).hasProperty ("applied") && ! (bool) inputOf (takes).getProperty ("applied", true),
+               "the snapshot carries input.applied:false on both lanes");
+        check (other.isEmpty() || inputOf (other).isVoid(), "a track outside the pair got no input");
+    }
+
+    // -- picked on Takes: the same, the other way round --
+    {
+        const auto picked = setInput (takes, "wavein_pair_b");
+        check (ok (picked) && storedOn (lead) == "wavein_pair_b" && storedOn (takes) == "wavein_pair_b",
+               "a choice made on Takes is stored on both lanes too" + why (picked));
+        check (dataOf (picked).getProperty ("mirroredTo", var()).toString() == lead
+                   && dataOf (picked).getProperty ("appliedTo", var()).toString() == takes,
+               "picked on Takes: mirrored to the Lead, applied to Takes");
+    }
+
+    // -- cleared on either lane: cleared on both --
+    {
+        const auto cleared = setInput (lead, "");
+        check (ok (cleared) && inputOf (lead).isVoid() && inputOf (takes).isVoid(),
+               "No Input on the Lead clears both lanes" + why (cleared));
+        check ((bool) dataOf (cleared).getProperty ("cleared", false)
+                   && dataOf (cleared).getProperty ("mirroredTo", var()).toString() == takes,
+               "the clear says it was mirrored to Takes");
+
+        setInput (lead, "wavein_pair_a");
+        const auto clearedFromTakes = setInput (takes, "");
+        check (ok (clearedFromTakes) && inputOf (lead).isVoid() && inputOf (takes).isVoid(),
+               "No Input on Takes clears both lanes" + why (clearedFromTakes));
+    }
+
+    // -- a track outside the pair is literal --
+    if (other.isNotEmpty())
+    {
+        setInput (lead, "wavein_pair_a");
+        const auto picked = setInput (other, "wavein_other");
+        check (ok (picked) && storedOn (other) == "wavein_other", "an unpaired track stores its own choice" + why (picked));
+        check (! dataOf (picked).hasProperty ("mirroredTo")
+                   && dataOf (picked).getProperty ("appliedTo", var()).toString() == other,
+               "an unpaired track mirrors nowhere and applies to itself");
+        check (storedOn (lead) == "wavein_pair_a" && storedOn (takes) == "wavein_pair_a",
+               "the pair's choice is untouched by another track's");
+        const auto cleared = setInput (other, "");
+        check (ok (cleared) && inputOf (other).isVoid() && storedOn (lead) == "wavein_pair_a" && storedOn (takes) == "wavein_pair_a",
+               "clearing an unpaired track leaves the pair alone");
+    }
+
+    // -- validation comes before any write --
+    {
+        const auto malformed = command (ops, "set_track_input", object ({ { "trackId", lead } }));
+        check (! ok (malformed) && storedOn (lead) == "wavein_pair_a" && storedOn (takes) == "wavein_pair_a",
+               "a call with no deviceID is refused and writes nothing");
+    }
+
+    check (revisionOf (ops) == revisionAtStart,
+           "none of it opened an undo transaction (an input choice is a preference)");
+
+    // The refusal while recording cannot be reached here: nothing can roll without an input
+    // device. Stated as a check so the section's name is not read as proof of it.
+    check (! (bool) ops.snapshot().getProperty ("transport", var()).getProperty ("recording", true),
+           "nothing is recording here: the refusal while recording is proven by --v3-booth-smoke and Catch2 [input-pair]");
+}
+} // namespace
+
+void runRecordingTargetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
+{
+    runKeepOwner (eng, ops, callbacks);
+    runInPair (ops, callbacks);
 }
 } // namespace mosh

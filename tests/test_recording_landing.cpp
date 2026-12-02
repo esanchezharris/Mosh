@@ -312,3 +312,77 @@ TEST_CASE ("loop: count-in, and the sentences Keep / Again answer with", "[recor
     REQUIRE (loopNoInputReason().startsWith ("The Takes lane has no usable input"));
     REQUIRE (loopStartFailedReason() == "Recording did not start on the Takes lane");
 }
+
+TEST_CASE ("track input: an unpaired track takes its input literally", "[recording][input-pair]")
+{
+    using namespace mosh::recording;
+    TrackInputPairRequest request;
+    request.trackId = "beat"; request.leadId = "lead"; request.takesId = "takes";
+    auto plan = planTrackInputPair (request);
+    REQUIRE_FALSE (plan.paired);
+    REQUIRE (plan.effectiveId == "beat");
+    REQUIRE (plan.partnerId.isEmpty());
+
+    // A song with no loop pair at all.
+    request = {}; request.trackId = "lead";
+    plan = planTrackInputPair (request);
+    REQUIRE_FALSE (plan.paired);
+    REQUIRE (plan.effectiveId == "lead");
+
+    // Half a pair (the Takes lane was deleted) is not a pair.
+    request = {}; request.trackId = "lead"; request.leadId = "lead";
+    REQUIRE_FALSE (planTrackInputPair (request).paired);
+}
+
+TEST_CASE ("track input: either lane of a pair lands on the lane that records", "[recording][input-pair]")
+{
+    using namespace mosh::recording;
+    for (const char* named : { "lead", "takes" })
+    {
+        TrackInputPairRequest request;
+        request.trackId = named; request.leadId = "lead"; request.takesId = "takes";
+        const juce::String partner = juce::String (named) == "lead" ? "takes" : "lead";
+
+        // Nothing armed (a reopened project): Takes, where the next loop pass records.
+        auto plan = planTrackInputPair (request);
+        REQUIRE (plan.paired);
+        REQUIRE (plan.effectiveId == "takes");
+        REQUIRE (plan.partnerId == partner);
+
+        // Takes armed (the template's resting state).
+        request.takesArmed = true;
+        REQUIRE (planTrackInputPair (request).effectiveId == "takes");
+
+        // The owner's state: the Lead armed by hand, which took the arm off Takes.
+        request.takesArmed = false; request.leadArmed = true;
+        plan = planTrackInputPair (request);
+        REQUIRE (plan.effectiveId == "lead");
+        REQUIRE (plan.partnerId == partner);
+
+        // Both armed (two microphones): Takes still wins.
+        request.takesArmed = true;
+        REQUIRE (planTrackInputPair (request).effectiveId == "takes");
+    }
+}
+
+TEST_CASE ("track input: a MIDI controller is never mirrored across a pair", "[recording][input-pair]")
+{
+    using namespace mosh::recording;
+    TrackInputPairRequest request;
+    request.trackId = "lead"; request.leadId = "lead"; request.takesId = "takes";
+    request.isMidiDevice = true;
+    const auto plan = planTrackInputPair (request);
+    REQUIRE_FALSE (plan.paired);
+    REQUIRE (plan.effectiveId == "lead");
+}
+
+TEST_CASE ("track input: refused while recording, and the not-applied reasons", "[recording][input-pair]")
+{
+    using namespace mosh::recording;
+    REQUIRE (trackInputRecordingRefusal (false).isEmpty());
+    REQUIRE (trackInputRecordingRefusal (true) == "Stop recording before changing the input");
+    REQUIRE (trackInputNotAppliedReason (false, true, true)  == "audio is not running");
+    REQUIRE (trackInputNotAppliedReason (true, false, false) == "that input is not connected");
+    REQUIRE (trackInputNotAppliedReason (true, true, false)  == "that input is switched off");
+    REQUIRE (trackInputNotAppliedReason (true, true, true)   == "that input is not open yet");
+}

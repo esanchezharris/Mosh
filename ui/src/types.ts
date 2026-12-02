@@ -656,7 +656,11 @@ export type Track = {
   // `kind` distinguishes the two device families, which matters because a track can
   // carry a wave input and a MIDI input at once; absent on a choice stored before the
   // device could be resolved.
-  input?: { deviceID: string; name?: string; kind?: "wave" | "midi" };
+  // `applied` (additive): an instance of that device feeds this track right now — or, on a
+  // vocal loop's Lead / Takes pair, the other lane (the microphone sits on whichever lane
+  // records). False when the choice is stored but not live (device absent, audio off);
+  // absent on an engine that predates it.
+  input?: { deviceID: string; name?: string; kind?: "wave" | "midi"; applied?: boolean };
   output?: { isTrack: boolean; destId?: string; name: string; deviceID?: string };
   // LYR-001 — the per-track lyric sheet (absent ⇒ no sheet; the Lyrics tab shows its
   // empty state). Additive + optional.

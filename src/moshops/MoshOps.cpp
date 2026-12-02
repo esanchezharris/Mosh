@@ -1191,6 +1191,16 @@ std::vector<juce::String> MoshOps::lockKeysFor (LockManager::Scope scope,
         if (auto* t = findTrack (args.getProperty ("trackId", var()).toString()))
         {
             addTrackKey (t);
+            // set_track_input on either lane of the vocal loop's Lead / Takes pair writes
+            // the choice on BOTH lanes and retargets whichever records, so a peer's lock on
+            // the other lane has to refuse it too.
+            if (command == "set_track_input")
+            {
+                auto* lead = loopLeadTrack();
+                auto* takes = loopTakesTrack();
+                if (lead != nullptr && takes != nullptr && (t == lead || t == takes))
+                    addTrackKey (t == lead ? takes : lead);
+            }
             return keys;
         }
         // Track-scoped composites may target via clipId only (add_drum_pattern) —
@@ -3997,6 +4007,30 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
             if (! in->hasProperty ("name"))
                 if (auto mi = dm.findMidiInputDeviceForID (chosenID))
                 { in->setProperty ("name", mi->getName()); in->setProperty ("kind", "midi"); }
+            // `applied`: is the choice LIVE -- does an instance of that device feed this
+            // track right now? On a Lead / Takes pair the microphone sits on whichever lane
+            // records, so the other lane's choice is applied through its partner. False
+            // headless and whenever the device is absent: the choice is stored, not active.
+            {
+                auto feeds = [this, &chosenID] (te::AudioTrack* lane)
+                {
+                    if (lane != nullptr)
+                        for (auto* inst : eng.edit().getAllInputDevices())
+                            if (inst != nullptr && inst->getInputDevice().getDeviceID() == chosenID
+                                && te::isOnTargetTrack (*inst, *lane, 0))
+                                return true;
+                    return false;
+                };
+                bool applied = feeds (&t);
+                if (! applied)
+                {
+                    auto* lead = loopLeadTrack();
+                    auto* takes = loopTakesTrack();
+                    if (lead != nullptr && takes != nullptr && lead != takes && (&t == lead || &t == takes))
+                        applied = feeds (&t == lead ? takes : lead);
+                }
+                in->setProperty ("applied", applied);
+            }
             o->setProperty ("input", var (in));
         }
     }

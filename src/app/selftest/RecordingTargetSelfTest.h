@@ -14,6 +14,12 @@ namespace mosh
                       Again still commit their clip edit and say why recording did not
                       restart, and a refusal opens no undo transaction.
 
+      REC-IN-PAIR     set_track_input on the vocal loop's Lead / Takes pair: the choice is
+                      written on both lanes, cleared on both, named in the result
+                      (appliedTo / mirroredTo) and in the snapshot (input.applied), and is
+                      never an undo step. The refusal while a take rolls needs a take, so it
+                      is in the live smoke.
+
     The half that needs a microphone -- Takes really becomes the sole record target and the
     restart really rolls -- is `Mosh --v3-booth-smoke` on a loopback device, which the gate
     does not run. Starts with new_project, so it runs after the preset and start-flow

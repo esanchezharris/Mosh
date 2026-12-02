@@ -76,7 +76,7 @@ describe("bridge mock: a loop start claims the Takes lane", () => {
     expect(await armedIds()).toEqual([takesId]);
   });
 
-  it("the input follows Takes' own choice, then the Lead's, and ignores one that is not live", async () => {
+  it("the input follows the pair's choice, and ignores one that is not live", async () => {
     const { leadId, takesId } = await pairedVocal();
     const target = async () => {
       const rec = await exec("loop_record");
@@ -85,15 +85,17 @@ describe("bridge mock: a loop start claims the Takes lane", () => {
     };
     expect(await target()).toBe("in-1-2");                       // no choice: the first live input
 
+    // An In choice on either lane is the pair's (set_track_input mirrors it), so the claim
+    // finds it on Takes whichever lane it was made on.
     await exec("set_track_input", { trackId: leadId, deviceID: "in-3-4" });
-    await exec("set_track_input", { trackId: takesId, deviceID: "" });
-    expect(await target()).toBe("in-3-4");                       // the Lead's choice
+    expect(await target()).toBe("in-3-4");
 
     await exec("set_track_input", { trackId: takesId, deviceID: "in-5" });   // listed, not enabled
-    expect(await target()).toBe("in-3-4");                       // a dead choice is no choice
+    expect(await target()).toBe("in-1-2");                       // a dead choice is no choice
 
-    await exec("set_track_input", { trackId: takesId, deviceID: "in-1-2" });
-    expect(await target()).toBe("in-1-2");                       // Takes' own choice wins
+    await exec("set_track_input", { trackId: takesId, deviceID: "in-3-4" });
+    await exec("set_track_input", { trackId: leadId, deviceID: "" });        // No Input, on both
+    expect(await target()).toBe("in-1-2");
   });
 
   it("an armed instrument track keeps its arm; another armed audio lane does not", async () => {

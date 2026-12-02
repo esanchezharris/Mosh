@@ -4914,23 +4914,49 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       return ok(command);
     }
     case "set_track_input": {
-      // RTG-001 — a routing preference (undoable:false). Stamp the track's input
-      // field so the picker reflects the choice. Empty deviceID clears the input.
+      // RTG-001 — a routing preference (undoable:false). Mirrors MoshOps::cmdSetTrackInput:
+      // validated before any write and refused while a take rolls; on the vocal loop's
+      // Lead / Takes pair the choice is written on BOTH lanes and applied to the one that
+      // records (the Lead only when it is the armed lane, else Takes); `applied:false` + a
+      // reason when the device is not a live input. Empty deviceID clears (both lanes).
       const t = snapshot.tracks.find((tr) => tr.id === str(args.trackId));
       if (!t) return err(command, "no track");
+      if (!("deviceID" in args)) return err(command, "missing 'deviceID'");
       const deviceID = str(args.deviceID);
-      if (deviceID) {
-        // The chosen input may be a wave OR a MIDI device (CTL-001 instrument tracks) —
-        // both are the deviceID-keyed "explicitly-chosen input". Resolve its name from
-        // whichever enumeration owns it so the picker reflects a readable label.
-        const dev = MOCK_WAVE_INPUTS.find((w) => w.deviceID === deviceID)
-          ?? MOCK_MIDI_INPUTS.find((m) => m.deviceID === deviceID);
-        t.input = { deviceID, name: dev?.name };
-      } else {
-        delete t.input;
+      if (snapshot.transport.recording) return err(command, "Stop recording before changing the input");
+      // The chosen input may be a wave OR a MIDI device (CTL-001 instrument tracks) —
+      // both are the deviceID-keyed "explicitly-chosen input".
+      const wave = MOCK_WAVE_INPUTS.find((w) => w.deviceID === deviceID);
+      const midi = wave ? undefined : MOCK_MIDI_INPUTS.find((m) => m.deviceID === deviceID);
+      const lead = loopLeadTrack();
+      const takes = loopTakesTrack();
+      // planTrackInputPair (src/moshops/LoopRecordTarget.h): a controller is never mirrored.
+      const paired = !midi && !!lead && !!takes && lead.id !== takes.id && (t.id === lead.id || t.id === takes.id);
+      const partner = paired ? (t.id === lead!.id ? takes! : lead!) : null;
+      const effective = paired ? (lead!.armed && !takes!.armed ? lead! : takes!) : t;
+      const lanes = partner ? [t, partner] : [t];
+      if (!deviceID) {
+        for (const lane of lanes) delete lane.input;
+        invalidate();
+        return ok(command, { trackId: t.id, deviceID: "", cleared: true, ...(partner ? { mirroredTo: partner.id } : {}) });
       }
+      const dev = wave ?? midi;
+      const live = !MOCK_NO_INPUT && !!dev && dev.enabled !== false;
+      const kind = wave ? "wave" as const : midi ? "midi" as const : undefined;
+      for (const lane of lanes)
+        lane.input = { deviceID, ...(dev ? { name: dev.name } : {}), ...(kind ? { kind } : {}), applied: live };
       invalidate();
-      return ok(command);
+      return ok(command, {
+        trackId: t.id, deviceID, ...(kind ? { kind } : {}),
+        applied: live, appliedTo: effective.id,
+        ...(partner ? { mirroredTo: partner.id } : {}),
+        // The mock's monitor mode is per track, so it never needs carrying; the engine's is
+        // per device and is copied to the new one.
+        ...(live && wave ? { monitor: effective.monitor ?? "automatic" } : {}),
+        ...(live ? {} : {
+          reason: MOCK_NO_INPUT || !dev ? "that input is not connected" : "that input is switched off",
+        }),
+      });
     }
     case "set_project_settings": return ok(command);
     case "save_as": {

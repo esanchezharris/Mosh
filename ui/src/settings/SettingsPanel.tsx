@@ -8,7 +8,7 @@
 //   • Project (new/save/open/recent) — existing file-management actions, kept as-is.
 // Everything else is UI-local and persisted to localStorage via useSettings.
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useStore } from "../store";
 import { pickFiles, pickSaveFile, brainChat } from "../bridge";
 import type { Snapshot } from "../types";
@@ -18,7 +18,7 @@ import { eventToCombo } from "../interaction/keymap";
 import { beginKeyRebindRecording, endKeyRebindRecording } from "../interaction/textEntry";
 import { settingHidden } from "./shellVisibility";
 import { runAction, FILE_MENU, type ActionId } from "../menuActions";
-import { outputDeviceOptions, inputDeviceOptions, waveInputOptions, currentTrackInput, audioDevicePatch, bufferSizeOptions } from "./routing";
+import { outputDeviceOptions, inputDeviceOptions, waveInputOptions, currentTrackInput, audioDevicePatch, bufferSizeOptions, trackInputHint, trackInputNote, type TrackInputNote } from "./routing";
 
 // ── one renderer per setting type ───────────────────────────────────────────
 function SettingControl({ def }: { def: SettingDef }) {
@@ -194,8 +194,13 @@ export function AudioRouting({ snapshot }: { snapshot: Snapshot }) {
     await loadAudioDevices();
     await refresh();
   };
+  // What the engine said about the last choice made here, per track: the same "Saved, not
+  // active yet" sentence the Inspector's In menu shows (routing.trackInputHint).
+  const [inputNotes, setInputNotes] = useState<Record<string, TrackInputNote | null>>({});
+  const recording = useStore((s) => s.transport.recording);
   const setTrackInput = async (trackId: string, deviceID: string) => {
-    await exec("set_track_input", { trackId, deviceID });
+    const result = await exec("set_track_input", { trackId, deviceID });
+    setInputNotes((notes) => ({ ...notes, [trackId]: trackInputNote(trackId, deviceID, result) }));
     await loadRouting();
     await refresh();
   };
@@ -247,14 +252,24 @@ export function AudioRouting({ snapshot }: { snapshot: Snapshot }) {
           <div className="pop-label">Track inputs</div>
           {tracks.length === 0 ? (
             <div className="pop-note">No tracks yet.</div>
-          ) : tracks.map((t) => (
-            <label className="pop-row" key={t.id}><span>{t.name}</span>
-              <select aria-label={`Input for ${t.name}`} value={currentTrackInput(t)}
-                      onChange={(e) => void setTrackInput(t.id, e.target.value)}>
-                {inputOpts.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-              </select>
-            </label>
-          ))}
+          ) : tracks.map((t) => {
+            // The wave list only describes an audio track's choice; an instrument track's
+            // stored controller is judged by the engine's `applied` alone.
+            const hint = trackInputHint(t, t.isInstrument ? null : waveInputs, inputNotes[t.id]);
+            return (
+              <div key={t.id}>
+                <label className="pop-row"><span>{t.name}</span>
+                  <select aria-label={`Input for ${t.name}`} value={currentTrackInput(t)}
+                          disabled={recording}
+                          title={recording ? "Stop recording before changing the input" : undefined}
+                          onChange={(e) => void setTrackInput(t.id, e.target.value)}>
+                    {inputOpts.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                </label>
+                {hint && <div className="pop-note" data-testid="settings-input-hint" data-track-id={t.id} role="status">{hint}</div>}
+              </div>
+            );
+          })}
         </>
       )}
     </div>

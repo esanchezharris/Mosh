@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { bootV3 } from "./helpers";
+import { bootV3, expectDispatched } from "./helpers";
 
 // V3 parity brief rows 5–6: level / pan / mute / solo with readback and one undo; a bus and a
 // send from the inspector with readback and one undo per step (send-level undo was repaired on
@@ -106,3 +106,75 @@ test("+ Bus creates a return, Add routes a send, the level reads back, and each 
   await page.keyboard.press("ControlOrMeta+z");                            // bus removed
   await expect(sends).toHaveCount(0);
 });
+
+// PR2 decision 6. The owner: "the input ('In') setting on the vocal track doesn't actually
+// change anything". On a vocal loop's pair the Lead's In menu is the pair's: the choice is
+// written on the Takes lane too (which is the lane that records), the menu says where the
+// Lead records, and a choice that could only be saved says so instead of looking live.
+test("In on a paired Lead: says where it records, mirrors to Takes, and flags a choice that is not live", async ({ page }) => {
+  type PairWindow = Window & { __moshStore: { getState: () => {
+    exec: (c: string, a?: Record<string, unknown>) => Promise<{ data?: { takesTrackId?: string } }>;
+    refresh: () => Promise<void>;
+    snapshot?: { tracks: { id: string; name: string; input?: { deviceID: string; applied?: boolean } }[] };
+  } } };
+  await bootV3(page);
+  const keys = page.locator('[data-testid="v3-track"]').filter({ hasText: "Keys" }).first();
+  await keys.getByRole("button", { name: /^Select track/ }).click();
+  const leadId = (await keys.getAttribute("data-track-id"))!;
+  const inspector = page.getByTestId("v3-inspector");
+  await expect(inspector).toHaveAttribute("data-track-id", leadId);
+  const caption = inspector.getByTestId("v3-input-records-to");
+  const hint = inspector.getByTestId("v3-input-hint");
+  await expect(caption).toHaveCount(0);                                     // not a pair yet
+
+  // Setup, not the thing under test: make Keys a Lead with its Takes lane.
+  const takesId = await page.evaluate(async (id) => {
+    const store = (window as unknown as PairWindow).__moshStore.getState();
+    const setup = await store.exec("loop_setup", { trackId: id });
+    await store.refresh();
+    return setup.data?.takesTrackId ?? "";
+  }, leadId);
+  expect(takesId).not.toBe("");
+  const inputs = () => page.evaluate(([lead, takes]) => {
+    const tracks = (window as unknown as PairWindow).__moshStore.getState().snapshot?.tracks ?? [];
+    const of = (id: string) => tracks.find((t) => t.id === id)?.input ?? null;
+    return { lead: of(lead), takes: of(takes) };
+  }, [leadId, takesId]);
+
+  await expect(caption).toHaveText("Records to Keys \u00b7 Takes");
+  await expect(hint).toHaveCount(0);
+
+  const input = inspector.getByLabel("Input");
+  await input.focus();                                                      // loads the routing choices
+  await expect(input.locator('option[value="in-5"]')).toHaveCount(1);
+  await input.selectOption("in-3-4");
+  await expectDispatched(page, "set_track_input", { trackId: leadId, deviceID: "in-3-4" });
+  await expect(input).toHaveValue("in-3-4");
+  await expect.poll(inputs).toEqual({
+    lead: expect.objectContaining({ deviceID: "in-3-4", applied: true }),
+    takes: expect.objectContaining({ deviceID: "in-3-4", applied: true }),
+  });
+  await expect(hint).toHaveCount(0);                                        // live: nothing to say
+
+  // An input that is listed but switched off can only be saved.
+  await input.selectOption("in-5");
+  await expect(hint).toHaveText("Saved, not active yet: that input is switched off");
+  await expect.poll(inputs).toEqual({
+    lead: expect.objectContaining({ deviceID: "in-5", applied: false }),
+    takes: expect.objectContaining({ deviceID: "in-5", applied: false }),
+  });
+
+  // The Takes lane shows the same choice and the same warning, and no "Records to".
+  const takes = page.locator(`[data-testid="v3-track"][data-track-id="${takesId}"]`);
+  await takes.getByRole("button", { name: /^Select track/ }).click();
+  await expect(inspector).toHaveAttribute("data-track-id", takesId);
+  await expect(inspector.getByLabel("Input")).toHaveValue("in-5");
+  await expect(hint).toHaveText("Saved, not active yet: that input is switched off");
+  await expect(caption).toHaveCount(0);
+
+  // No Input on Takes clears the Lead as well.
+  await inspector.getByLabel("Input").selectOption("");
+  await expect(hint).toHaveCount(0);
+  await expect.poll(inputs).toEqual({ lead: null, takes: null });
+});
+

@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { bootV3, useHeadphones, enterBooth } from "./helpers";
+import { bootV3, useHeadphones, enterBooth, expectDispatched, commandTrace } from "./helpers";
 
 // V3 parity brief row 4, rewritten for the Moshi recording loop (the Booth is now the
 // desktop twin of the phone pad): pick a Lead, Put Me In, and every pass is PRESERVED —
@@ -169,3 +169,63 @@ test("from a drum-only session the Booth adds a Vocal track as Lead, and Hear my
     .filter((t) => (t.plugins ?? []).some((p) => p.preset?.id === "mosh.clean-lead")).map((t) => t.name)))
     .toEqual(["Vocal", "Vocal · Takes"]);
 });
+
+// PR2 decision 5. Record with nothing armed used to arm the SELECTED track -- with the
+// recording template that is the Lead, and arming the Lead takes the only microphone off
+// its Takes lane, which is how the owner's "hitting keep just stops the recording" began.
+// A paired Lead now records to its Takes lane.
+test("Record with a paired Lead selected and nothing armed arms the Takes lane, and the take lands there", async ({ page }) => {
+  type RecWindow = Window & { __moshStore: { getState: () => {
+    exec: (c: string, a?: Record<string, unknown>) => Promise<{ data?: { takesTrackId?: string } }>;
+    refresh: () => Promise<void>;
+    snapshot?: { tracks: { id: string; armed?: boolean; clips: unknown[] }[] };
+  } } };
+  await bootV3(page);
+  await page.getByLabel("Count-in").selectOption("0");
+  const keys = page.locator('[data-testid="v3-track"]').filter({ hasText: "Keys" }).first();
+  await keys.getByRole("button", { name: /^Select track/ }).click();
+  const leadId = (await keys.getAttribute("data-track-id"))!;
+  await expect(page.getByTestId("v3-inspector")).toHaveAttribute("data-track-id", leadId);
+
+  // Setup: Keys becomes a Lead with its Takes lane, then every arm comes off (a reopened
+  // project, or the owner after disarming by hand).
+  const takesId = await page.evaluate(async (id) => {
+    const store = (window as unknown as RecWindow).__moshStore.getState();
+    const setup = await store.exec("loop_setup", { trackId: id });
+    await store.refresh();
+    for (const track of (window as unknown as RecWindow).__moshStore.getState().snapshot?.tracks ?? [])
+      if (track.armed) await store.exec("arm_track", { trackId: track.id, armed: false });
+    await store.refresh();
+    return setup.data?.takesTrackId ?? "";
+  }, leadId);
+  expect(takesId).not.toBe("");
+  const state = () => page.evaluate(([lead, takes]) => {
+    const tracks = (window as unknown as RecWindow).__moshStore.getState().snapshot?.tracks ?? [];
+    return {
+      armed: tracks.filter((t) => t.armed).map((t) => t.id),
+      leadClips: tracks.find((t) => t.id === lead)?.clips.length ?? -1,
+      takesClips: tracks.find((t) => t.id === takes)?.clips.length ?? -1,
+    };
+  }, [leadId, takesId]);
+  const before = await state();
+  expect(before.armed).toEqual([]);                                         // nothing armed
+  // The selection is still the Lead (the setup selected nothing else).
+  await expect(page.getByTestId("v3-inspector")).toHaveAttribute("data-track-id", leadId);
+  const armsBefore = (await commandTrace(page)).filter((c) => c.command === "arm_track" && c.args.armed === true).length;
+
+  const record = page.getByTestId("v3-record");
+  await record.click();
+  await expect(record).toHaveClass(/on/);
+  await expectDispatched(page, "arm_track", { trackId: takesId, armed: true });
+  const arms = (await commandTrace(page)).filter((c) => c.command === "arm_track" && c.args.armed === true).slice(armsBefore);
+  expect(arms.map((c) => c.args.trackId)).toEqual([takesId]);               // Takes, and never the Lead
+  await expect.poll(async () => (await state()).armed).toEqual([takesId]);
+  const takesRow = page.locator(`[data-testid="v3-track"][data-track-id="${takesId}"]`);
+  await expect(takesRow.getByRole("button", { name: "Arm" })).toHaveClass(/arm/);
+  await expect(keys.getByRole("button", { name: "Arm" })).not.toHaveClass(/arm/);
+
+  await record.click();                                                     // stop: the take lands
+  await expect(record).not.toHaveClass(/on/);
+  await expect.poll(state).toEqual({ armed: [takesId], leadClips: before.leadClips, takesClips: before.takesClips + 1 });
+});
+

@@ -22377,6 +22377,12 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
 
         check (ok (armByHand) && (bool) armByHand["data"].getProperty ("applied", false), "owner: arm_track on the Lead applied");
         check (ok (pickInput) && (bool) pickInput["data"].getProperty ("applied", false), "owner: set_track_input on the Lead applied");
+        // REC-IN-PAIR live: the Lead is the armed lane, so the input lands on it, and the
+        // choice is written on Takes as well (which is why the claim below finds it).
+        check (pickInput["data"].getProperty ("appliedTo", var()).toString() == vocalId
+                   && pickInput["data"].getProperty ("mirroredTo", var()).toString() == takesId,
+               "owner: the In choice applied to the armed Lead and was mirrored to Takes (appliedTo "
+                   + pickInput["data"].getProperty ("appliedTo", var()).toString() + ")");
         check (ok (rec) && (bool) rec["data"].getProperty ("applied", false),
                "owner: loop_record rolls (reason: '" + rec["data"].getProperty ("reason", var()).toString() + "')");
         check (rolling && onTakes, "owner: the transport is recording and the TAKES input is the one recording");
@@ -22394,6 +22400,35 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         const auto passA = rec["data"].getProperty ("currentId", var()).toString();
         check (passA.isNotEmpty(), "owner: a pass is in flight");
         pump (1500);
+
+        // REC-IN-PAIR, the half that needs a take rolling: the In menu is refused outright,
+        // and the refusal wrote nothing (the stored choice used to change before the engine
+        // discovered it could not move a recording input).
+        {
+            auto storedInput = [&] (const String& trackId) -> String
+            {
+                const auto tracks = ops.snapshot().getProperty ("tracks", var());   // bound, never a temporary
+                if (auto* arr = tracks.getArray())
+                    for (auto& t : *arr)
+                        if (t.getProperty ("id", var()).toString() == trackId)
+                            return t.getProperty ("input", var()).getProperty ("deviceID", var()).toString();
+                return {};
+            };
+            check (storedInput (vocalId) == loopbackDeviceId && storedInput (takesId) == loopbackDeviceId,
+                   "in-pair: both lanes carry the chosen input while the take rolls");
+            for (const char* attempt : { "wavein_not_this_one", "" })
+            {
+                auto refused = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", attempt }}));
+                check (! ok (refused)
+                           && refused.getProperty ("error", var()).toString().contains ("Stop recording before changing the input"),
+                       "in-pair: set_track_input is refused while recording (" + String (attempt[0] == 0 ? "clear" : "change")
+                           + ": '" + refused.getProperty ("error", var()).toString() + "')");
+            }
+            check (storedInput (vocalId) == loopbackDeviceId && storedInput (takesId) == loopbackDeviceId,
+                   "in-pair: the refusal wrote nothing on either lane");
+            check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId),
+                   "in-pair: the take is still rolling on Takes after the refusal");
+        }
 
         // KEEP: the take moves up to the Lead and recording carries straight on.
         auto keep = cmd (ops, "loop_keep", args1 ("targetId", passA));
