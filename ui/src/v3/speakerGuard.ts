@@ -16,7 +16,8 @@ import { outputRouteOf, setInputMonitor } from "./vocalSetup";
 //           "on" -- and the engaged loop's Takes lane on "automatic" even while it is not
 //           armed, because every loop start arms it and rolls in the same command.
 //           Monitoring belongs to the INPUT DEVICE, so the guard mutes once per device; the
-//           loop's Lead and Takes lanes are one microphone and share one key.
+//           loop's Lead and Takes lanes are one microphone and share one key. The mute is
+//           sent to the track of the device that has the input, whichever track was heard.
 //  MUTE     while the output is a loudspeaker and the singer has not overridden it.
 //  REMEMBER what it muted and the output it left (`from`). The mute follows the DEVICE: when
 //           the microphone moves between the Lead and Takes (the loop's claim), the mute is
@@ -246,11 +247,16 @@ export function guardObserve(prev: GuardState, seen: GuardView): { state: GuardS
   if (view.route === "speakers" && !override) {
     for (const track of view.tracks) {
       if (!isHeardLive(track) || mutes[track.device]) continue;
+      // The mute goes to the track that CARRIES the microphone. A heard-live track no input
+      // feeds (it reads its device's mode, or is the Takes lane a loop start will arm) is
+      // only where the mute goes when no track of the device has the input: the engine
+      // queues a mode sent there and answers ok, which would leave the carrier live.
+      const target = track.hasInput ? track : view.tracks.find((c) => c.device === track.device && c.hasInput) ?? track;
       mutes[track.device] = {
-        trackId: track.id, mode: track.monitor === "on" ? "on" : "automatic", from: home,
+        trackId: target.id, mode: target.monitor === "on" ? "on" : "automatic", from: home,
         status: "sending", sig: guardSig(view, track.device),
       };
-      actions.push({ kind: "mute", device: track.device, trackId: track.id, outputDevice: view.outputDevice });
+      actions.push({ kind: "mute", device: track.device, trackId: target.id, outputDevice: view.outputDevice });
     }
   }
   return { state: { projectEpoch: view.projectEpoch, output: now, home, override, mutes }, actions };

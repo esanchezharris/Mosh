@@ -373,11 +373,60 @@ describe("the guard's rules", () => {
     ]);
     expect(actions).toEqual([]);                            // no mute, so nothing to restore
     expect(state.mutes).toEqual({});
-    // The same lane is still muted when the microphone beside it IS on: a loop start would
-    // move it to Takes with that mode.
+    // The microphone is still muted when it IS on beside that lane: a loop start would move
+    // it to Takes with that mode. The mute goes to the lane that has it now.
     const leadOn = t("11", { armed: false, device: "pair:12" });
     expect(drive(GUARD_INITIAL, [view(SPEAKERS, "speakers", [leadOn, takes])]).actions)
-      .toEqual([{ kind: "mute", device: "pair:12", trackId: "12", outputDevice: SPEAKERS }]);
+      .toEqual([{ kind: "mute", device: "pair:12", trackId: "11", outputDevice: SPEAKERS }]);
+  });
+
+  // A mode sent to a track no input feeds is only QUEUED by the engine (it answers ok): the
+  // microphone stays as it was on the track that carries it. So the mute goes to the carrier.
+  describe("the mute is sent to the track that carries the microphone", () => {
+    const mic = { device: "device:mic" };
+
+    it("an input-less track first, the carrier monitoring 'on' second: the carrier is muted", () => {
+      // Both tracks chose the same input; it sits on track 2, whose mode is "on". Track 1
+      // has no input and reports the default.
+      const first = t("1", { ...mic, armed: false, hasInput: false });
+      const carrier = t("2", { ...mic, armed: false, monitor: "on" });
+      const { state, actions } = drive(GUARD_INITIAL, [
+        view(PHONES, "headphones", [first, carrier]),
+        view(SPEAKERS, "speakers", [first, carrier]),
+      ]);
+      expect(actions).toEqual([{ kind: "mute", device: "device:mic", trackId: "2", outputDevice: SPEAKERS }]);
+      expect(state.mutes["device:mic"]).toMatchObject({ trackId: "2", mode: "on", status: "pending" });
+      // It lands on the carrier, and the headphones put "on" back there.
+      const landed = [first, t("2", { ...mic, armed: false, monitor: "off" })];
+      const back = drive(state, [view(SPEAKERS, "speakers", landed), view(PHONES, "headphones", landed)]);
+      expect(back.actions).toEqual([{ kind: "restore", device: "device:mic", trackId: "2", mode: "on" }]);
+    });
+
+    it("the engaged pair without the input, a third armed track on the same device: the third is muted", () => {
+      // The pair's chosen input is the one Ad-libs is armed on, so neither lane has it.
+      const lead = t("11", { ...mic, armed: false, hasInput: false });
+      const takes = t("12", { ...mic, armed: false, hasInput: false, willArm: true });
+      const adlibs = t("13", mic);
+      const { state, actions } = drive(GUARD_INITIAL, [view(SPEAKERS, "speakers", [lead, takes, adlibs])]);
+      expect(actions).toEqual([{ kind: "mute", device: "device:mic", trackId: "13", outputDevice: SPEAKERS }]);
+      expect(state.mutes["device:mic"]).toMatchObject({ trackId: "13", mode: "automatic" });
+    });
+
+    it("no track of the device has the input: the heard track takes it, for the engine to queue", () => {
+      const lead = t("11", { ...mic, armed: false, hasInput: false });
+      const takes = t("12", { ...mic, armed: false, hasInput: false, willArm: true });
+      expect(drive(GUARD_INITIAL, [view(SPEAKERS, "speakers", [lead, takes])]).actions)
+        .toEqual([{ kind: "mute", device: "device:mic", trackId: "12", outputDevice: SPEAKERS }]);
+    });
+
+    it("a carrier on another device is not taken for this one's", () => {
+      const takes = t("12", { device: "pair:12", armed: false, hasInput: false, willArm: true });
+      const other = t("13", { device: "device:usb" });
+      expect(drive(GUARD_INITIAL, [view(SPEAKERS, "speakers", [takes, other])]).actions).toEqual([
+        { kind: "mute", device: "pair:12", trackId: "12", outputDevice: SPEAKERS },
+        { kind: "mute", device: "device:usb", trackId: "13", outputDevice: SPEAKERS },
+      ]);
+    });
   });
 
   // The owner's state: the Lead is armed by hand over speakers, then a loop start moves the
