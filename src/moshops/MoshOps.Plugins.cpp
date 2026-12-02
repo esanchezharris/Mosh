@@ -964,7 +964,8 @@ juce::var MoshOps::cmdReorderPlugin (const juce::var& args)
 
     // The visible span in post-removal indices (what insertPlugin's index means once the
     // plugin is out of the list).
-    int firstVisible = -1, lastVisible = -1;
+    int firstVisible = -1, lastVisible = -1, rankFrom = 0;
+    juce::Array<int> others;   // post-removal indices of the other rack plugins
     for (int i = 0, j = 0; i < plugins.size(); ++i)
     {
         if (i == from) continue;
@@ -972,6 +973,8 @@ juce::var MoshOps::cmdReorderPlugin (const juce::var& args)
         {
             if (firstVisible < 0) firstVisible = j;
             lastVisible = j;
+            others.add (j);
+            if (i < from) ++rankFrom;
         }
         ++j;
     }
@@ -981,10 +984,18 @@ juce::var MoshOps::cmdReorderPlugin (const juce::var& args)
     // where it already is, and "send the first to the front" would hop it over the fader.
     const double toRaw = (double) toArg;
     const int lo = juce::jmin (firstVisible, from), hi = juce::jmax (lastVisible + 1, from);
-    const int dest = firstVisible < 0 ? from
-                   : toRaw <= (double) lo ? lo
-                   : toRaw >= (double) hi ? hi
-                   : (int) toRaw;
+    int dest = firstVisible < 0 ? from
+             : toRaw <= (double) lo ? lo
+             : toRaw >= (double) hi ? hi
+             : (int) toRaw;
+    // What the rack shows is the ORDER of the visible plugins. A destination that leaves
+    // this plugin at the same place in that order only hops it over a hidden element
+    // (comp dropped on the top half of delay in [gate, meter, comp, fader, delay] asks for
+    // the fader's slot): nothing the user can see moves, so it is a no-op, not a silent
+    // pre/post-fader change with a dead undo step.
+    int rankDest = 0;
+    for (int j : others) if (j < dest) ++rankDest;
+    if (rankDest == rankFrom) dest = from;
 
     auto* data = new DynamicObject();
     data->setProperty ("toIndex", dest);

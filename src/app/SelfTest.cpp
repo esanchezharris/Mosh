@@ -2326,6 +2326,25 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "MP-LOCK-DROP: ...and undone");
             }
 
+            // An import that names NO track lands on the first audio track, so it answers
+            // to that track's lock.
+            {
+                String firstId;
+                if (auto* first = te::getAudioTracks (eng.edit()).getFirst()) firstId = first->itemID.toString();
+                const auto firstKey = logicalIdOf (firstId);
+                check (firstKey.isNotEmpty(), "MP-LOCK-DROP: the first audio track has a logicalId");
+                check (ok (syncLocks (firstKey)), "MP-LOCK-DROP: first audio track locked by the peer");
+                const int depthBefore = undoDepth();
+                const auto unnamed = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() } }));
+                check (! ok (unnamed) && errorOf (unnamed).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip with no trackId is blocked by the first audio track's lock (" + errorOf (unnamed) + ")");
+                check (undoDepth() == depthBefore, "MP-LOCK-DROP: ...and opened no transaction");
+                const String freeId = firstId == to ? from : to;
+                const auto named = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", freeId }, { "startSeconds", 7.0 } }));
+                check (ok (named), "MP-LOCK-DROP: an import onto a named free track still lands");
+                check (ok (cmd (ops, "undo")), "MP-LOCK-DROP: ...and undone");
+            }
+
             const auto off = cmd (ops, "mp_sync_locks", objN ({ { "active", false } }));
             check (ok (off) && ! ops.lockManager().isActive(), "MP-LOCK-DROP: session left, guard off");
             check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 }, { "trackId", to } }))) && whereIs (clipId) == at (to, 1.0)
@@ -4644,9 +4663,18 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 const auto end = reorder (mid, dAt, 99);
                 check (ok (end) && movedOf (end).isBool() && ! (bool) movedOf (end),
                        "PLG-REORDER-GUARD: fader between: the last plugin sent to 99 stays put (moved:false)");
+                // The fader's own slot is what a drag onto the neighbour's near half asks for
+                // (compressor "above delay", delay "below compressor"): the visible order
+                // would not change, so neither may hop the fader.
+                const auto hopDown = reorder (mid, cAt, fAt);
+                check (ok (hopDown) && movedOf (hopDown).isBool() && ! (bool) movedOf (hopDown),
+                       "PLG-REORDER-GUARD: fader between: the first plugin sent to the fader's slot stays put (moved:false)");
+                const auto hopUp = reorder (mid, dAt, fAt);
+                check (ok (hopUp) && movedOf (hopUp).isBool() && ! (bool) movedOf (hopUp),
+                       "PLG-REORDER-GUARD: fader between: the last plugin sent to the fader's slot stays put (moved:false)");
                 check (idxOf (mid, "plugins", "compressor") == cAt && idxOf (mid, "plugins", "delay") == dAt
                            && idxOf (mid, "mixerPlugins", "volume") == fAt,
-                       "PLG-REORDER-GUARD: fader between: neither no-op crossed the fader");
+                       "PLG-REORDER-GUARD: fader between: no no-op crossed the fader");
                 check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
                        "PLG-REORDER-GUARD: fader between: the no-ops opened no transaction");
                 // A real swap still works and is one undo step.

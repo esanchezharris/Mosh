@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { targetTrackId, useStore } from "../store";
 import { dropPointOf, looksLikeAudio, setFileDragHover, setFileDropRouter, toBase64, type FileDropPoint } from "../hooks/useFileDrop";
 import { isTrackLockedByOther } from "../multiplayer/sync";
-import { SAMPLE_DND_MIME, activeSampleDrag, addRecentSample, endSampleDrag, importedFilePath } from "../ui/sampleBrowserUtil";
+import { activeSampleDrag, addRecentSample, endSampleDrag, importedFilePath } from "../ui/sampleBrowserUtil";
 import type { CommandResult, Track } from "../types";
 import { agentTaskLive } from "./agentTask";
 import { DROP_CAP_BYTES, looksLikeAudioName } from "./beatImport";
@@ -295,16 +295,20 @@ export function useV3FileDrop(): void {
       if (!sampleDragInFlight(e)) return;
       setHover(null);
       const over = overArrangement(e);
-      // The path is the one the row announced; the payload (readable on drop) is the
-      // fallback. Either way this drag is over.
-      const path = activeSampleDrag() ?? e.dataTransfer?.getData(SAMPLE_DND_MIME);
+      // The path is the one the row announced. Either way this drag is over.
+      const path = activeSampleDrag();
       endSampleDrag();
       if (!over || !path) return;
       e.preventDefault();
       void routeSampleDrop(path, dropPointOf(e));
     };
-    // The row's own dragend clears the state too; this covers a row that unmounted mid-drag.
     const onDragEnd = () => { endSampleDrag(); setHover(null); };
+    // A row detached mid-drag never delivers its dragend (not to React, not to window), so
+    // its path would stay announced and the next in-page drag (a plugin header, selected
+    // text) would be read as that sample. Every new drag therefore starts clean: this
+    // capture listener runs before the row's own dragstart announces its path.
+    const onDragStart = () => { endSampleDrag(); };
+    window.addEventListener("dragstart", onDragStart, true);
     window.addEventListener("dragover", onDragOver);
     window.addEventListener("drop", onDrop);
     window.addEventListener("dragend", onDragEnd);
@@ -312,6 +316,7 @@ export function useV3FileDrop(): void {
       clearRouter();
       clearHover();
       setHover(null);
+      window.removeEventListener("dragstart", onDragStart, true);
       window.removeEventListener("dragover", onDragOver);
       window.removeEventListener("drop", onDrop);
       window.removeEventListener("dragend", onDragEnd);

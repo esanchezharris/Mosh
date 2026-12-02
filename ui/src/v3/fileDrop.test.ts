@@ -503,6 +503,17 @@ describe("useV3FileDrop: a sample-browser row dragged onto the arrangement", () 
     expect(activeSampleDrag()).toBeNull();
   });
 
+  it("a new in-page drag starts clean: a stale announcement (its row unmounted mid-drag) is not carried over", async () => {
+    beginSampleDrag("/samples/kick.wav");                  // the row vanished; no dragend ever came
+    drag("dragstart", el("top"), 5);                       // some other drag begins (a plugin header)
+    expect(activeSampleDrag()).toBeNull();
+    const over = drag("dragover", el("vox-lane"), 460);
+    expect(over.defaultPrevented).toBe(false);
+    drag("drop", el("vox-lane"), 460);
+    await settle();
+    expect(calls).toEqual([]);
+  });
+
   it("an OS file drag is never taken for a sample row, even with a stale announcement", () => {
     beginSampleDrag("/samples/kick.wav");
     expect(sampleDragInFlight({ dataTransfer: { types: ["Files"] } as never })).toBe(false);
