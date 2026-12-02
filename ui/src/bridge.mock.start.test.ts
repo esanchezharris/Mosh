@@ -117,6 +117,53 @@ describe("URL knobs (module re-imported per location)", () => {
     expect((await runIn(mod, "detect_clip_bpm", { clipId: clip.clipId })).data).toMatchObject({ bpm: 44, confidence: 0.2 });
   });
 
+  it("?mockFault=bpm-fail / bpm-half / key-fail reach detect_clip_analysis as answers, never as refusals", async () => {
+    const beatIn = async (mod: MockModule) => {
+      const tpl = (await runIn(mod, "new_project", { template: "vocal" })).data as { backingTrackId: string };
+      return ((await runIn(mod, "import_clip", { file: "/mock/beats/night-drive.wav", trackId: tpl.backingTrackId, startSeconds: 0 })).data as { clipId: string }).clipId;
+    };
+    let mod = await withSearch("?mockFault=bpm-fail");
+    let clipId = await beatIn(mod);
+    // no pulse is ok with bpm 0 here (detect_clip_bpm, above, refuses), and the key is still heard
+    expect(await runIn(mod, "detect_clip_analysis", { clipId })).toMatchObject({
+      ok: true, data: { clipId, bpm: 0, bpmConfidence: 0, key: { tonic: "F", mode: "minor" } },
+    });
+
+    mod = await withSearch("?mockFault=bpm-half");
+    clipId = await beatIn(mod);
+    expect((await runIn(mod, "detect_clip_analysis", { clipId })).data).toMatchObject({ bpm: 44, bpmConfidence: 0.2, key: { tonic: "F" } });
+
+    mod = await withSearch("?mockFault=key-fail");
+    clipId = await beatIn(mod);
+    const r = await runIn(mod, "detect_clip_analysis", { clipId });
+    expect(r.ok).toBe(true);
+    expect(r.data).toEqual({ clipId, bpm: 88, bpmConfidence: 0.8, key: null });
+
+    mod = await withSearch("?mockFault=bpm-fail,key-fail");
+    clipId = await beatIn(mod);
+    expect((await runIn(mod, "detect_clip_analysis", { clipId })).data).toEqual({ clipId, bpm: 0, bpmConfidence: 0, key: null });
+  });
+
+  it("?mockFault=analysis-slow answers detect_clip_analysis late, but refuses at once", async () => {
+    const mod = await withSearch("?mockFault=analysis-slow");
+    const tpl = (await runIn(mod, "new_project", { template: "vocal" })).data as { backingTrackId: string };
+    const clip = (await runIn(mod, "import_clip", { file: "/mock/beats/night-drive.wav", trackId: tpl.backingTrackId, startSeconds: 0 })).data as { clipId: string };
+    vi.useFakeTimers();
+    let answered: CommandResult | null = null;
+    void runIn(mod, "detect_clip_analysis", { clipId: clip.clipId }).then((r) => { answered = r; });
+    await vi.advanceTimersByTimeAsync(mod.MOCK_ANALYSIS_SLOW_MS - 1);
+    expect(answered).toBeNull();
+    // the app is not held meanwhile: another command answers
+    expect((await runIn(mod, "set_tempo", { bpm: 101 })).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(answered).toMatchObject({ ok: true, data: { bpm: 88 } });
+    // a refusal comes from resolving the clip, which is not the slow half
+    let refused: CommandResult | null = null;
+    void runIn(mod, "detect_clip_analysis", { clipId: "gone" }).then((r) => { refused = r; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refused).toMatchObject({ ok: false, error: "no wave clip: gone" });
+  });
+
   it("?mockFault=pairing-fail fails the start like native, and the store surfaces it in lastError", async () => {
     const mod = await withSearch("?mockFault=pairing-fail");
     const r = mod.mockRemoteStartPairing();
@@ -244,11 +291,11 @@ describe("the Start page's commands (default seed)", () => {
   it("set_key is not an undo step (native logs it undoable:false)", async () => {
     await run("set_tempo", { bpm: 100 });                    // an undoable edit to fall back to
     expect((await run("set_key", { tonic: "D", mode: "major" })).ok).toBe(true);
-    expect((await snap()).session.key).toEqual({ tonic: "D", mode: "major" });
+    expect((await snap()).session.key).toEqual({ tonic: "D", mode: "major", explicit: true });
     await run("undo");
     const s = await snap();
     expect(s.session.tempo).toBe(120);                        // undo reached the tempo…
-    expect(s.session.key).toEqual({ tonic: "D", mode: "major" }); // …and left the key alone
+    expect(s.session.key).toEqual({ tonic: "D", mode: "major", explicit: true }); // …and left the key alone
     const log = (await run("get_command_log")).data as { entries?: { command: string; undoable: boolean }[] } | { command: string; undoable: boolean }[];
     const entries = Array.isArray(log) ? log : (log.entries ?? []);
     const line = entries.find((e) => e.command === "set_key");
@@ -359,6 +406,76 @@ describe("the Start page's commands (default seed)", () => {
     // replacing the beat: remove_clip, and a gone clip answers native's "no clip"
     expect((await run("remove_clip", { clipId: d.clipId })).ok).toBe(true);
     expect(await run("remove_clip", { clipId: d.clipId })).toMatchObject({ ok: false, error: "no clip" });
+  });
+
+  it("detect_clip_analysis: the fixture beat is 88 BPM in F minor; it is a read (no undo step, no log line, same snapshot)", async () => {
+    const tpl = (await run("new_project", { template: "vocal" })).data as { backingTrackId: string; vocalTrackId: string };
+    const d = (await run("import_clip", { file: "/mock/beats/night-drive.wav", trackId: tpl.backingTrackId, startSeconds: 0 })).data as { clipId: string };
+    const before = await snap();
+    const logBefore = JSON.stringify((await run("get_command_log")).data);
+    const r = await run("detect_clip_analysis", { clipId: d.clipId });
+    expect(r).toEqual({
+      ok: true, command: "detect_clip_analysis",
+      data: { clipId: d.clipId, bpm: 88, bpmConfidence: 0.8, key: { tonic: "F", mode: "minor", confidence: 0.78, margin: 0.12 } },
+    });
+    expect(await snap()).toEqual(before);
+    expect(JSON.stringify((await run("get_command_log")).data)).toBe(logBefore);
+    // no undo step of its own: the next undo takes the import back
+    await run("undo");
+    expect((await snap()).tracks.some((t) => t.clips.some((c) => c.id === d.clipId))).toBe(false);
+    // the key survives an undo/redo of the clip, like the tempo
+    await run("redo");
+    expect((await run("detect_clip_analysis", { clipId: d.clipId })).data).toMatchObject({ bpm: 88, key: { tonic: "F", mode: "minor" } });
+    // detect_clip_bpm is untouched by the new command
+    expect((await run("detect_clip_bpm", { clipId: d.clipId })).data).toEqual({ clipId: d.clipId, bpm: 88, confidence: 0.8 });
+  });
+
+  it("detect_clip_analysis: a key in the file name is what it hears (sharps, never flats); refusals as native", async () => {
+    const tpl = (await run("new_project", { template: "vocal" })).data as { backingTrackId: string };
+    const drop = async (name: string) =>
+      ((await run("import_clip_data", { name, dataBase64: "UklGRg==", trackId: tpl.backingTrackId, start: 0 })).data as { clipId: string }).clipId;
+    const heard = async (name: string) => (await run("detect_clip_analysis", { clipId: await drop(name) })).data as { bpm: number; key: { tonic: string; mode: string } };
+    expect(await heard("drill Gmin 140bpm.wav")).toMatchObject({ bpm: 140, key: { tonic: "G", mode: "minor" } });
+    expect(await heard("sunny Abmaj.wav")).toMatchObject({ bpm: 120, key: { tonic: "G#", mode: "major" } });
+    expect(await heard("loop_C#m_95bpm.wav")).toMatchObject({ bpm: 95, key: { tonic: "C#", mode: "minor" } });
+    expect(await heard("D minor keys.wav")).toMatchObject({ key: { tonic: "D", mode: "minor" } });
+    // no key in the name (and no tempo): detection, not the name, answers F minor at 120
+    expect(await heard("Amen break.wav")).toMatchObject({ bpm: 120, key: { tonic: "F", mode: "minor" } });
+    expect(await heard("Dmitri.wav")).toMatchObject({ key: { tonic: "F", mode: "minor" } });
+
+    expect(await run("detect_clip_analysis", { clipId: "gone" })).toMatchObject({ ok: false, error: "no wave clip: gone" });
+    expect(await run("detect_clip_analysis", {})).toMatchObject({ ok: false, error: "no wave clip: " });
+    const keys = (await run("create_track", { name: "Keys", type: "midi" })).data as { trackId: string };
+    await run("add_midi_clip", { trackId: keys.trackId, start: 0, length: 4 });
+    const midi = (await snap()).tracks.find((t) => t.id === keys.trackId)!.clips[0]!;
+    expect(midi.type).toBe("midi");
+    expect(await run("detect_clip_analysis", { clipId: midi.id })).toMatchObject({ ok: false, error: `no wave clip: ${midi.id}` });
+  });
+
+  it("session.key.explicit is false until set_key names a tonic, then stays true through undo and a mode-only set_key", async () => {
+    await run("new_project", { template: "vocal" });
+    expect((await snap()).session.key).toEqual({ tonic: "A", mode: "minor", explicit: false });
+    await run("set_key", { mode: "major" });                  // no tonic stored: still nobody's choice
+    expect((await snap()).session.key).toEqual({ tonic: "A", mode: "major", explicit: false });
+    await run("set_tempo", { bpm: 100 });
+    await run("set_key", { tonic: "F", mode: "minor" });
+    expect((await snap()).session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
+    await run("undo");                                         // takes the tempo back, not the key
+    expect((await snap()).session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
+    await run("set_key", { mode: "major" });
+    expect((await snap()).session.key).toEqual({ tonic: "F", mode: "major", explicit: true });
+    await run("new_project", { template: "vocal" });          // a new song starts unchosen
+    expect((await snap()).session.key.explicit).toBe(false);
+  });
+
+  it("detect_clip_analysis is refused while an agent transaction is open, as TransactionSafe.h classes it async", async () => {
+    const tpl = (await run("new_project", { template: "vocal" })).data as { backingTrackId: string };
+    const d = (await run("import_clip", { file: "/mock/beats/night-drive.wav", trackId: tpl.backingTrackId, startSeconds: 0 })).data as { clipId: string };
+    const begun = await run("batch_begin", { transactionId: "t-key", name: "x", commands: [{ requestId: "r0", index: 0, command: "set_tempo", args: { bpm: 90 } }] });
+    expect(begun.ok).toBe(true);
+    expect(await run("detect_clip_analysis", { clipId: d.clipId })).toMatchObject({ ok: false, error: expect.stringContaining("transaction_in_progress") });
+    await run("batch_rollback", { transactionId: "t-key" });
+    expect((await run("detect_clip_analysis", { clipId: d.clipId })).ok).toBe(true);
   });
 
   it("an unresolved trackId is 'no track: <id>' with nothing landed and no undo step, exactly like native", async () => {

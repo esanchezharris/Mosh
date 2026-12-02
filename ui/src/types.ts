@@ -815,7 +815,11 @@ export type DirListing = {
 // Musical key for the session (Moshi sings in-key). ALWAYS present in the snapshot,
 // backend-defaulted, so the UI never sees a missing field. tonic ∈ voice.js NOTE_PC,
 // mode ∈ voice.js SCALES — the two domains must match the voice module exactly.
-export type SessionKey = { tonic: string; mode: string };
+//
+// `explicit` (additive, 2026-12-02) is true once a tonic has been stored on the project:
+// somebody, or the first-beat dialog, chose this key. False means the A minor is only the
+// backend default. Absent from an engine that predates it: read that as "not chosen".
+export type SessionKey = { tonic: string; mode: string; explicit?: boolean };
 
 // MOSHI-LOOP — the Moshi recording loop's state, as MoshOps::loopStateVar() writes it
 // (src/moshops/MoshOps.Loop.cpp). It is embedded in the snapshot as `loop` AND returned
