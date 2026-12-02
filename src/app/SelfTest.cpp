@@ -2204,7 +2204,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (ok (madeFrom) && ok (madeTo) && from.isNotEmpty() && to.isNotEmpty() && from != to,
                "CLIP-XTRACK: two audio tracks exist");
 
-        const auto imported = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", from }, { "start", 1.0 } }));
+        const auto imported = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", from }, { "startSeconds", 1.0 } }));
         const auto clipId = imported["data"].getProperty ("clipId", var()).toString();
         check (ok (imported) && clipId.isNotEmpty() && whereIs (clipId) == at (from, 1.0),
                "CLIP-XTRACK: a clip sits on the first track at 1.0 s (" + whereIs (clipId) + ")");
