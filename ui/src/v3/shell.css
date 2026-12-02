@@ -1180,6 +1180,11 @@
 .v3-shell .start-beat-wave .cwave { width: 100%; height: 56px; }
 /* The tempo-and-key form (BeatSuggestForm.tsx), shared by the checklist and the first-beat pop-up. */
 .v3-shell .beat-form { display: flex; flex-direction: column; gap: 8px; }
+/* The first-beat pop-up (BeatSuggestModal.tsx): the Settings dialog's chrome around that form. */
+.v3-shell .modal.glass.beat-suggest { width: min(440px, calc(100vw - 32px)); }
+.v3-shell .beat-suggest .modal-body { gap: 10px; }
+.v3-shell .beat-suggest .beat-suggest-file { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v3-shell .beat-suggest .beat-form > p { margin: 0; }
 .v3-shell .start-tempo { padding-top: 4px; border-top: 1px solid var(--fog-line); }
 .v3-shell .start-bpm { display: flex; align-items: center; gap: 6px; }
 .v3-shell .start-bpm input.field { width: 72px; font-variant-numeric: tabular-nums; }

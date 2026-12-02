@@ -5,6 +5,7 @@ import { isTrackLockedByOther } from "../multiplayer/sync";
 import { activeSampleDrag, addRecentSample, endSampleDrag, importedFilePath } from "../ui/sampleBrowserUtil";
 import type { CommandResult, Track } from "../types";
 import { agentTaskLive } from "./agentTask";
+import { notifyAudioImported } from "./beatSuggestStore";
 import { DROP_CAP_BYTES, looksLikeAudioName } from "./beatImport";
 import { useV3 } from "./shellState";
 import { secondsAtLaneX } from "./timeline";
@@ -25,6 +26,10 @@ import { secondsAtLaneX } from "./timeline";
 // This file is the rule (pure: acceptsAudioDrop, dropLanding, planFileDrop), the DOM
 // hit-test (resolveDropHit) and the hook that wires both to hooks/useFileDrop's router.
 // Every mutation is import_clip_data / import_clip through the store's exec.
+//
+// An import that landed is announced to the first-beat suggestion (beatSuggestStore.ts
+// notifyAudioImported), with the song as it was before: it decides whether this was the
+// song's first beat and, if so, asks about its tempo and key. Of several files, the first.
 
 type DropTrack = Pick<Track, "id" | "name" | "type" | "clips" | "plugins" | "isInstrument" | "isGroup" | "isReturn" | "frozen" | "active">;
 
@@ -128,6 +133,14 @@ export function planFileDrop(input: { files: readonly DropFile[]; hit: DropHit; 
   return { ok: true, imports, notes };
 }
 
+/** What an import command answered, when it landed: the new clip and the track it is on. */
+export function importedClip(result: CommandResult | null | undefined): { clipId: string; trackId: string | null } | null {
+  if (!result?.ok) return null;
+  const data = result.data as { clipId?: unknown; trackId?: unknown } | undefined;
+  if (typeof data?.clipId !== "string" || data.clipId === "") return null;
+  return { clipId: data.clipId, trackId: typeof data.trackId === "string" ? data.trackId : null };
+}
+
 /** The target half of an import command's args. */
 export const importTargetArgs = (p: Pick<PlannedImport, "trackId" | "newTrack">): { trackId: string } | { newTrack: true } =>
   (p.trackId ? { trackId: p.trackId } : { newTrack: true });
@@ -208,15 +221,23 @@ export async function routeFileDrop(files: File[], point: FileDropPoint): Promis
     // The session may have changed while the files were read.
     const late = dropRefusal();
     if (late) { say(late); return; }
+    // The song as it is just before the first import: what "the first beat" is judged against.
+    const before = useStore.getState().snapshot;
+    let first: { clipId: string; trackId: string | null; fileName: string } | null = null;
     const send = async (exec: (command: string, args?: Record<string, unknown>) => Promise<CommandResult>) => {
       for (const r of ready) {
         const result = await exec("import_clip_data", { name: r.name, dataBase64: r.dataBase64, ...importTargetArgs(r.p), start: r.p.start });
         if (!result?.ok) notes.push(`${r.name} wasn't added: ${result?.error ?? "the import failed"}`);
+        const landed = importedClip(result);
+        if (landed && !first) first = { ...landed, fileName: r.name };
       }
     };
     if (ready.length > 1) await store.runAtomic("drop audio", send);
     else await send(store.exec);
     await useStore.getState().refresh();
+    // Of several files only the first that landed is asked about.
+    const landed = first as { clipId: string; trackId: string | null; fileName: string } | null;
+    if (landed) void notifyAudioImported({ ...landed, before });
   }
   if (notes.length > 0) say(notes.join(" "));
 }
@@ -235,11 +256,14 @@ export async function routeSampleDrop(path: string, point: FileDropPoint): Promi
   });
   if (!plan.ok) { say(plan.reason); return; }
   const p = plan.imports[0];
+  const before = store.snapshot;
   const result = await store.exec("import_clip", { file: path, ...importTargetArgs(p), startSeconds: p.start });
   const imported = importedFilePath(result);
   if (imported) addRecentSample(imported);
   else say(`${name} wasn't added: ${result?.error ?? "the import failed"}`);
   await useStore.getState().refresh();
+  const landed = importedClip(result);
+  if (landed) void notifyAudioImported({ ...landed, fileName: name, before });
 }
 
 /** The sample browser's Import button and "Choose files…": no pointer, so the selected

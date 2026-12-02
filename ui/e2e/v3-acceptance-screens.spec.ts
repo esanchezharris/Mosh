@@ -129,6 +129,29 @@ test.describe("V3-feel: every surface in every colorway", () => {
     });
   }
 
+  // The first-beat pop-up (DESIGN.md §5: the Settings dialog's chrome around the checklist's
+  // tempo-and-key form). One colorway: the walks above already show that chrome in all four.
+  test("colorway lime: the first-beat pop-up over the workspace", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await bootV3Start(page, { seed: "fresh", colorway: "lime" });
+    await page.getByTestId("v3-check-dismiss").click();
+    await expect(page.getByTestId("v3-checklist")).toHaveCount(0);
+    const lane = (await page.getByTestId("v3-track").first().locator(".lane").boundingBox())!;
+    await page.evaluate(({ x, y }) => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0])], "night drive 88bpm.wav", { type: "audio/wav" }));
+      const el = document.elementFromPoint(x, y) ?? document.body;
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        el.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true, clientX: x, clientY: y }));
+      }
+    }, { x: lane.x + 300, y: lane.y + lane.height / 2 });
+    await expect(page.getByTestId("v3-beat-suggest-line")).toHaveText("Suggested: 88 BPM, F minor.");
+    await expect(page.getByTestId("v3-beat-suggest-accept")).toHaveText("Use 88 BPM, F minor");
+    // The dialog fades in (v3ModalIn): shoot it once it has settled.
+    await expect.poll(() => page.locator(".modal.beat-suggest").evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+    await page.screenshot({ path: join(OUT, "lime-14-beat-suggest.png"), fullPage: false });
+  });
+
   test("the four colorways render four different accents (the screenshots are not the same page in four folders)", async ({ page }) => {
     // Anti-vacuity for the walk above: read each accent fresh here so this test does not
     // depend on the walk's order, then require them pairwise distinct by a real margin.

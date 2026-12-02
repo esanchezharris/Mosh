@@ -14,7 +14,8 @@ import { SketchBeatboxDialog } from "./SketchBeatboxDialog";
 import { aiToolsOf } from "../aiTools";
 import { AddSampleFolderButton, SamplePlaces } from "./SampleBrowserPlaces";
 import { SampleThumb } from "./SampleThumb";
-import { importTargetForSelection } from "../v3/fileDrop";
+import { importedClip, importTargetForSelection } from "../v3/fileDrop";
+import { notifyAudioImported } from "../v3/beatSuggestStore";
 
 const baseName = (p: string) => p.split("/").pop() ?? p;
 
@@ -63,11 +64,16 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
     // The selected track when it can take audio, else a new audio track: never a MIDI or
     // instrument track, and never "whichever audio track is first" (the workspace's drop
     // rule, v3/fileDrop.ts).
+    const before = useStore.getState().snapshot;
     const result = await exec("import_clip", { file, ...importTargetForSelection() });
     if (!result?.ok) useStore.getState().setLastError(`${baseName(file)} wasn't added: ${result?.error ?? "the import failed"}`);
     const imported = importedFilePath(result);
     if (imported) setRecents(addRecentSample(imported));
     await refresh();
+    // The song's first beat gets the tempo-and-key suggestion, whichever way it came in
+    // (v3/beatSuggestStore.ts). Of several chosen files, only the first can raise it.
+    const landed = importedClip(result);
+    if (landed) void notifyAudioImported({ ...landed, fileName: baseName(file), before });
   };
 
   const chooseFiles = async () => {
