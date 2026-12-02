@@ -8,7 +8,7 @@
 >
 > **General V3 repair, 2026-09-17:** [bounded workspace scope](docs/V3-WORKSPACE-SCOPE-2026-09-17.md) is a separate ordinary-UI verification pass; no new model execution.
 >
-> **V3 is the default shell:** the [V3 parity brief](docs/V3-PARITY-BRIEF-2026-09-17.md) gate closed and `uiShell` flipped from Pro Tools to V3 for fresh installs (owner direction 2026-09-17: presets, drop-in/generated beats, vocal recording, smooth multiplayer, native plugin suite).
+> **V3 is the only shell, 2026-11-23:** the [shell retirement plan](docs/SHELL-RETIREMENT-PLAN-2026-11-17.md) removed Classic, v2, Live and Pro Tools (PRs #818–#820); their code is preserved at the tag `archive/shells-2026-11-23`. The `uiShell` setting is gone, and an old stored shell choice opens V3 silently. V3 became the default on 2026-09-17, when the [V3 parity brief](docs/V3-PARITY-BRIEF-2026-09-17.md) gate closed.
 >
 > **Current direction, 2026-09-16:** [Direct SA3 Re-Imagine](docs/DIRECT-SA3-SCOPE-2026-09-16.md) supersedes the near-term agent and mixing-experiment priorities below. Those records are preserved and deferred, not prerequisites. Engineering safety and acceptance rules remain in force.
 
@@ -78,13 +78,13 @@ The serially merged pre-pivot product work is on main:
 | #663 | Owner-Mac recovery | Real device/recovery confirmation remains owner-gated. |
 | #664 | Owner Music Night recovery | Physical audio remains manual. |
 | #665 | Serum Live playback recovery | BlackHole/Serum-family playback confirmation remains manual. |
-| #667 | Live 11 grid parity | Real Live interaction parity remains manual. |
+| #667 | Live 11 grid parity | Archived with the Live shell on 2026-11-23 (tag `archive/shells-2026-11-23`); no parity claim. |
 | #666 | Re-Imagine VST3 | Audio-track Transfer, real SA3, Colours/LoRA by-ear, Set reopen, and model-release observation remain pending. |
 | #668 | DAWN Bridge and Ableton Live 11 controller | Actual Live 11, iPhone reachability, recording, audible playback, routing preservation, and Live Undo remain pending. |
 
-Fresh settings select the **V3** shell ("Mosh (v3)"). Pro Tools, Live, v2, and classic are
-selectable; existing explicit user preferences are retained. This default is a
-UI preference, not a statement of parity certification.
+V3 is the only UI shell. Classic, v2, Live and Pro Tools were retired on 2026-11-23 and are
+preserved at the tag `archive/shells-2026-11-23`; their parity records in
+`docs/live-clone/` and `docs/protools-clone/` are archived, not current claims.
 
 ## Gate and evidence posture
 
