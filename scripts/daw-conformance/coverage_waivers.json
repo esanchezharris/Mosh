@@ -1,5 +1,10 @@
 [
   {
+    "command": "cancel_lyric_job",
+    "reason": "Re-reviewed 2026-12-02: still nothing dispatches this command. Outside the native dispatch (MoshOps.Lyrics.cpp cmdCancelLyricJob, which only bumps lyricGenEpoch_ so an in-flight async generation skips its landing) the only mention is ui/src/agent/commandClassification.ts; the dev mock no longer handles it, and the Lyrics UI went with the retired shells (PR #820), so there is no UI path for an e2e spec. The owner decided to remove the lyrics commands with the paused Finish My Song work (docs/SHELL-RETIREMENT-PLAN-2026-11-17.md section 6.3); they go with friends slice 2 (AI off), which deletes this command and this waiver. On expiry, if slice 2 has not landed, renew or delete the command.",
+    "expires": "2027-01-15"
+  },
+  {
     "command": "import_lora_adapter",
     "reason": "Re-reviewed 2026-12-01 on main 9b8ff978 (after the shell retirement, PR #820): unchanged since 2026-11-16. Dispatch is still only from the training popover's 'Import adapter' / per-job 'Import' buttons (ui/src/ui/TopbarTools.tsx, mounted in V3 by ui/src/v3/TrainingLauncher.tsx), the dev mock and commandClassification.ts; an e2e spec can reach only the REFUSAL ('unsupported source extension' on the mock's stub adapter.lora.json). The success path - validate, stage, install into $MOSH_LORA_DIR/sa3 through jobManager.installLora - needs a real .safetensors from a real run; the install is proven service-side by service/loras/install_test.py, the native command is not. Cheapest real cover is still scripts/verify-hardware/lab_train_check.py importing the finished run's artifact by jobId and asserting the registry entry, which needs a live SA3 service and a fine-tune. Generative tools are deferred behind the friends ship (owner north star, 2026-11-16) and optional since the AI-tools program (PRs #810-#814), so this is a structural hold: on expiry renew, add that lab check, or retire the command with LoRA Lab.",
     "expires": "2027-01-12"

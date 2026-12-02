@@ -1,5 +1,10 @@
 # Live 12 bundle + local-resource analysis (2026-08-06)
 
+> **Archived 2026-12-02.** The Live shell this record describes was retired on 2026-11-23
+> ([shell retirement plan](../SHELL-RETIREMENT-PLAN-2026-11-17.md)); its code is preserved at the
+> tag `archive/shells-2026-11-23`. This is a historical record, not a current parity claim, and
+> `scripts/live11-parity/` validates it as text only.
+
 Local-only analysis of the installed Live 12 Suite 12.4.2. Nothing here copies Ableton
 assets into the repo; this is a map of what exists and what it tells the clone.
 
