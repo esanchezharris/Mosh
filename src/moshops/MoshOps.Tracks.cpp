@@ -1597,6 +1597,41 @@ void MoshOps::applyQueuedMonitorMode (te::AudioTrack& track, te::InputDeviceInst
         device.setMonitorMode (mode);
 }
 
+bool MoshOps::flushQueuedMonitorModes()
+{
+    if (queuedMonitorModes_.size() == 0)
+        return false;
+    juce::StringArray trackIds;
+    for (juce::HashMap<juce::String, int>::Iterator it (queuedMonitorModes_); it.next();)
+        trackIds.add (it.getKey());
+
+    bool any = false;
+    for (auto& trackId : trackIds)
+    {
+        auto* track = dynamic_cast<te::AudioTrack*> (findTrack (trackId));
+        if (track == nullptr)
+        {
+            queuedMonitorModes_.remove (trackId);   // the track is gone
+            continue;
+        }
+        te::InputDeviceInstance* fedBy = nullptr;
+        for (auto* lane : { track, loopPairPartner (*track) })
+            if (lane != nullptr && fedBy == nullptr)
+                for (auto* inst : eng.edit().getAllInputDevices())
+                    if (inst != nullptr && ! inst->getInputDevice().isMidi() && te::isOnTargetTrack (*inst, *lane, 0))
+                    {
+                        fedBy = inst;
+                        break;
+                    }
+        if (fedBy != nullptr)
+        {
+            applyQueuedMonitorMode (*track, *fedBy);
+            any = true;
+        }
+    }
+    return any;
+}
+
 juce::String MoshOps::peerLockRefusal (te::Track* track)
 {
     if (track == nullptr || ! lockManager_.isActive() || applyingRemote_)

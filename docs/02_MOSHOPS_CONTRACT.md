@@ -511,7 +511,9 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
   device"`. The mode is kept per track (`queuedMonitorModes_`, cleared on a project replacement),
   reported as that track's `monitor` in the snapshot, and written on the input device the moment an
   input lands on the track: in `arm_track` (before the arm), `set_track_input`, and the loop's claim
-  (before the arm, so before anything rolls). On the vocal loop's Lead / Takes pair the two lanes are
+  (before the arm, so before anything rolls). An input that arrives another way (a playback context
+  rebuilt from the Edit's saved, still-armed destinations) is caught by `flushQueuedMonitorModes`:
+  after every outermost command, before `set_transport record` rolls, and on the idle timer. On the vocal loop's Lead / Takes pair the two lanes are
   one microphone: a request aimed at the lane that has no input is applied through the lane that has
   it, and a queued mode is the pair's.
 - The loop's claim (`loop_record`, and a Keep / Again restart that is not a no-op) logs what it

@@ -633,6 +633,11 @@ void MoshOps::timerCallback()
     if (auto frame = recWaveFrame(); ! frame.isVoid())
         emit ("rec_wave", frame);
 
+    // An input that arrived with no command (a context rebuilt on its own) gets the monitor
+    // mode that was waiting for it; the snapshot's `monitor` changes, so say so.
+    if (execDepth_ == 0 && flushQueuedMonitorModes())
+        emitSnapshotInvalidated();
+
     // The loop's count-in ends at the downbeat, with no command to say so: say it here.
     {
         const bool countingIn = loopCurrent_.active
@@ -771,6 +776,9 @@ juce::var MoshOps::execute (const juce::var& command)
     prepareDirectCommand (command);
     auto result = executeImpl (command);
     pollDirectRenders();
+    // A queued monitor mode whose track got its input during this command (see the method).
+    if (outermost)
+        flushQueuedMonitorModes();
 
     if (outermost)
         txnPostDispatch (result);

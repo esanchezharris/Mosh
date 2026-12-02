@@ -879,6 +879,13 @@ private:
     /** Writes the queued mode for `track` onto `instance`'s device and forgets it. Deferred
         like any other monitor change while a take rolls. A MIDI input has no monitoring. */
     void applyQueuedMonitorMode (te::AudioTrack& track, te::InputDeviceInstance& instance);
+    /** Writes every queued mode whose track (or pair partner) has a wave input by now.
+        The three commands that put an input on a track apply their own; this catches an
+        input that arrived another way -- a playback context rebuilt from the Edit's saved,
+        still-armed destinations (Play or Record on a reopened project). Called after every
+        outermost command, before set_transport record rolls, and from the idle timer.
+        True when anything was written or deferred. */
+    bool flushQueuedMonitorModes();
     /** The other lane of the vocal loop's Lead / Takes pair, or nullptr. */
     te::AudioTrack* loopPairPartner (te::AudioTrack& track);
     /** "blocked: locked by ..." when a multiplayer peer holds `track`'s lock, else empty.
