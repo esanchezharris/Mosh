@@ -1,5 +1,10 @@
 # Spot Sync Point contract
 
+> **Archived 2026-12-02.** The Pro Tools shell this record describes was retired on 2026-11-23
+> ([shell retirement plan](../SHELL-RETIREMENT-PLAN-2026-11-17.md)); its code is preserved at the
+> tag `archive/shells-2026-11-23`. This is a historical record, not a current parity claim or
+> design commitment.
+
 Status: design approved; native, mock, and UI implementation deferred from the 2026-08-09 session-critical path.
 
 This document defines the additive MoshOps contract needed to add Pro Tools-style Sync Point placement without changing the existing Start-only Spot dialog. It is a design contract, not evidence that the command ships today.

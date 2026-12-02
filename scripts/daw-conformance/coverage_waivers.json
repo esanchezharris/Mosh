@@ -1,8 +1,8 @@
 [
   {
     "command": "cancel_lyric_job",
-    "reason": "Re-reviewed 2026-10-02: nothing dispatches this command. The only mentions outside the native dispatch are the dev mock (ui/src/bridge.mock.ts) and ui/src/agent/commandClassification.ts; the Lyrics panel has no cancel control and the agent command list (ui/src/agent/commands.ts) does not offer it, so there is no UI path for an e2e spec to drive. Natively it only bumps lyricGenEpoch_ so an in-flight async generation skips its landing (MoshOps.Lyrics.cpp cmdCancelLyricJob); that effect is observable only with a generation in flight, which needs the generative service. A hermetic selftest could assert ok + the JSONL record and nothing more. The Finish My Song program has been paused since 2026-08-11 (CLAUDE.md), so this is a structural hold, not a to-do: on expiry either renew, add that minimal selftest check in a native PR, or delete the command if FMS stays parked. The previous 'service-spawning by design' wording was wrong for this command (it never touches the service) and is dropped.",
-    "expires": "2026-12-01"
+    "reason": "Re-reviewed 2026-12-02: still nothing dispatches this command. Outside the native dispatch (MoshOps.Lyrics.cpp cmdCancelLyricJob, which only bumps lyricGenEpoch_ so an in-flight async generation skips its landing) the only mention is ui/src/agent/commandClassification.ts; the dev mock no longer handles it, and the Lyrics UI went with the retired shells (PR #820), so there is no UI path for an e2e spec. The owner decided to remove the lyrics commands with the paused Finish My Song work (docs/SHELL-RETIREMENT-PLAN-2026-11-17.md section 6.3); they go with friends slice 2 (AI off), which deletes this command and this waiver. On expiry, if slice 2 has not landed, renew or delete the command.",
+    "expires": "2027-01-15"
   },
   {
     "command": "import_lora_adapter",
