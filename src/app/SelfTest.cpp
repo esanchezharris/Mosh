@@ -22352,6 +22352,71 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
                "owner: arming the Lead took the input, and the arm, off the Takes lane (armed: "
                    + armedAudioTracks().joinIntoString (",") + ")");
         check (ok (cmd (ops, "arm_track", objN ({{ "trackId", vocalId }, { "armed", false }}))), "owner: the Lead disarmed again");
+
+        // REC-IN-PAIR live -- the owner's "the In setting on the vocal track doesn't actually
+        // change anything". Nothing is armed and the microphone sits on the Lead (the arm
+        // above moved it there). An input picked on the LEAD has to go live on TAKES, the
+        // lane that records, and an armed Takes has to keep its arm across a second pick.
+        {
+            auto waveTargets = [&] (const String& trackId) -> bool
+            {
+                const auto itemId = te::EditItemID::fromString (trackId);
+                for (auto* instance : eng.edit().getAllInputDevices())
+                    if (instance != nullptr
+                        && instance->getInputDevice().getDeviceType() == te::InputDevice::waveDevice
+                        && instance->getTargets().contains (itemId))
+                        return true;
+                return false;
+            };
+            auto inputApplied = [&] (const String& trackId) -> bool
+            {
+                const auto tracks = ops.snapshot().getProperty ("tracks", var());   // bound, never a temporary
+                if (auto* arr = tracks.getArray())
+                    for (auto& t : *arr)
+                        if (t.getProperty ("id", var()).toString() == trackId)
+                            return (bool) t.getProperty ("input", var()).getProperty ("applied", false);
+                return false;
+            };
+            String pairDevice = loopbackDeviceId;
+            if (pairDevice.isEmpty())
+            {
+                auto inputs = cmd (ops, "list_wave_inputs");
+                auto list = inputs["data"].getProperty ("inputs", var());   // bound, never a temporary
+                if (auto* arr = list.getArray())
+                    if (! arr->isEmpty())
+                        pairDevice = arr->getReference (0).getProperty ("deviceID", var()).toString();
+            }
+            check (armedAudioTracks().isEmpty() && waveTargets (vocalId) && ! waveTargets (takesId),
+                   "in-pair: nothing is armed and the input sits on the Lead before the pick");
+
+            auto pick = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", pairDevice }}));
+            check (ok (pick) && (bool) pick["data"].getProperty ("applied", false),
+                   "in-pair: an input picked on the Lead is applied (reason: '"
+                       + pick["data"].getProperty ("reason", var()).toString() + "')");
+            check (pick["data"].getProperty ("appliedTo", var()).toString() == takesId
+                       && pick["data"].getProperty ("mirroredTo", var()).toString() == takesId,
+                   "in-pair: with the Lead not armed it is applied to Takes (appliedTo "
+                       + pick["data"].getProperty ("appliedTo", var()).toString() + ")");
+            check (waveTargets (takesId) && ! waveTargets (vocalId),
+                   "in-pair: the input really moved from the Lead to the Takes lane");
+            check (pick["data"].getProperty ("monitor", var()).toString() == "off",
+                   "in-pair: the result reports the monitor mode the input carries (Hear myself is Off: '"
+                       + pick["data"].getProperty ("monitor", var()).toString() + "')");
+            check (inputApplied (vocalId) && inputApplied (takesId),
+                   "in-pair: the snapshot shows the choice live on both lanes (input.applied)");
+            check (armedAudioTracks().isEmpty(), "in-pair: picking an input armed nothing");
+
+            check (ok (cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}))), "in-pair: Takes armed");
+            auto again = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", pairDevice }}));
+            check (ok (again) && again["data"].getProperty ("appliedTo", var()).toString() == takesId
+                       && armedAudioTracks() == StringArray (takesId) && waveTargets (takesId) && ! waveTargets (vocalId),
+                   "in-pair: a second pick from the Lead leaves Takes armed on that input (armed: "
+                       + armedAudioTracks().joinIntoString (",") + ")");
+
+            auto cleared = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", "" }}));
+            check (ok (cleared) && ! waveTargets (takesId) && ! waveTargets (vocalId) && armedAudioTracks().isEmpty(),
+                   "in-pair: No Input on the Lead takes the input off both lanes");
+        }
         check (ok (cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}))), "owner: Takes re-armed");
         pump (300);
         const int partsBefore = partsOf (boothLoop()).size();
