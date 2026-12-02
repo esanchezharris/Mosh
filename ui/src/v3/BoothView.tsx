@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useStore } from "../store";
-import type { CommandResult, LoopState, Snapshot, Track } from "../types";
+import type { Snapshot } from "../types";
 import { useV3 } from "./shellState";
 import { SilhouetteWave } from "./waves/SilhouetteWave";
 import {
   contributionLabel, loopActionTarget, loopAvailable, loopRecording, loopTarget, loopTargetLabel, takeCountLabel,
-  type LoopAction,
 } from "./loopPolicy";
+import { PADS, pickLeadTrack } from "./loopPads";
+import { useLoopRunner } from "./useLoopRunner";
 import { phoneStatusLine } from "./phoneStatus";
 import { setupVocalLoop, type VocalSetupIO } from "./vocalSetup";
 import { speakerMutedNote, useSpeakerGuard } from "./useSpeakerGuard";
@@ -26,35 +27,8 @@ import { InputMeter } from "./InputMeter";
 // Takes, and a Mac playing through its own speakers starts with Hear myself off -- a live
 // mic into laptop speakers howls.
 
-const PADS = [
-  { action: "record", command: "loop_record", testId: "v3-loop-record", label: "Put Me In", primary: true },
-  { action: "keep", command: "loop_keep", testId: "v3-loop-keep", label: "Keep", primary: true },
-  { action: "again", command: "loop_again", testId: "v3-loop-again", label: "Again", primary: false },
-  { action: "hear", command: "loop_hear", testId: "v3-loop-hear", label: "Review", primary: false },
-  { action: "play_all", command: "loop_play_all", testId: "v3-loop-play-all", label: "Play All", primary: false },
-  { action: "stop", command: "loop_stop", testId: "v3-loop-stop", label: "Stop", primary: false },
-] as const satisfies readonly { action: LoopAction; command: string; testId: string; label: string; primary: boolean }[];
-
-/** A track the loop may use as the Lead — the audio track a voice lands on. Never a drum,
- *  MIDI or instrument track (the sampler/synth would silence a kept vocal), never a group,
- *  return, or the loop's own Takes lane. `isInstrument` is checked at the TRACK level too:
- *  an instrument track can carry no plugin rows at all (the dev mock's Bass is one). */
-export function isLeadCandidate(t: Track, loop: LoopState | null | undefined): boolean {
-  return !t.isGroup && !t.isReturn && t.id !== loop?.takesTrackId
-    && t.type !== "drum" && t.type !== "midi"
-    && !t.clips.some((c) => c.type === "midi")
-    && !t.isInstrument
-    && !(t.plugins ?? []).some((p) => p.isInstrument);
-}
-
-/** The selected track if it can be the Lead, else an armed candidate, else the first. */
-export function pickLeadTrack(tracks: readonly Track[], selectedTrackId: string | null | undefined,
-  loop: LoopState | null | undefined): Track | undefined {
-  const candidates = tracks.filter((t) => isLeadCandidate(t, loop));
-  return candidates.find((t) => t.id === selectedTrackId)
-    ?? candidates.find((t) => t.armed)
-    ?? candidates[0];
-}
+// The pads and the Lead pick live in loopPads.ts (shared with the quick record strip).
+export { isLeadCandidate, pickLeadTrack } from "./loopPads";
 
 export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   const loop = snapshot.loop;
@@ -67,16 +41,13 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   const setPhoneOpen = useV3((s) => s.setPhoneOpen);
 
   const [selected, setSelected] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
-  // `rolling`: this answer describes a capture that is now in flight ("Recording from bar 1",
-  // "Kept Part 1; recording from bar 3") -- see the recording-edge effect below.
-  const [status, setStatus] = useState<{ text: string; rolling: boolean } | null>(null);
-  const note = status?.text ?? null;
-  const setNote = (text: string | null) => setStatus(text === null ? null : { text, rolling: false });
   const [bar, setBar] = useState("1");
   const [leadIn, setLeadIn] = useState("");
 
   const recording = loopRecording(loop);
+  // The pads' runner (useLoopRunner.ts): one command in flight, its answer as the note, and
+  // a "recording from bar N" answer dropped when the take ends from outside the Booth.
+  const { pending, note, setNote, run } = useLoopRunner(recording);
   const context = { loop, selected, pending };
   const targetId = loopTarget(loop, selected);
   const shown = loop?.contributions.find((part) => part.id === targetId);
@@ -87,17 +58,6 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   useEffect(() => {
     if (selected && !loop?.contributions.some((part) => part.id === selected)) setSelected(null);
   }, [loop, selected]);
-
-  // The note is the last PAD's answer. A take can also end from outside the Booth (the
-  // TopBar stop, Space, the Transport menu, the phone), and then "Recording from bar 1"
-  // would sit under a stopped transport (2026-09-23 walkthrough). So when recording ENDS,
-  // an answer that described the capture in flight is dropped. Anything else stays -- the
-  // Stop pad's own "Stopped" above all -- whatever order the result and the snapshot land in.
-  const wasRecording = useRef(recording);
-  useEffect(() => {
-    if (wasRecording.current && !recording) setStatus((s) => (s?.rolling ? null : s));
-    wasRecording.current = recording;
-  }, [recording]);
 
   const leadTrack = pickLeadTrack(snapshot.tracks, selectedTrackId, loop);
   // Monitoring is read from the SNAPSHOT (the engine resets it to automatic at every launch,
@@ -115,33 +75,6 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   }, [pendingMonitor, takesTrack]);
 
   const outputDevice = snapshot.audio?.outputDevice ?? "";
-
-  // Every loop command answers with a human `detail` — including the ones that committed
-  // the edit but could not roll again ("Kept Part 2; recording did not restart: …"). Show
-  // it: a half-applied result that reads as plain success is the one thing this line is for.
-  //
-  // `exec` can also THROW rather than answer {ok:false} — a dead WebView channel, a native
-  // call that failed before it could build an envelope. Without the catch that rejection
-  // escapes as an unhandled promise rejection: the button un-dims and nothing is said,
-  // which from the live room is indistinguishable from a pad that does nothing at all.
-  const run = async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult | null> => {
-    setPending(true);
-    try {
-      const result = await exec(command, args);
-      const data = result.data as { detail?: unknown; currentId?: unknown } | undefined;
-      const detail = typeof data?.detail === "string" ? data.detail : null;
-      const text = result.ok ? detail : (result.error ?? `${command} failed`);
-      const rolling = result.ok && typeof data?.currentId === "string" && data.currentId !== "";
-      setStatus(text === null ? null : { text, rolling });
-      if (result.ok) await useStore.getState().refresh();
-      return result;
-    } catch (error) {
-      setNote(`${command} failed: ${error instanceof Error ? error.message : String(error)}`);
-      return null;
-    } finally {
-      setPending(false);
-    }
-  };
 
   // No track can be the Lead (an empty session, or only the drum beat): make one. Two
   // existing commands, create_track then loop_setup, so each stays its own undo step.

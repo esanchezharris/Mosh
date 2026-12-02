@@ -86,6 +86,19 @@ describe("loopAvailable", () => {
     }
   });
 
+  it("during the count-in only stop is available, even with a pass and a selection in hand", () => {
+    const countingIn = loop({
+      phase: "count_in", transport: { recording: true, playing: true, positionSec: 0 },
+      currentId: "p2", lastId: "p1", contributions: [part("p1")],
+    });
+    for (const action of LOOP_ACTIONS)
+      expect(loopAvailable(action, ctx({ loop: countingIn, selected: "p1" })), action).toBe(action === "stop");
+    // the same loop one moment later, past the downbeat: Keep and Again are live again
+    const rolling = { ...countingIn, phase: "recording" as const };
+    expect(loopAvailable("keep", ctx({ loop: rolling }))).toBe(true);
+    expect(loopAvailable("again", ctx({ loop: rolling }))).toBe(true);
+  });
+
   it("gates record on not already recording, and play_all never", () => {
     expect(loopAvailable("record", ctx())).toBe(true);
     expect(loopAvailable("play_all", ctx())).toBe(true);

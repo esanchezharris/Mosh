@@ -1,0 +1,191 @@
+import { test, expect, type Page } from "@playwright/test";
+import { bootV3, commandTrace, expectDispatched } from "./helpers";
+
+// Quick record (QuickRecord.tsx): the TopBar's "Quick record" button opens one row of six
+// big buttons directly above the Moshi dock. They are the recording loop's own commands
+// (loop_record / keep / again / hear / play_all / stop), run without leaving the
+// workspace: the Booth view never appears. A song with no Takes lane gets one explicit
+// setup button, and Record creates nothing until it is pressed.
+//
+// What this pins is the UI against the dev mock. That a take is audible, lands in time and
+// comes from a real input stays an owner row in docs/VERIFICATION.md.
+
+const PADS = ["record", "keep", "again", "hear", "play-all", "stop"] as const;
+const pad = (page: Page, action: (typeof PADS)[number]) => page.getByTestId(`v3-quick-pad-${action}`);
+const loopCommands = async (page: Page) =>
+  (await commandTrace(page)).map((c) => c.command).filter((c) => c.startsWith("loop_") || c === "create_track");
+const count = async (page: Page, command: string) =>
+  (await commandTrace(page)).filter((c) => c.command === command).length;
+
+async function selectKeys(page: Page): Promise<void> {
+  const keys = page.locator('[data-testid="v3-track"]').filter({ hasText: "Keys" });
+  await keys.getByRole("button", { name: /^Select track/ }).click();
+  await expect(page.getByTestId("v3-inspector")).toHaveAttribute("data-track-id", (await keys.getAttribute("data-track-id"))!);
+}
+
+test("the strip opens above the Moshi dock: one row of six equal big buttons, and closes again", async ({ page }) => {
+  await bootV3(page);
+  const trigger = page.getByTestId("v3-quick-record-trigger");
+  const strip = page.getByTestId("v3-quick-record");
+  await expect(trigger).toHaveText("Quick record");
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await expect(strip).toHaveCount(0);
+
+  await trigger.click();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  await expect(strip).toBeVisible();
+  await expect(page.getByTestId("v3-quick-status")).toHaveAttribute("aria-live", "polite");
+  await expect(page.getByTestId("v3-quick-pads").getByRole("button")).toHaveText(
+    ["Record", "Keep", "Again", "Review", "Play all", "Stop"]);
+
+  // directly above the dock: same column, the strip's bottom edge is the dock's top edge
+  const stripBox = (await strip.boundingBox())!;
+  const dockBox = (await page.getByTestId("v3-moshi-dock").boundingBox())!;
+  expect(stripBox.y + stripBox.height).toBeLessThanOrEqual(dockBox.y + 1);
+  expect(Math.abs(stripBox.y + stripBox.height - dockBox.y)).toBeLessThanOrEqual(1);
+  expect(Math.abs(stripBox.x - dockBox.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(stripBox.width - dockBox.width)).toBeLessThanOrEqual(1);
+  // ...and it is not inside the dock, which goes inert while recording
+  await expect(page.getByTestId("v3-moshi-dock").getByTestId("v3-quick-record")).toHaveCount(0);
+
+  // one row, six equal buttons, each at least 56px tall
+  const boxes = [];
+  for (const action of PADS) boxes.push((await pad(page, action).boundingBox())!);
+  for (const box of boxes) {
+    expect(box.height).toBeGreaterThanOrEqual(56);
+    expect(Math.abs(box.y - boxes[0].y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(box.width - boxes[0].width)).toBeLessThanOrEqual(1);
+  }
+  for (let i = 1; i < boxes.length; i += 1) expect(boxes[i].x).toBeGreaterThan(boxes[i - 1].x + boxes[i - 1].width - 1);
+  expect(boxes[0].width).toBeGreaterThan(120);
+
+  // the record button is the record colour (the transport's own)
+  const recordColour = await pad(page, "record").evaluate((el) => getComputedStyle(el).backgroundColor);
+  const token = await page.getByTestId("v3-shell").evaluate((el) => {
+    const probe = document.createElement("span");
+    probe.style.backgroundColor = "var(--record)";
+    el.appendChild(probe);
+    const colour = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return colour;
+  });
+  expect(recordColour).toBe(token);
+
+  await expect(page.getByTestId("v3-booth")).toHaveCount(0);
+  await expect(page.getByTestId("v3-arrangement")).toBeVisible();
+  expect(await loopCommands(page), "opening the strip sends nothing").toEqual([]);
+
+  await trigger.click();
+  await expect(strip).toHaveCount(0);
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+});
+
+test("a song with no Takes lane: Record is dark, the setup button adds the lane, then the six pads run the loop", async ({ page }) => {
+  await bootV3(page);
+  await page.getByLabel("Count-in").selectOption("0");
+  await selectKeys(page);
+  const tracks = page.locator('[data-testid="v3-track"]');
+  await expect(tracks).toHaveCount(3);
+
+  await page.getByTestId("v3-quick-record-trigger").click();
+  const status = page.getByTestId("v3-quick-status");
+  const setup = page.getByTestId("v3-quick-setup");
+  const transportRec = page.getByTestId("v3-record");
+
+  // ── not set up: nothing to press but the explicit setup ──────────────────────────
+  for (const action of PADS) await expect(pad(page, action)).toBeDisabled();
+  await expect(setup).toHaveText("Set up takes on Keys");
+  await expect(status).toContainText("no Takes lane");
+  await pad(page, "record").click({ force: true });           // a dark Record does nothing
+  await expect(tracks).toHaveCount(3);
+  expect(await loopCommands(page)).toEqual([]);
+
+  await setup.click();
+  await expectDispatched(page, "loop_setup");
+  await expect(tracks).toHaveCount(4);
+  await expect(tracks.filter({ hasText: "Keys · Takes" })).toHaveCount(1);
+  await expect(setup).toHaveCount(0);
+  await expect(pad(page, "record")).toBeEnabled();
+  await expect(pad(page, "keep")).toBeDisabled();             // no take yet
+  await expect(pad(page, "hear")).toBeDisabled();
+  expect(await count(page, "loop_record"), "setting up does not start a take").toBe(0);
+
+  // ── Record ───────────────────────────────────────────────────────────────────────
+  await pad(page, "record").click();
+  await expectDispatched(page, "loop_record");
+  await expect(transportRec).toHaveClass(/on/);
+  await expect(pad(page, "record")).toBeDisabled();
+  await expect(pad(page, "record")).toHaveAttribute("aria-pressed", "true");
+  await expect(status).toContainText("Rolling from bar");
+
+  // ── Keep: keeps this take and rolls straight into the next ───────────────────────
+  await pad(page, "keep").click();
+  await expectDispatched(page, "loop_keep");
+  await expect(status).toContainText("Kept Part 1");
+  await expect(transportRec).toHaveClass(/on/);
+
+  // ── Again: redoes the take being sung and rolls again ────────────────────────────
+  await pad(page, "again").click();
+  await expectDispatched(page, "loop_again");
+  await expect(status).toContainText("Redoing Part 2");
+  await expect(transportRec).toHaveClass(/on/);
+
+  // ── Stop ─────────────────────────────────────────────────────────────────────────
+  await pad(page, "stop").click();
+  await expectDispatched(page, "loop_stop");
+  await expect(transportRec).not.toHaveClass(/on/);
+  await expect(status).toHaveText("Stopped");
+
+  // Space still belongs to the transport with a pad focused: it plays, and it does not
+  // press Stop a second time.
+  const play = page.getByTestId("v3-play");
+  await expect(play).toHaveAttribute("aria-label", "Play");
+  const stopsBefore = await count(page, "loop_stop");
+  await pad(page, "stop").focus();
+  await page.keyboard.press("Space");
+  await expect(play).toHaveAttribute("aria-label", "Pause");
+  await page.keyboard.press("Space");
+  await expect(play).toHaveAttribute("aria-label", "Play");
+  expect(await count(page, "loop_stop")).toBe(stopsBefore);
+
+  // ── Review: plays the last take, named by id ─────────────────────────────────────
+  await expect(pad(page, "hear")).toBeEnabled();
+  await pad(page, "hear").click();
+  await expect.poll(async () => (await commandTrace(page)).find((c) => c.command === "loop_hear")?.args.targetId)
+    .toMatch(/^mock-pass-\d+$/);
+  await expect(play).toHaveAttribute("aria-label", "Pause");
+  await expect(transportRec).not.toHaveClass(/on/);
+  await pad(page, "stop").click();
+  await expect(play).toHaveAttribute("aria-label", "Play");
+
+  // ── Play all ─────────────────────────────────────────────────────────────────────
+  await pad(page, "play-all").click();
+  await expectDispatched(page, "loop_play_all");
+  await expect(play).toHaveAttribute("aria-label", "Pause");
+  await pad(page, "stop").click();
+  await expect(play).toHaveAttribute("aria-label", "Play");
+
+  // the whole session happened in the workspace
+  await expect(page.getByTestId("v3-booth")).toHaveCount(0);
+  await expect(page.getByTestId("v3-arrangement")).toBeVisible();
+  await expect(page.getByTestId("v3-quick-record")).toBeVisible();
+  // every pad's command went out, and no track was created along the way
+  expect(await loopCommands(page)).toEqual(expect.arrayContaining(
+    ["loop_setup", "loop_record", "loop_keep", "loop_again", "loop_stop", "loop_hear", "loop_play_all"]));
+  expect(await count(page, "create_track")).toBe(0);
+});
+
+test("a Record that does not roll says why in the strip and in the workspace's error bar", async ({ page }) => {
+  await bootV3(page, "mockNoInput=1");
+  await selectKeys(page);
+  await page.getByTestId("v3-quick-record-trigger").click();
+  await page.getByTestId("v3-quick-setup").click();
+  await expect(pad(page, "record")).toBeEnabled();
+
+  await pad(page, "record").click();
+  await expect(page.getByTestId("v3-quick-status")).toContainText("Not recording: The Takes lane has no usable input");
+  await expect(page.getByRole("alert").filter({ hasText: "The Takes lane has no usable input" })).toBeVisible();
+  await expect(page.getByTestId("v3-record")).not.toHaveClass(/on/);
+  await expect(pad(page, "record")).toBeEnabled();            // not stuck dark
+  await expect(pad(page, "record")).toHaveAttribute("aria-pressed", "false");
+});

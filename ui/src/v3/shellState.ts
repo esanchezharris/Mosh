@@ -47,6 +47,9 @@ interface V3ShellState {
   trainingOpen: boolean;
   /** The "Add AI tools" setup card as a dialog (AiToolsLauncher), opened from the dock. */
   aiToolsOpen: boolean;
+  /** The quick record strip above the Moshi dock (QuickRecord.tsx). View state only: not a
+   *  dialog, so opening a menu or a launcher leaves it where it is. */
+  quickRecordOpen: boolean;
   context: V3ContextMenu | null;
   dropHover: V3DropHover | null;
   setDropHover: (hover: V3DropHover | null) => void;
@@ -61,6 +64,7 @@ interface V3ShellState {
   setPhoneOpen: (open: boolean) => void;
   setTrainingOpen: (open: boolean) => void;
   setAiToolsOpen: (open: boolean) => void;
+  setQuickRecordOpen: (open: boolean) => void;
   setContext: (ctx: V3ContextMenu | null) => void;
 }
 
@@ -75,6 +79,7 @@ export const useV3 = create<V3ShellState>((set, get) => ({
   phoneOpen: false,
   trainingOpen: false,
   aiToolsOpen: false,
+  quickRecordOpen: false,
   context: null,
   dropHover: null,
   // Called on every dragover: write only when the answer changed.
@@ -94,6 +99,7 @@ export const useV3 = create<V3ShellState>((set, get) => ({
   setPhoneOpen: (phoneOpen) => set({ phoneOpen, fileOpen: false, historyOpen: false, settingsOpen: false, mpOpen: false, trainingOpen: false, context: null }),
   setTrainingOpen: (trainingOpen) => set({ trainingOpen, fileOpen: false, historyOpen: false, settingsOpen: false, mpOpen: false, phoneOpen: false, context: null }),
   setAiToolsOpen: (aiToolsOpen) => set({ aiToolsOpen, fileOpen: false, historyOpen: false, settingsOpen: false, mpOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
+  setQuickRecordOpen: (quickRecordOpen) => set({ quickRecordOpen }),
   setContext: (context) => set({ context, fileOpen: false, historyOpen: false }),
 }));
 
