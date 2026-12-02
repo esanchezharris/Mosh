@@ -21809,8 +21809,11 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
     struct WaveFrame { String trackId, key, file; int from = 0, bins = 0; double peak = 0.0, startSec = 0.0, punchInSec = 0.0; };
     std::vector<WaveFrame> waveFrames;
     int waveEvents = 0, waveEnded = 0;
+    // Every "audio_route" event too (AUD-ROUTE live, at the end).
+    int routeEvents = 0;
     ops.setEventSink ([&] (const var& e)
     {
+        if (e.getProperty ("type", var()).toString() == "audio_route") ++routeEvents;
         if (e.getProperty ("type", var()).toString() != "rec_wave") return;
         ++waveEvents;
         const auto payload = e.getProperty ("payload", var());
@@ -22811,6 +22814,55 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         // mid-recording can hang in Tracktion's modal "Recording" alert.
         if (eng.edit().getTransport().isRecording())
             cmd (ops, "set_transport", args1 ("action", "stop"));
+    }
+
+    // -- AUD-ROUTE live: the output route with a real device open ----------------------
+    // The watcher (CoreAudio listeners, MoshOps.AudioRoute.cpp) exists in a session with
+    // audio, the snapshot carries the route of the open output, and a device picked by hand
+    // becomes the intended output without anything being "put back". Last, because the
+    // pick re-opens the device. Nothing here touches a system setting: the device picked is
+    // the one already open. A real unplug stays an owner row (VERIFICATION START-speakers).
+    {
+        section ("AUD-ROUTE live: the watcher is up, the route is read, a pick becomes the intention");
+        pump (200);   // at least one timer tick
+        check (ops.outputRouteWatcherActiveForTest(), "route: the CoreAudio watcher was built for a session with audio");
+
+        const auto outputName = deviceManager.getAudioDeviceSetup().outputDeviceName;
+        auto audioNow = [&] { return ops.snapshot().getProperty ("audio", var()); };
+        const auto before = audioNow();   // bound, never a temporary
+        const auto route = before.getProperty ("outputRoute", var()).toString();
+        std::cerr << "  ..   output=\"" << outputName << "\" outputRoute=" << route << "\n";
+        check (route == "speakers" || route == "headphones" || route == "unknown",
+               "route: snapshot.audio.outputRoute is one of the three (got \"" + route + "\")");
+        if (outputName.containsIgnoreCase ("BlackHole"))
+            check (route == "unknown", "route: a virtual loopback device is \"unknown\", whatever it is called");
+
+        const auto intent = eng.sessionDir().getChildFile ("audio-output-intent.json");
+        auto restoreLines = [&]
+        {
+            int n = 0;
+            for (const auto& line : StringArray::fromLines (eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString()))
+                if (line.contains ("restoredIntended")) ++n;
+            return n;
+        };
+        check (! intent.existsAsFile() && ! before.hasProperty ("intendedOutputDevice"),
+               "route: no intended output before anything is picked by hand");
+        check (restoreLines() == 0, "route: nothing was put back during the smoke (the device was named in the environment)");
+
+        const int eventsBefore = routeEvents;
+        const auto picked = cmd (ops, "set_audio_device", args1 ("outputDevice", outputName));
+        check ((bool) picked.getProperty ("ok", false), "route: set_audio_device to the open output succeeds");
+        pump (300);
+        const auto after = audioNow();
+        check (after.getProperty ("outputDevice", var()).toString() == outputName, "route: the same output is open afterwards");
+        check (after.getProperty ("intendedOutputDevice", var()).toString() == outputName,
+               "route: the pick is the intended output in the snapshot");
+        check (JSON::parse (intent).getProperty ("outputDevice", var()).toString() == outputName,
+               "route: and in audio-output-intent.json");
+        check (after.getProperty ("outputRoute", var()).toString() == route, "route: the route did not move");
+        check (routeEvents == eventsBefore, "route: no audio_route event when neither the route nor the name moved");
+        check (restoreLines() == 0, "route: the intended output is the open one, so nothing is put back");
+        check (eng.audioReady(), "route: audio is still up");
     }
 
     // One machine-readable line for scripts/v3-acceptance/run.py.
