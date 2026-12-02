@@ -9,6 +9,7 @@ import { TRAINING_TRIGGER_ID, useV3 } from "./shellState";
 import { FileMenu } from "./FileMenu";
 import { useStartMemory } from "./startMemory";
 import { IconClick, IconCountIn, IconLoop } from "./icons";
+import { RecPill } from "./LiveTake";
 
 export function TopBar({ snapshot }: { snapshot: Snapshot }) {
   const exec = useStore((s) => s.exec);
@@ -46,6 +47,7 @@ export function TopBar({ snapshot }: { snapshot: Snapshot }) {
         <span className="time">{bbs}</span>
         <span className="bpm">{Math.round(snapshot.session.tempo ?? 120)}</span>
       </div>
+      <RecPill snapshot={snapshot} />
       <div className="row tools">
         <button type="button" className="ibtn" title="Loop" aria-label="Loop" aria-pressed={!!t.looping}
           onClick={() => void runAction("loop_toggle", { store: useStore.getState(), pickFiles, pickSaveFile })}>

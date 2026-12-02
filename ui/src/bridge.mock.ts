@@ -897,6 +897,71 @@ function clearAnalysisIfChanged(sheet: LyricSheet, before: string): void {
 function emit(type: string, payload?: unknown) {
   const ls = listeners.get("mosh_event");
   if (ls) for (const fn of ls) fn({ type, payload });
+  // Every way a recording ends publishes the transport: that is where the "rec_wave" rail
+  // says `ended` (the engine's timer does it on the tick after the transport leaves record).
+  if (type === "transport") mockRecWaveStopEdge();
+}
+
+// ── The "rec_wave" rail: the take being recorded, drawn as it grows ──────────
+// The engine reads Tracktion's recording thumbnail and sends 40 ms (min, max) bins, each
+// once (src/moshops/MoshOps.RecWave.cpp). The mock has no audio, so it invents the bins,
+// but keeps the rail's contract exactly: one take per recording lane, a `key` that changes
+// with every new take (Keep and Again restart inside one command, with no `ended` between),
+// the recording `file` that the landed clip then carries as its `sourceFile`, an announcing
+// frame before the first bin, and one `ended` when the transport leaves record.
+const MOCK_REC_SEC_PER_BIN = 0.04;
+interface MockRecTake { key: string; file: string; startSec: number; sent: number }
+const mockRecTakes = new Map<string, MockRecTake>();
+let mockRecSeq = 0;
+let mockRecRolling = false;
+
+/** The lanes a take is being recorded onto right now: the Takes lane for a loop pass,
+ *  otherwise every armed audio track (the same lanes finalizeMockRecording lands on). */
+function mockRecordingLanes(): Track[] {
+  if (!snapshot.transport.recording) return [];
+  if (mockLoop.current) {
+    const takes = loopTakesTrack();
+    return takes ? [takes] : [];
+  }
+  return snapshot.tracks.filter((track) => track.armed && !track.isInstrument);
+}
+
+function emitRecWave(): void {
+  if (!snapshot.transport.recording) return;
+  mockRecRolling = true;
+  const lanes = mockRecordingLanes();
+  const pos = snapshot.transport.position;
+  for (const id of [...mockRecTakes.keys()])
+    if (!lanes.some((lane) => lane.id === id)) mockRecTakes.delete(id);
+  const takes: Record<string, unknown>[] = [];
+  for (const lane of lanes) {
+    let take = mockRecTakes.get(lane.id);
+    const announce = !take;
+    if (!take) {
+      const n = ++mockRecSeq;
+      take = { key: String(n), file: `/mock/rec-${n}.wav`, startSec: pos, sent: 0 };
+      mockRecTakes.set(lane.id, take);
+    }
+    const complete = Math.max(0, Math.floor((pos - take.startSec) / MOCK_REC_SEC_PER_BIN + 1e-9));
+    if (complete <= take.sent && !announce) continue;
+    const bins: [number, number][] = [];
+    for (let i = take.sent; i < complete; i++) {
+      const t = take.startSec + i * MOCK_REC_SEC_PER_BIN;
+      const a = 0.12 + 0.6 * Math.abs(Math.sin(t * 5.1)) * Math.abs(Math.sin(t * 1.3 + 0.4));
+      bins.push([-a, a * 0.9]);
+    }
+    takes.push({ trackId: lane.id, key: take.key, file: take.file, startSec: take.startSec,
+      punchInSec: take.startSec, secPerBin: MOCK_REC_SEC_PER_BIN, from: take.sent, bins });
+    take.sent = Math.max(take.sent, complete);
+  }
+  if (takes.length > 0) emit("rec_wave", { takes });
+}
+
+function mockRecWaveStopEdge(): void {
+  if (snapshot.transport.recording || !mockRecRolling) return;
+  mockRecRolling = false;
+  mockRecTakes.clear();
+  emit("rec_wave", { takes: [], ended: true });
 }
 export function mockOnEvent(eventId: string, fn: Listener): () => void {
   let set = listeners.get(eventId);
@@ -1018,6 +1083,7 @@ function startPlayback() {
     emitMuteAutomation();
     emitTuner(true);
     emitPluginMeters(trackFrames.map(({ track, gain }) => ({ track, inDb: toDb(gain) })), pos);
+    emitRecWave();
   }, 1000 / 30);
 }
 
@@ -1895,6 +1961,9 @@ function finalizeMockRecording(discardRecordings: boolean): MockRecordingStop {
   // Space, a bare stop_recording -- exactly as MoshOps::cmdStopRecording does since
   // 2026-09-23. Otherwise it would land here as an anonymous take the Booth never lists.
   const boothPass = mockLoop.current !== null;
+  // Each lane's recording file, read before the stop clears the rail: the clip that lands
+  // plays that file, which is how the UI hands the live picture to it.
+  const recFiles = new Map([...mockRecTakes].map(([trackId, take]) => [trackId, take.file]));
   if (boothPass && !discardRecordings) {
     const landed = loopFinalizeCapture();
     stopPlayback();
@@ -1941,6 +2010,7 @@ function finalizeMockRecording(discardRecordings: boolean): MockRecordingStop {
       landed.push({ id: existing.id });
     } else {
       const clip = waveClip("take", Math.max(0, snapshot.transport.position - 2), 2);
+      clip.sourceFile = recFiles.get(track.id) ?? clip.sourceFile;
       clip.takes = [{ index: 0, id: nextTakeId(), description: "Take 1", isCurrent: true }];
       clip.numTakes = 1;
       clip.currentTakeIndex = 0;
@@ -2245,6 +2315,10 @@ function loopFinalizeCapture(): MockLoopClip | null {
   const takes = loopTakesTrack();
   if (!current || !takes) return null;
   const clip = loopClip(waveClip(`pass-${current.order}`, loopQnToSeconds(current.entryQn), loopQnToSeconds(4)));
+  // The pass plays the file it was recorded into; the lane's next take is a new one (a
+  // Keep / Again restart follows in the same command, with no `ended` in between).
+  const rec = mockRecTakes.get(takes.id);
+  if (rec) { clip.sourceFile = rec.file; mockRecTakes.delete(takes.id); }
   clip.moshLoopPassId = current.passId;
   clip.moshLoopOrder = current.order;
   clip.moshLoopEntryQn = current.entryQn;
@@ -2319,6 +2393,7 @@ function loopStartCapture(startQn: number): MockLoopStart {
   snapshot.transport = { ...snapshot.transport, recording: true, playing: true, position: loopQnToSeconds(startQn) };
   startPlayback();
   emit("transport", snapshot.transport);
+  emitRecWave();   // announce the take at once, as the engine's next tick does
   invalidate();
   return claim;
 }
@@ -2507,6 +2582,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         startPlayback();
         if (posArg != null) snapshot.transport = { ...snapshot.transport, position: posArg };
         emit("transport", snapshot.transport);
+        emitRecWave();
         return ok(command, snapshot.transport);
       }
       if (action === "toggle" || action === "stop" || action === "continue") {
@@ -2532,6 +2608,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         snapshot.transport = { ...t, recording: !t.recording, playing: true };
         startPlayback();
         emit("transport", snapshot.transport);
+        emitRecWave();
         return ok(command, snapshot.transport);
       }
       // direct field sets: position / loop
@@ -6766,6 +6843,7 @@ export function __resetMockForTests(): void {
   cmdLog.length = 0;
   mockLoop = freshLoopModel();
   mockLoopActionSeq = 0;
+  mockRecTakes.clear(); mockRecSeq = 0; mockRecRolling = false;
   mockPendingMonitor.clear();   // 2026-09-24 finding c — stale against a session now gone
   mockRemoteReset();
   mockClipTempo.clear();

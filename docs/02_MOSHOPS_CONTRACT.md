@@ -400,6 +400,15 @@ sound (absent when every note it covers reaches a narrower one); `durationSec`,
 
 - `snapshot_invalidated` — structural change; the UI refetches the snapshot. This is the documented "resync" choice (`02 // VERIFY`: snapshot_invalidated vs precise inverse-deltas). Undo/redo and reload use it. Stage 2 may refine hot paths to precise deltas.
 - `transport` — `{playing, recording, position, looping, loopStart, loopEnd}`. Pushed on every `set_transport` AND **decimated to 30 Hz** by a backend timer while playing (telemetry never per-block). Drives the animated playhead without polling.
+- `rec_wave` — `{takes: [{trackId, key, file, startSec, punchInSec, secPerBin, from, bins: [[min,max],…]}], ended?}`,
+  the take being recorded, as it grows (`MoshOps::recWaveFrame`, public so `--selftest` asserts it
+  is silent while nothing records). Volatile telemetry: never in the snapshot or the JSONL log.
+  Emitted from the 30 Hz timer only while the transport records: each lane's new 40 ms (min, max)
+  bins, each bin once (`from` is the index of the first), plus an announcing frame with no bins
+  when a take starts. `key` changes with every new take on a lane (Keep / Again restart inside one
+  command, with no `ended` between); `file` is the recording file, which is the landed clip's
+  `sourceFile`. One `{takes: [], ended: true}` when the transport leaves record. Details and the
+  engine facts behind it: `docs/ENGINE_API_NOTES.md`.
 - `plugin_meters` — `{plugins: [{trackId, index, itemId, type, seq, …fields}]}`, the 30 Hz live meters of
   the native plugins that publish them (`MoshOps::pluginMeters`, public so `--selftest` asserts it).
   Volatile telemetry: never in the snapshot. An entry appears only for a TRACK plugin that is

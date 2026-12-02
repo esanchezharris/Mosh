@@ -618,6 +618,11 @@ void MoshOps::timerCallback()
         hadPluginMeters = any;
     }
 
+    // The take being recorded, drawn as it grows: the "rec_wave" rail (MoshOps.RecWave.cpp).
+    // Void -- so nothing is emitted -- whenever nothing records.
+    if (auto frame = recWaveFrame(); ! frame.isVoid())
+        emit ("rec_wave", frame);
+
     // Master spectral feed (Moshi reactivity). Only live with a real playback context
     // (an audio device) — headless / --selftest has none, so the tap is NEVER inserted
     // and the edit state is untouched. One zero on the play→stop edge so Moshi settles.

@@ -373,6 +373,65 @@ full; the audible proof is `scripts/verify-hardware/verify.py::check_mute_automa
 
 No engine patch was needed or taken for this.
 
+## Live recording waveform (the `rec_wave` event) — RESOLVED, engine ALREADY builds it
+
+**The need:** show the take while it is being recorded (owner, 2026-11: "I see nothing at
+all to let me know I'm recording"). No new audio-thread code was written for this.
+
+**What the engine does** (verified in source, tracktion `develop` as pinned):
+
+- `WaveInputDevice` creates a `RecordingThumbnailManager::Thumbnail` for every recording
+  file when `UIBehaviour::shouldGenerateLiveWaveformsWhenRecording()` is true
+  (`playback/devices/tracktion_WaveInputDevice.cpp`, in `prepareToRecord`; the default is
+  true and Mosh uses the stock `te::UIBehaviour`). It is created when the take is PREPARED,
+  so it already exists during a count-in.
+- Blocks reach it from Tracktion's own recording thread (`thumbnail->addBlock`), not from
+  the audio callback. `Thumbnail::thumb` is a `juce::AudioThumbnail` at 1024 source samples
+  per thumbnail sample; `getTotalLength()` and `getApproximateMinMax()` take its lock, so
+  reading it on the message thread is safe.
+- `engine.getRecordingThumbnailManager().getThumbnailFor (file)` **creates a thumbnail on a
+  miss** (`playback/tracktion_RecordingThumbnailManager.h`). Only ask for a file that
+  `InputDeviceInstance::isRecording (targetID)` says is being recorded, where the file is
+  `getRecordingFile (targetID)`; never while nothing records.
+- The file starts at the PUNCH-IN. With a count-in the transport rolls from the pre-roll
+  start, but `recordingBlockRange` begins at `transport.getTimeWhenStarted()`, so the
+  count-in is not in the file and `Thumbnail::punchInTime` equals the punch-in. (The plan
+  for this feature assumed bin 0 was the pre-roll start; it is not.)
+- The landed clip's source file IS the recording file: the live smoke asserts the
+  snapshot's `sourceFile` equals `getRecordingFile`'s path, for a take left on Takes and
+  for one Keep moved to the Lead.
+
+**What Mosh does with it** (`src/moshops/MoshOps.RecWave.cpp`, cursor arithmetic in
+`src/moshops/RecWave.h`): `MoshOps::recWaveFrame()` runs from the 30 Hz `timerCallback`
+and, while the transport records, reads each recording lane's thumbnail in fixed 40 ms
+bins (min/max across channels), sending each COMPLETE bin exactly once:
+
+```
+rec_wave  { takes: [{ trackId, key, file, startSec, punchInSec, secPerBin: 0.04, from, bins: [[min,max],…] }],
+            ended?: true }
+```
+
+- **Volatile**, like `levels` and `tuner`: never in the snapshot, never in the JSONL log,
+  not a command, not undoable.
+- `key` changes whenever a lane starts a new take. `loop_keep` / `loop_again` finalize one
+  take and start the next inside ONE command, so the timer never sees the transport
+  stopped and there is no `ended` between them: the key is the only signal.
+- `file` is the full path of the recording file, so the UI can hand the live picture to
+  the clip that lands (`ui/src/store/events.ts` `adoptLiveTakes`), on whichever track it
+  lands.
+- The first frame of a take is sent even with no bins (it announces `key`, `startSec` and
+  `punchInSec`; during a count-in that is how the UI knows to say COUNT IN).
+- One `{takes: [], ended: true}` on the tick after the transport leaves record.
+- At most 250 bins (10 s) per lane per frame; a stalled message thread catches up over the
+  next ticks.
+- 8-bit resolution: `juce::AudioThumbnail` stores min/max as `int8`, so a bin is a multiple
+  of 1/128. Enough for a picture; never use it as a level.
+
+**Verification:** Catch2 `[rec-wave]` (cursor); `--selftest` section
+`REC-WAVE: rec_wave is silent when not recording`; `Mosh --v3-booth-smoke` section
+`REC-WAVE live` on a loopback input (real non-zero bins, each once, a new key on Keep, one
+`ended`, file = landed `sourceFile`), which the gate does not run. Seeing it is the owner's.
+
 ## Still to verify at their stages
 
 - **Takes / CompManager / WaveCompManager** external-take injection — Stage 5. If opaque → new-clip-on-neural-lane fallback (already a user-selectable mode, 05 §3.1).

@@ -330,6 +330,7 @@ if (MOSH_BUILD_APP)
         src/moshops/MoshOps.Live.cpp
         src/moshops/MoshOps.Record.cpp
         src/moshops/MoshOps.Loop.cpp
+        src/moshops/MoshOps.RecWave.cpp
         src/moshops/MoshOps.Clips.cpp
         src/moshops/MoshOps.Tracks.cpp
         src/moshops/MoshOps.TempoProject.cpp

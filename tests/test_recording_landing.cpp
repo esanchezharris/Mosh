@@ -2,6 +2,7 @@
 
 #include "moshops/LoopRecordTarget.h"
 #include "moshops/RecordingLanding.h"
+#include "moshops/RecWave.h"
 
 TEST_CASE ("recording landing reports new clips", "[recording]")
 {
@@ -385,4 +386,99 @@ TEST_CASE ("track input: refused while recording, and the not-applied reasons", 
     REQUIRE (trackInputNotAppliedReason (true, false, false) == "that input is not connected");
     REQUIRE (trackInputNotAppliedReason (true, true, false)  == "that input is switched off");
     REQUIRE (trackInputNotAppliedReason (true, true, true)   == "that input is not open yet");
+}
+
+// ── The "rec_wave" rail's cursor (src/moshops/RecWave.h) ──
+
+TEST_CASE ("rec_wave announces a take before its first bin exists, then stays quiet until one does", "[rec-wave]")
+{
+    using namespace mosh::recording;
+    RecWaveCursor cursor;
+    int nextKey = 0;
+    followRecWaveTake (cursor, "/takes/a.wav", 0.0, nextKey);
+    REQUIRE (cursor.key == 1);
+
+    auto first = stepRecWave (cursor, 0.0);
+    REQUIRE (first.send);                 // the UI learns the key and the start
+    REQUIRE (first.count == 0);
+    REQUIRE (first.from == 0);
+
+    auto idle = stepRecWave (cursor, 0.039);   // not one whole bin yet
+    REQUIRE_FALSE (idle.send);
+    REQUIRE (idle.count == 0);
+}
+
+TEST_CASE ("rec_wave sends every complete bin exactly once and in order", "[rec-wave]")
+{
+    using namespace mosh::recording;
+    RecWaveCursor cursor;
+    int nextKey = 0;
+    followRecWaveTake (cursor, "/takes/a.wav", 0.0, nextKey);
+
+    auto a = stepRecWave (cursor, 0.10);       // 2 whole bins (0.00-0.08), 20 ms left over
+    REQUIRE (a.send);
+    REQUIRE (a.from == 0);
+    REQUIRE (a.count == 2);
+
+    followRecWaveTake (cursor, "/takes/a.wav", 0.10, nextKey);
+    REQUIRE (cursor.key == 1);                 // the same take: no new key
+    auto none = stepRecWave (cursor, 0.10);
+    REQUIRE_FALSE (none.send);
+
+    auto b = stepRecWave (cursor, 0.25);       // 6 whole bins so far
+    REQUIRE (b.send);
+    REQUIRE (b.from == 2);                     // continues where the last frame stopped
+    REQUIRE (b.count == 4);
+    REQUIRE (cursor.nextBin == 6);
+
+    auto exact = stepRecWave (cursor, 0.28);   // exactly 7 bins: the boundary counts
+    REQUIRE (exact.count == 1);
+}
+
+TEST_CASE ("rec_wave caps one frame and catches up on the next", "[rec-wave]")
+{
+    using namespace mosh::recording;
+    RecWaveCursor cursor;
+    int nextKey = 0;
+    followRecWaveTake (cursor, "/takes/a.wav", 0.0, nextKey);
+
+    auto big = stepRecWave (cursor, 30.0);     // 750 bins behind
+    REQUIRE (big.count == kRecWaveMaxBinsPerTick);
+    REQUIRE (big.from == 0);
+    auto next = stepRecWave (cursor, 30.0);
+    REQUIRE (next.from == kRecWaveMaxBinsPerTick);
+    REQUIRE (next.count == kRecWaveMaxBinsPerTick);
+    auto last = stepRecWave (cursor, 30.0);
+    REQUIRE (last.from + last.count == 750);
+    REQUIRE_FALSE (stepRecWave (cursor, 30.0).send);
+}
+
+TEST_CASE ("rec_wave gives a new take a new key and starts it at bin 0", "[rec-wave]")
+{
+    using namespace mosh::recording;
+    RecWaveCursor cursor;
+    int nextKey = 0;
+    followRecWaveTake (cursor, "/takes/a.wav", 0.0, nextKey);
+    stepRecWave (cursor, 1.0);
+    REQUIRE (cursor.nextBin == 25);
+
+    // Keep / Again: the lane rolls again on a new file inside one command.
+    followRecWaveTake (cursor, "/takes/b.wav", 0.0, nextKey);
+    REQUIRE (cursor.key == 2);
+    REQUIRE (cursor.nextBin == 0);
+    auto first = stepRecWave (cursor, 0.05);
+    REQUIRE (first.send);
+    REQUIRE (first.from == 0);
+    REQUIRE (first.count == 1);
+
+    // A discarded take whose file name is reused: less audio than was already sent.
+    stepRecWave (cursor, 2.0);
+    followRecWaveTake (cursor, "/takes/b.wav", 0.1, nextKey);
+    REQUIRE (cursor.key == 3);
+    REQUIRE (cursor.nextBin == 0);
+
+    // Keys are never shared between lanes: both draw from the one counter.
+    RecWaveCursor other;
+    followRecWaveTake (other, "/takes/c.wav", 0.0, nextKey);
+    REQUIRE (other.key == 4);
 }

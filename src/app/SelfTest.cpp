@@ -21804,6 +21804,39 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
             else Thread::sleep (20);
         }
     };
+    // Every "rec_wave" frame the 30 Hz timer emits during this smoke (REC-WAVE live below).
+    // The sink is detached on every way out: it captures these locals.
+    struct WaveFrame { String trackId, key, file; int from = 0, bins = 0; double peak = 0.0, startSec = 0.0, punchInSec = 0.0; };
+    std::vector<WaveFrame> waveFrames;
+    int waveEvents = 0, waveEnded = 0;
+    ops.setEventSink ([&] (const var& e)
+    {
+        if (e.getProperty ("type", var()).toString() != "rec_wave") return;
+        ++waveEvents;
+        const auto payload = e.getProperty ("payload", var());
+        if ((bool) payload.getProperty ("ended", false)) ++waveEnded;
+        const auto takesVar = payload.getProperty ("takes", var());   // bound, never a temporary
+        if (auto* takes = takesVar.getArray())
+            for (auto& t : *takes)
+            {
+                WaveFrame f;
+                f.trackId = t.getProperty ("trackId", var()).toString();
+                f.key = t.getProperty ("key", var()).toString();
+                f.file = t.getProperty ("file", var()).toString();
+                f.from = (int) t.getProperty ("from", -1);
+                f.startSec = (double) t.getProperty ("startSec", -1.0);
+                f.punchInSec = (double) t.getProperty ("punchInSec", -1.0);
+                const auto binsVar = t.getProperty ("bins", var());
+                if (auto* bins = binsVar.getArray())
+                {
+                    f.bins = bins->size();
+                    for (auto& b : *bins)
+                        f.peak = jmax (f.peak, std::abs ((double) b[0]), std::abs ((double) b[1]));
+                }
+                waveFrames.push_back (f);
+            }
+    });
+    struct SinkGuard { MoshOps& o; ~SinkGuard() { o.setEventSink ({}); } } sinkGuard { ops };
     // What the Booth renders: snapshot.loop. NEVER loop_state in this smoke (see above).
     auto boothLoop = [&] { return ops.snapshot().getProperty ("loop", var()); };
     auto partsOf = [] (const var& loop) -> Array<var>
@@ -22571,12 +22604,27 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         check (ok (cmd (ops, "loop_home")), "count-in: the listening start is bar 1");
         check (ok (cmd (ops, "set_count_in", args1 ("bars", 1))), "count-in: one bar");
         const int partsBefore = partsOf (boothLoop()).size();
+        pump (200);
+        waveFrames.clear();
         auto rec = cmd (ops, "loop_record");
         check (ok (rec) && (bool) rec["data"].getProperty ("applied", false), "count-in: Put Me In applied");
         const auto passId = rec["data"].getProperty ("currentId", var()).toString();
         pump (600);   // a bar is 2 s: well inside the pre-roll
         check (boothLoop().getProperty ("phase", var()).toString() == "count_in",
                "count-in: the Booth shows phase count_in (got " + boothLoop().getProperty ("phase", var()).toString() + ")");
+        // The rail announces the take during the count-in, with no audio yet: that frame's
+        // punchInSec, ahead of the playhead, is how the UI knows to say COUNT IN.
+        {
+            int countInBins = 0; bool announced = false; double punchIn = -1.0;
+            for (auto& f : waveFrames)
+                if (f.trackId == takesId) { announced = true; countInBins += f.bins; punchIn = f.punchInSec; }
+            const double pos = eng.edit().getTransport().getPosition().inSeconds();
+            check (announced, "count-in: rec_wave announced the take before the downbeat");
+            check (countInBins == 0, "count-in: no bins during the count-in, the file starts at the punch-in (" + String (countInBins) + ")");
+            check (announced && std::abs (punchIn) < 0.1 && pos < punchIn,
+                   "count-in: the frame's punchInSec is bar 1 and the playhead is still before it (punchInSec "
+                       + String (punchIn, 3) + ", position " + String (pos, 3) + ")");
+        }
 
         for (const char* name : { "loop_keep", "loop_again" })
         {
@@ -22601,6 +22649,98 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         check (ok (cmd (ops, "loop_stop")), "count-in: Stop pad ok");
         pump (300);
         check (ok (cmd (ops, "set_count_in", args1 ("bars", 0))), "count-in: off again for the cases below");
+    }
+
+    // -- REC-WAVE, live. The owner: "we should be able to see/preview the waveform of our
+    //    audio as we're recording, right now I see nothing at all to let me know I'm
+    //    recording". The "rec_wave" rail (MoshOps.RecWave.cpp) reads Tracktion's own
+    //    recording thumbnail from the 30 Hz timer. Proven here on a real input: real bins
+    //    arrive while the take rolls, each exactly once; Keep (finalize and restart in one
+    //    command, so no `ended`) shows up as a NEW key; the frame's file is the landed
+    //    clip's sourceFile, which is how the UI hands the picture over; one `ended` on stop;
+    //    and nothing at all while stopped. --
+    section ("REC-WAVE live: the take is drawn while it records");
+    {
+        auto framesFor = [&] (const String& key)
+        {
+            std::vector<WaveFrame> out;
+            for (auto& f : waveFrames) if (f.key == key) out.push_back (f);
+            return out;
+        };
+        check (waveEvents > 0, "rec-wave: the passes above already put frames on the rail (" + String (waveEvents) + " events)");
+        check (ok (cmd (ops, "loop_home")), "rec-wave: the listening start is bar 1 (the guide is under the take)");
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 0))), "rec-wave: count-in off");
+        pump (300);
+        waveFrames.clear(); waveEvents = 0; waveEnded = 0;
+        pump (500);
+        check (waveEvents == 0, "rec-wave: silent while nothing records (" + String (waveEvents) + " events in 500 ms)");
+
+        auto rec = cmd (ops, "loop_record");
+        check (ok (rec) && (bool) rec["data"].getProperty ("applied", false), "rec-wave: Put Me In applied");
+        const auto passA = rec["data"].getProperty ("currentId", var()).toString();
+        pump (1600);   // the guide's first tone is at 0.5-1.0 s
+        check (! waveFrames.empty(), "rec-wave: frames arrived while the take rolls");
+        const auto keyA = waveFrames.empty() ? String() : waveFrames.front().key;
+        const auto fileA = waveFrames.empty() ? String() : waveFrames.front().file;
+        bool oneLane = true, oneKey = true, contiguous = true;
+        int binsA = 0; double peakA = 0.0;
+        for (auto& f : waveFrames)
+        {
+            oneLane = oneLane && f.trackId == takesId;
+            oneKey = oneKey && f.key == keyA && f.file == fileA;
+            contiguous = contiguous && f.from == binsA;
+            binsA += f.bins;
+            peakA = jmax (peakA, f.peak);
+        }
+        check (keyA.isNotEmpty() && File::isAbsolutePath (fileA), "rec-wave: a frame names its take (key) and its recording file (" + fileA + ")");
+        check (oneLane, "rec-wave: only the Takes lane is on the rail");
+        check (oneKey, "rec-wave: one take is one key and one file");
+        check (contiguous, "rec-wave: every bin is sent once, in order (each frame starts where the last ended)");
+        check (binsA >= 20 && binsA <= 45, "rec-wave: about 1.6 s of 40 ms bins arrived (" + String (binsA) + ")");
+        check (peakA > 0.05, "rec-wave: the bins are the real input, not zeros (peak " + String (peakA, 3) + ")");
+        if (! waveFrames.empty())
+        {
+            check (std::abs (waveFrames.front().startSec) < 0.1 && std::abs (waveFrames.front().punchInSec) < 0.1,
+                   "rec-wave: bin 0 is the punch-in at bar 1 (startSec " + String (waveFrames.front().startSec, 3)
+                       + ", punchInSec " + String (waveFrames.front().punchInSec, 3) + ")");
+            check (File (fileA).existsAsFile(), "rec-wave: the named file is the one being written");
+        }
+        check (waveEnded == 0, "rec-wave: no `ended` while the take rolls");
+
+        // Keep: finalize and restart inside one command. The timer never sees a stop.
+        auto keep = cmd (ops, "loop_keep", args1 ("targetId", passA));
+        check (ok (keep) && (bool) keep["data"].getProperty ("restarted", false), "rec-wave: Keep restarted recording");
+        pump (1000);
+        String keyB, fileB;
+        for (auto& f : waveFrames)
+            if (f.key != keyA) { keyB = f.key; fileB = f.file; break; }
+        check (keyB.isNotEmpty(), "rec-wave: the take after Keep has a NEW key (how the UI knows the first one ended)");
+        check (fileB.isNotEmpty() && fileB != fileA, "rec-wave: and a new file");
+        const auto framesB = framesFor (keyB);
+        check (! framesB.empty() && framesB.front().from == 0, "rec-wave: the new take starts again at bin 0");
+        check (waveEnded == 0, "rec-wave: Keep sent no `ended` (the hand-off is by key change)");
+        bool keptHasFileA = false;
+        for (auto& p : partsOf (boothLoop()))
+            if (p.getProperty ("id", var()).toString() == passA)
+            {
+                const auto clip = clipById (p.getProperty ("clipId", var()).toString());
+                keptHasFileA = p.getProperty ("trackId", var()).toString() == vocalId
+                               && clip.getProperty ("sourceFile", var()).toString() == fileA;   // the same STRING: the UI matches by it
+            }
+        check (keptHasFileA, "rec-wave: the kept clip, now on the Lead, has the first take's file as its sourceFile");
+
+        const auto passB = boothLoop().getProperty ("currentId", var()).toString();
+        check (ok (cmd (ops, "loop_stop")), "rec-wave: Stop pad ok");
+        pump (400);
+        check (waveEnded == 1, "rec-wave: exactly one `ended` after the stop (got " + String (waveEnded) + ")");
+        bool landedHasFileB = false;
+        for (auto& p : partsOf (boothLoop()))
+            if (p.getProperty ("id", var()).toString() == passB)
+                landedHasFileB = clipById (p.getProperty ("clipId", var()).toString()).getProperty ("sourceFile", var()).toString() == fileB;
+        check (passB.isNotEmpty() && landedHasFileB, "rec-wave: the take that landed on stop has the second take's file as its sourceFile");
+        const int eventsAtStop = waveEvents;
+        pump (500);
+        check (waveEvents == eventsAtStop, "rec-wave: silent again after `ended`");
     }
 
     // -- The Stop pad is the panic button: it ends ANY recording, not only a pass the loop

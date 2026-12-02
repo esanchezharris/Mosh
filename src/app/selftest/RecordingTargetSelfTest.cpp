@@ -335,11 +335,53 @@ void runInPair (MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
     check (! (bool) ops.snapshot().getProperty ("transport", var()).getProperty ("recording", true),
            "nothing is recording here: the refusal while recording is proven by --v3-booth-smoke and Catch2 [input-pair]");
 }
+
+/** The "rec_wave" rail (MoshOps.RecWave.cpp) while nothing records. recWaveFrame() is the
+    function the 30 Hz timer calls and emits from, so a void answer here IS a silent rail.
+    Headless nothing can roll, so the frames themselves -- real bins from a real input, a new
+    key on Keep, one `ended` on stop, the file matching the landed clip -- are proven by
+    `Mosh --v3-booth-smoke`, and the cursor arithmetic by Catch2 [rec-wave]. */
+void runRecWaveSilent (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
+{
+    const auto& section = callbacks.section;
+    const auto& check = callbacks.check;
+
+    section ("REC-WAVE: rec_wave is silent when not recording");
+
+    const auto made = command (ops, "new_project", object ({ { "template", "vocal" } }));
+    const auto takes = dataOf (made).getProperty ("takesTrackId", var()).toString();
+    check (ok (made) && takes.isNotEmpty(), "a fresh recording template" + why (made));
+
+    auto& transport = eng.edit().getTransport();
+    check (! transport.isRecording(), "the transport is not recording");
+    bool silent = true;
+    for (int i = 0; i < 5; ++i)
+        silent = silent && ops.recWaveFrame().isVoid();
+    check (silent, "five ticks with nothing recording: no rec_wave frame, not even an empty one");
+
+    // An armed lane is still not a recording lane.
+    check (ok (command (ops, "arm_track", object ({ { "trackId", takes }, { "armed", true } }))), "arm the Takes lane");
+    check (ops.recWaveFrame().isVoid(), "an armed lane that is not recording sends nothing");
+
+    // A start that does not roll (headless: no input) must not start the rail either, and
+    // must not leave it owing an `ended` frame for a take that never existed.
+    const auto rec = command (ops, "loop_record");
+    check (ok (rec) && ! (bool) dataOf (rec).getProperty ("applied", true),
+           "headless loop_record does not roll" + why (rec));
+    check (! transport.isRecording(), "still not recording after the refused start");
+    check (ops.recWaveFrame().isVoid(), "a start that did not roll sends nothing");
+    check (ops.recWaveFrame().isVoid(), "and owes no `ended` frame afterwards");
+
+    // Playback is not recording.
+    check (ok (command (ops, "set_transport", object ({ { "action", "stop" } }))), "transport stop");
+    check (ops.recWaveFrame().isVoid(), "silent after a plain stop");
+}
 } // namespace
 
 void runRecordingTargetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
 {
     runKeepOwner (eng, ops, callbacks);
     runInPair (ops, callbacks);
+    runRecWaveSilent (eng, ops, callbacks);
 }
 } // namespace mosh

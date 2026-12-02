@@ -24,7 +24,7 @@ import { HISTORY_MOVES, movesUndoHead, noteUndoHeadMove, undoHeadMark } from "./
 // Per-rail "mosh_event" handler bodies (verbatim motion from init(); the dispatch
 // order + conditions stay in init() below, which is load-bearing).
 import {
-  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onSpectrum, onPluginScanProgress,
+  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onRecWave, adoptLiveTakes, onSpectrum, onPluginScanProgress,
   onTranscribeStatus, onBuildLyricsStatus, onSkeletonStatus, onSketchStatus,
   onLayerRenderProgress, onLayerStatus, onMpState,
   onPeerSelection, onPeerPresence, onMpCommitDone,
@@ -450,6 +450,10 @@ async function refreshSnapshot(
       for (const id of stale) delete qaByClip[id];
       return { qaByClip };
     });
+    // A take that was just recorded hands its live picture to its clip (store/events.ts),
+    // so the clip is never blank while the real peaks are fetched just below.
+    const adopted = adoptLiveTakes(snap, get());
+    if (adopted) set(adopted);
     for (const t of snap.tracks) for (const c of t.clips) get().ensurePeaks(c.id);
     return true;
   } catch (e) {
@@ -643,6 +647,8 @@ export const useStore = create<State>((set, get, api) => ({
             masterSelected: false,
             expandedTracks: new Set<string>(),
             timeRange: null,
+            recWave: {},          // a take's picture belongs to the project it was sung into
+            recWaveDone: [],
           }));
         }
         onSnapshotInvalidated(ev, set, get);
@@ -656,6 +662,8 @@ export const useStore = create<State>((set, get, api) => ({
         onTuner(ev, set);
       } else if (ev.type === "plugin_meters") {
         onPluginMeters(ev, set);
+      } else if (ev.type === "rec_wave") {
+        onRecWave(ev, set);
       } else if (ev.type === "spectrum") {
         onSpectrum(ev, set);
       } else if (ev.type === "plugin_scan_progress") {

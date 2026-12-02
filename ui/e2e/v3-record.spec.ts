@@ -229,3 +229,160 @@ test("Record with a paired Lead selected and nothing armed arms the Takes lane, 
   await expect.poll(state).toEqual({ armed: [takesId], leadClips: before.leadClips, takesClips: before.takesClips + 1 });
 });
 
+
+// PR2 decision 7. The owner: "we should be able to see/preview the waveform of our audio as
+// we're recording, right now I see nothing at all to let me know I'm recording." The take
+// is drawn while it grows (the "rec_wave" event), the lane's header and a TopBar pill say
+// REC, and when the take lands its picture is handed to the clip. WHAT THIS PINS IS THE UI
+// against the mock's rail; real bins from a real input are `Mosh --v3-booth-smoke`.
+type LiveWindow = Window & { __moshStore: { getState: () => {
+  exec: (c: string, a?: Record<string, unknown>) => Promise<{ ok: boolean; data?: Record<string, unknown> }>;
+  refresh: () => Promise<void>;
+  snapshot?: { tracks: { id: string; armed?: boolean; clips: { id: string; sourceFile?: string }[] }[] };
+  recWave: Record<string, { key: string; file: string; bins: unknown[] }>;
+  recWaveDone: { file: string }[];
+  peaks: Record<string, unknown[]>;
+} } };
+
+/** Keys becomes a Lead with its Takes lane; returns both ids. */
+async function pairKeys(page: import("@playwright/test").Page): Promise<{ leadId: string; takesId: string }> {
+  await page.getByLabel("Count-in").selectOption("0");
+  const keys = page.locator('[data-testid="v3-track"]').filter({ hasText: "Keys" }).first();
+  await keys.getByRole("button", { name: /^Select track/ }).click();
+  const leadId = (await keys.getAttribute("data-track-id"))!;
+  const takesId = await page.evaluate(async (id) => {
+    const store = (window as unknown as LiveWindow).__moshStore.getState();
+    const setup = await store.exec("loop_setup", { trackId: id });
+    await store.refresh();
+    return String(setup.data?.takesTrackId ?? "");
+  }, leadId);
+  expect(takesId).not.toBe("");
+  return { leadId, takesId };
+}
+
+test("recording shows the take growing on its lane, a REC pill and a REC header, and the landed clip takes over", async ({ page }) => {
+  await bootV3(page);
+  const { leadId, takesId } = await pairKeys(page);
+  const row = (id: string) => page.locator(`[data-testid="v3-track"][data-track-id="${id}"]`);
+  const liveTake = page.getByTestId("v3-live-take");
+  const pill = page.getByTestId("v3-rec-pill");
+
+  // Nothing says "recording" before Record.
+  await expect(liveTake).toHaveCount(0);
+  await expect(pill).toHaveCount(0);
+  await expect(page.getByTestId("v3-track-rec")).toHaveCount(0);
+  const clipsBefore = await row(takesId).getByTestId("v3-clip").count();
+
+  const record = page.getByTestId("v3-record");
+  await record.click();
+  await expect(record).toHaveClass(/on/);
+
+  // The take: on the Takes lane only, drawn live, with real bins, and growing.
+  await expect(liveTake).toHaveCount(1);
+  const take = row(takesId).getByTestId("v3-live-take");
+  await expect(take).toHaveAttribute("data-live", "true");
+  await expect.poll(async () => Number(await take.getAttribute("data-bins"))).toBeGreaterThan(5);
+  await expect(take.getByTestId("v3-silhouette")).toHaveAttribute("data-live", "true");
+  const binsThen = Number(await take.getAttribute("data-bins"));
+  const widthThen = (await take.boundingBox())!.width;
+  await expect.poll(async () => Number(await take.getAttribute("data-bins"))).toBeGreaterThan(binsThen + 10);
+  await expect.poll(async () => (await take.boundingBox())!.width).toBeGreaterThan(widthThen + 10);
+
+  // The indicator: the pill names the lane, the lane's header carries REC, the Lead's does not.
+  await expect(pill).toHaveText(/^REC \d:\d\d · Keys · Takes$/);
+  await expect(row(takesId)).toHaveClass(/\brecording\b/);
+  await expect(row(takesId).getByTestId("v3-track-rec")).toHaveText("REC");
+  await expect(row(leadId)).not.toHaveClass(/\brecording\b/);
+  await expect(row(leadId).getByTestId("v3-track-rec")).toHaveCount(0);
+  // Clips that were already there keep their own colour: only the growing take is live.
+  await expect(page.locator('[data-testid="v3-clip"] [data-live]')).toHaveCount(0);
+  await expect(page.getByTestId("v3-clip").first()).toBeVisible();          // anti-vacuity: clips exist
+
+  const liveFile = await page.evaluate((id) => (window as unknown as LiveWindow).__moshStore.getState().recWave[id]?.file ?? "", takesId);
+  expect(liveFile).not.toBe("");
+
+  await record.click();                                                     // stop: the take lands
+  await expect(record).not.toHaveClass(/on/);
+  // Hand-off: the live take is gone and exactly one clip took its place, playing its file.
+  await expect(liveTake).toHaveCount(0);
+  await expect(pill).toHaveCount(0);
+  await expect(page.getByTestId("v3-track-rec")).toHaveCount(0);
+  await expect(row(takesId).getByTestId("v3-clip")).toHaveCount(clipsBefore + 1);
+  await expect.poll(() => page.evaluate(([id, file]) => {
+    const s = (window as unknown as LiveWindow).__moshStore.getState();
+    const landed = (s.snapshot?.tracks.find((t) => t.id === id)?.clips ?? []).filter((c) => c.sourceFile === file);
+    return { landed: landed.length, drawn: landed.every((c) => (s.peaks[c.id]?.length ?? 0) > 0),
+      stillLive: Object.keys(s.recWave).length, waiting: s.recWaveDone.length };
+  }, [takesId, liveFile])).toEqual({ landed: 1, drawn: true, stillLive: 0, waiting: 0 });
+});
+
+test("Keep and Again each land the take and keep showing a live one", async ({ page }) => {
+  await bootV3(page);
+  const { leadId, takesId } = await pairKeys(page);
+  const row = (id: string) => page.locator(`[data-testid="v3-track"][data-track-id="${id}"]`);
+  const take = row(takesId).getByTestId("v3-live-take");
+  const pill = page.getByTestId("v3-rec-pill");
+  const loop = (command: string, args: Record<string, unknown> = {}) => page.evaluate(async ([c, a]) => {
+    const store = (window as unknown as LiveWindow).__moshStore.getState();
+    const r = await store.exec(c as string, a as Record<string, unknown>);
+    return { ok: r.ok, currentId: String(r.data?.currentId ?? ""), restarted: r.data?.restarted === true };
+  }, [command, args] as const);
+  const leadClips = await row(leadId).getByTestId("v3-clip").count();
+  const takesClips = await row(takesId).getByTestId("v3-clip").count();
+
+  const first = await loop("loop_record");
+  expect(first.currentId).not.toBe("");
+  await expect(take).toHaveCount(1);
+  await expect.poll(async () => Number(await take.getAttribute("data-bins"))).toBeGreaterThan(5);
+  const keyA = await take.getAttribute("data-key");
+  expect(keyA).toBeTruthy();
+  await expect(pill).toHaveText(/^REC \d:\d\d · Keys · Takes$/);
+
+  // Keep: the take lands on the Lead, and a NEW take is already growing on Takes.
+  const kept = await loop("loop_keep", { targetId: first.currentId });
+  expect(kept).toMatchObject({ ok: true, restarted: true });
+  await expect(row(leadId).getByTestId("v3-clip")).toHaveCount(leadClips + 1);
+  await expect(row(takesId).getByTestId("v3-clip")).toHaveCount(takesClips);
+  await expect(take).toHaveCount(1);
+  await expect(take).not.toHaveAttribute("data-key", keyA!);
+  await expect.poll(async () => Number(await take.getAttribute("data-bins"))).toBeGreaterThan(5);
+  const keyB = await take.getAttribute("data-key");
+  await expect(pill).toBeVisible();
+  await expect(page.getByTestId("v3-live-take")).toHaveCount(1);            // one live take, not two
+
+  // Again: that take stays on Takes as a redo, and a third one is growing.
+  const again = await loop("loop_again", { targetId: kept.currentId });
+  expect(again).toMatchObject({ ok: true, restarted: true });
+  await expect(row(takesId).getByTestId("v3-clip")).toHaveCount(takesClips + 1);
+  await expect(row(leadId).getByTestId("v3-clip")).toHaveCount(leadClips + 1);
+  await expect(take).toHaveCount(1);
+  await expect(take).not.toHaveAttribute("data-key", keyB!);
+  await expect(take).not.toHaveAttribute("data-key", keyA!);
+  await expect.poll(async () => Number(await take.getAttribute("data-bins"))).toBeGreaterThan(5);
+  await expect(page.getByTestId("v3-record")).toHaveClass(/on/);
+
+  // Each finished take was handed to its clip: nothing is left waiting for one.
+  await expect.poll(() => page.evaluate(() => (window as unknown as LiveWindow).__moshStore.getState().recWaveDone.length)).toBe(0);
+
+  await loop("loop_stop");
+  await expect(take).toHaveCount(0);
+  await expect(pill).toHaveCount(0);
+  await expect(row(takesId).getByTestId("v3-clip")).toHaveCount(takesClips + 2);
+  await expect.poll(() => page.evaluate(() => {
+    const s = (window as unknown as LiveWindow).__moshStore.getState();
+    return { live: Object.keys(s.recWave).length, waiting: s.recWaveDone.length };
+  })).toEqual({ live: 0, waiting: 0 });
+});
+
+test("the REC dot holds still under reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await bootV3(page);
+  await pairKeys(page);
+  await page.getByTestId("v3-record").click();
+  const dot = page.getByTestId("v3-rec-pill").locator(".rec-dot");
+  await expect(dot).toBeVisible();
+  expect(await dot.evaluate((el) => getComputedStyle(el).animationName)).toBe("none");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  expect(await dot.evaluate((el) => getComputedStyle(el).animationName)).toBe("v3-rec-pulse");
+  await page.getByTestId("v3-record").click();
+});

@@ -53,6 +53,16 @@ Tokens only, all four colorways. Motion: the existing `--ease-out` colour/border
 
 Verification: screenshots of the checklist open, beat (with a beat and its tempo), voice, phone and all-set in four colorways (`ui/e2e/v3-acceptance-screens.spec.ts`); `ui/e2e/v3-checklist*.spec.ts` on the mock. Fixtures are software evidence, not listening or phone acceptance.
 
+## 11. Recording, seen (2026-12-02)
+
+While a take rolls the workspace says so in three places, all in `--record` / `--wave-live` (no new tokens):
+
+- **The take, growing** (`LiveTake.tsx`, `v3-live-take`): a `.clip.rec` on the lane being recorded onto, from the punch-in to the playhead, with the real waveform as it arrives on the `rec_wave` event (at most 640 columns; a MIDI take is a plain block). It is the only thing drawn in the live colour: clips already on an armed lane keep their own. It takes no pointer events and is not a clip; when the take lands, its picture is handed to the clip by source file (`adoptLiveTakes`), so the clip appears already drawn on whichever track it landed (Keep puts it on the Lead) and the real peaks replace it.
+- **The lane's header** (`.trk.recording`, `v3-track-rec`): a record-coloured left edge and a `REC` tag with a dot, top right of the header. Only the lane being recorded onto.
+- **The TopBar pill** (`.rec-pill`, `v3-rec-pill`), right of the transport capsule: `COUNT IN` until the playhead reaches the punch-in, then `REC 0:07 · <track>` (`+N` for further lanes), mono, tabular.
+
+The dot pulses (`v3-rec-pulse`, opacity only, 1.2 s); under `prefers-reduced-motion` it holds still. The growing take re-renders only itself: `LiveTake` subscribes to the playhead and its own lane, and the track row reads a boolean, so the arrangement is not redrawn 30 times a second (`LiveTake.test.ts` counts it).
+
 ## Moshi in the dock
 
 Moshi's face is the **splat** — the five-lobe ink blot the owner built with Grok Bot, vendored at `ui/src/vendor/agent-sprites/` (its `TRUTH.md` stills are authoritative; do not re-derive proportions). `v3/splat.ts` maps the four colorways onto its palettes (lime→encre, bone→creme, violet/coral keep the ink body with the shell accent as the mouth) and the dock's mood onto its states (sleep / thinking / wide / notify / idle, laugh on celebrate). The splat also hosts the Start page header, and since 2026-10-30 a landed Keep in the Booth plays one laugh, which may overlap the next pass's count-in. A face that mounts after a celebration does not replay it. The raymarched `vendor/moshi.js` creature stays v2's.

@@ -486,6 +486,26 @@ export type TunerReading = {
   confidence: number;
 };
 
+/** One lane's frame on the "rec_wave" event: the next bins of the take being recorded
+ *  there. Never the snapshot. `key` changes when the lane starts a new take; `file` is the
+ *  recording file, which becomes the landed clip's `sourceFile`. */
+export type RecWaveFrame = {
+  trackId: string;
+  key: string;
+  file: string;
+  /** Edit time of bin 0. */
+  startSec: number;
+  /** Edit time the take is punched in at (after any count-in). */
+  punchInSec: number;
+  secPerBin: number;
+  /** Index of the first bin in `bins`. */
+  from: number;
+  bins: [number, number][];
+};
+
+/** A take as far as it has been recorded: every bin received so far, in order. */
+export type LiveTakeWave = Omit<RecWaveFrame, "from">;
+
 /** One non-automatable plugin setting, as the engine publishes it in `Plugin.state`. */
 export type PluginStateValue = {
   value: number | string;

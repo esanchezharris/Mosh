@@ -299,6 +299,37 @@
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .v3-shell .trk.sel .hd b { color: var(--accent); font-weight: 600; }
+/* Recording, said three ways with one colour (--record): the lane being recorded onto gets
+   a record edge and a REC tag on its header, the take itself grows in the lane (LiveTake.tsx),
+   and the TopBar carries a pill. The dot pulses; under reduced motion it holds still. */
+@keyframes v3-rec-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.v3-shell .rec-dot {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--record);
+  flex-shrink: 0; animation: v3-rec-pulse 1.2s ease-in-out infinite;
+}
+.v3-shell .trk.recording .hd { border-left-color: var(--record); box-shadow: inset 3px 0 0 var(--record); }
+.v3-shell .trk.sel.recording .hd {
+  box-shadow: inset 3px 0 0 var(--record), inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.v3-shell .trk .hd .rec-tag {
+  position: absolute; top: 8px; right: 8px; display: inline-flex; align-items: center; gap: 4px;
+  font-size: 8px; font-weight: 600; letter-spacing: .6px; color: var(--record);
+}
+.v3-shell .rec-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--record) 55%, transparent);
+  background: color-mix(in srgb, var(--record) 12%, transparent);
+  font-family: var(--mono); font-size: 10px; color: var(--text); white-space: nowrap;
+  max-width: 260px; overflow: hidden; text-overflow: ellipsis;
+}
+.v3-shell .clip.rec {
+  border-color: color-mix(in srgb, var(--record) 70%, transparent);
+  background: color-mix(in srgb, var(--record) 10%, transparent);
+  pointer-events: none; cursor: default;
+}
+.v3-shell .clip.rec .clip-name { color: var(--record); }
+.v3-shell .clip.rec .rec-wave { height: 100%; }
+@media (prefers-reduced-motion: reduce) { .v3-shell .rec-dot { animation: none; } }
 /* The Master row: a track header's box with no lane, under the last track. It stays put
    while the lanes scroll sideways, as the headers do. */
 .v3-shell .master-row {

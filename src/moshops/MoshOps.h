@@ -12,6 +12,7 @@
 #include "audio/LatencyCalibrationSession.h"
 #include "moshops/AgentTxn.h"
 #include "moshops/AgentRequest.h"
+#include "moshops/RecWave.h"
 #include "moshops/TransactionSafe.h"
 #include "plugins/hosting/PluginHost.h"
 #include "plugins/mixer/TrackMutePlugin.h"
@@ -91,6 +92,19 @@ public:
         timerCallback, which a headless run never pumps. One caller at a time: each call
         consumes the readings, including those of plugins it does not report. */
     juce::var pluginMeters();
+
+    /** The next frame of the "rec_wave" rail -- the waveform of each take being recorded
+        right now, as 40 ms (min, max) bins sent once each -- or void when there is nothing
+        to say. `{takes:[{trackId, key, file, startSec, punchInSec, secPerBin, from, bins}],
+        ended?}`; see MoshOps.RecWave.cpp. While nothing records it returns void and touches
+        nothing (it must not ask Tracktion for a recording thumbnail then: asking creates
+        one); the one exception is the tick after the transport leaves record, which
+        returns `{takes:[], ended:true}` once.
+
+        Public for the same reason as tunerReadings: the rail is emitted from
+        timerCallback, which a headless run never pumps. One caller at a time: each call
+        advances the per-lane cursors. */
+    juce::var recWaveFrame();
 
     /** The render-layer cache's source signature for a non-wave clip, exactly as
         render_layer folds it into the fingerprint: the clip's notes plus its track's
@@ -1531,6 +1545,12 @@ private:
     bool        hadTunerReadings = false;
     // Did last tick's "plugin_meters" rail carry a reading? Same falling-edge rule.
     bool        hadPluginMeters = false;
+    // The "rec_wave" rail (MoshOps.RecWave.cpp): one cursor per recording lane, the key
+    // counter new takes draw from, and whether the last tick saw the transport recording
+    // (drives the single `ended` frame).
+    std::map<juce::String, recording::RecWaveCursor> recWaveCursors_;
+    int         recWaveNextKey_ = 0;
+    bool        recWaveRolling_ = false;
     // EditItemIDs (raw) of the metered plugins pluginMeters() saw on its previous call. A
     // plugin not in it (new, or back from an undone removal) has its reading consumed
     // and not reported, so data from before it left the chain can never surface.
