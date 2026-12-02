@@ -171,8 +171,11 @@ export async function setInputMonitor(
   takesTrackId: string, mode: "off" | "automatic" | "on",
 ): Promise<{ ok: boolean; deferred: boolean; reason: string | null }> {
   const result = await exec("set_input_monitor", { trackId: takesTrackId, mode });
-  const data = result?.ok ? result.data as { applied?: unknown; deferred?: unknown; reason?: unknown } | undefined : undefined;
+  const data = result?.ok ? result.data as { applied?: unknown; deferred?: unknown; queued?: unknown; reason?: unknown } | undefined : undefined;
   if (data?.deferred === true) return { ok: true, deferred: true, reason: null };
+  // No input feeds the track yet: the engine keeps the mode, shows it in the snapshot, and
+  // writes it on the input before that input is armed. For the caller it has landed.
+  if (data?.queued === true) return { ok: true, deferred: false, reason: null };
   if (data?.applied === false) {
     return { ok: false, deferred: false, reason: typeof data.reason === "string" && data.reason ? data.reason : "the engine did not apply it" };
   }

@@ -277,6 +277,48 @@ TEST_CASE ("loop claim: every other wave arm comes off, MIDI arms stay", "[recor
     REQUIRE (planLoopClaim (twice).disarm == std::vector<juce::String> { kLead });
 }
 
+TEST_CASE ("loop: the end of the count-in is an edge, said once", "[recording][loop-claim]")
+{
+    using namespace mosh::recording;
+    // Counting in on the last tick and not on this one: the downbeat (or a stop inside it).
+    CHECK (loopCountInJustEnded (true, false));
+    CHECK_FALSE (loopCountInJustEnded (true, true));     // still counting
+    CHECK_FALSE (loopCountInJustEnded (false, false));   // every ordinary tick of a take
+    CHECK_FALSE (loopCountInJustEnded (false, true));    // the count-in starting is not its end
+    // ...and the two readings it is fed with, across one bar of pre-roll into bar 3 at 120 bpm.
+    const double entrySec = 4.0;
+    bool was = false; int said = 0;
+    for (double pos : { 2.0, 2.9, 3.99, 4.0, 4.5, 6.0 })
+    {
+        const bool now = loopInCountIn (true, pos, entrySec);
+        if (loopCountInJustEnded (was, now)) ++said;
+        was = now;
+    }
+    CHECK (said == 1);
+}
+
+TEST_CASE ("loop claim: the tracks whose peer locks it must ask about", "[recording][loop-claim]")
+{
+    using namespace mosh::recording;
+    LoopClaimPlan plan;
+    // Cannot roll: nothing is written, so nothing is asked.
+    CHECK (loopClaimTouchedTracks (plan, "takes").empty());
+
+    // Already the sole target (every Keep / Again restart): a no-op touches nothing, so a
+    // peer's lock on Takes cannot stop a restart mid-song.
+    plan.takesDevice = "mic";
+    REQUIRE (plan.isNoOp());
+    CHECK (loopClaimTouchedTracks (plan, "takes").empty());
+
+    // Arming Takes writes to Takes.
+    plan.needsArm = true;
+    CHECK (loopClaimTouchedTracks (plan, "takes") == std::vector<juce::String> { "takes" });
+
+    // Every track it disarms, then Takes.
+    plan.disarm = { "guitar", "lead" };
+    CHECK (loopClaimTouchedTracks (plan, "takes") == std::vector<juce::String> { "guitar", "lead", "takes" });
+}
+
 TEST_CASE ("loop claim: a retarget to another input drops the old one and carries the monitor mode", "[recording][loop-claim]")
 {
     // Takes is wired to the built-in mic; the producer then chose the interface.
@@ -375,6 +417,9 @@ TEST_CASE ("track input: a MIDI controller is never mirrored across a pair", "[r
     const auto plan = planTrackInputPair (request);
     REQUIRE_FALSE (plan.paired);
     REQUIRE (plan.effectiveId == "lead");
+    // ...so it does not answer to the other lane's multiplayer lock either (lockKeysFor
+    // adds the partner's key only for a paired plan).
+    REQUIRE (plan.partnerId.isEmpty());
 }
 
 TEST_CASE ("track input: refused while recording, and the not-applied reasons", "[recording][input-pair]")

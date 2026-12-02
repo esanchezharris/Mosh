@@ -96,7 +96,8 @@ export function QuickRecord({ snapshot }: { snapshot: Snapshot }) {
       snapshot: () => useStore.getState().snapshot,
       setMonitor: async (takesTrackId, mode) => {
         const result = await run("set_input_monitor", { trackId: takesTrackId, mode });
-        return !!result?.ok && (result.data as { applied?: unknown } | undefined)?.applied !== false;
+        const data = result?.ok ? result.data as { applied?: unknown; queued?: unknown } | undefined : undefined;
+        return !!result?.ok && (data?.applied !== false || data?.queued === true);   // queued: kept until an input lands on the lane
       },
       speakerMuted: (trackId) => speakerGuard.adopt(trackId),
     };
@@ -105,8 +106,7 @@ export function QuickRecord({ snapshot }: { snapshot: Snapshot }) {
   };
 
   return (
-    <section className="quick-rec" data-testid="v3-quick-record" aria-label="Quick record"
-      data-recording={recording || undefined}>
+    <section className="quick-rec" data-testid="v3-quick-record" aria-label="Quick record">
       <div className="qr-status">
         <span className="qr-line" data-testid="v3-quick-status" role="status" aria-live="polite">
           {quickStatusText(loop, note)}

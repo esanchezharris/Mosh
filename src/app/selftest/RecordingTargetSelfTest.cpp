@@ -129,8 +129,8 @@ void runKeepOwner (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallb
                "loop_record's receipt reads Not recording (" + recData.getProperty ("detail", var()).toString() + ")");
         check (recData.getProperty ("currentId", var()).toString().isEmpty(),
                "a start that did not roll mints no pass (currentId is null)");
-        check (! recData.hasProperty ("recordTarget"), "a start that did not roll names no record target");
-        check (! recData.hasProperty ("disarmed"), "a start that did not roll disarmed nothing");
+        // (Headless the start returns before the claim, so recordTarget / disarmed being
+        // absent here says nothing about the claim: Catch2 [loop-claim] and the live smoke do.)
         check (loopOf (ops).getProperty ("currentId", var()).toString().isEmpty()
                    && loopOf (ops).getProperty ("phase", var()).toString() == "idle",
                "the snapshot shows no pass in flight and phase idle ("
@@ -221,7 +221,7 @@ void runInPair (MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
     const auto& section = callbacks.section;
     const auto& check = callbacks.check;
 
-    section ("REC-IN-PAIR: set_track_input on Lead/Takes mirrors, clears, refuses while recording");
+    section ("REC-IN-PAIR: set_track_input on Lead/Takes mirrors, clears, validates, answers to both lanes' locks");
 
     const auto made = command (ops, "new_project", object ({ { "template", "vocal" } }));
     const auto lead  = dataOf (made).getProperty ("leadTrackId", var()).toString();
@@ -327,13 +327,118 @@ void runInPair (MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
                "a call with no deviceID is refused and writes nothing");
     }
 
+    // -- the partner lane's multiplayer lock refuses it too (decision 6) --
+    // The choice is written on BOTH lanes, so a peer holding either one has to be asked.
+    {
+        auto logicalIdOf = [&ops] (const String& id) { return trackVar (ops, id).getProperty ("logicalId", var()).toString(); };
+        auto syncLocks = [&ops] (const String& key, bool active)
+        {
+            auto* locks = new juce::DynamicObject();
+            if (key.isNotEmpty()) locks->setProperty (juce::Identifier (key), "peer-b");
+            return command (ops, "mp_sync_locks", object ({ { "active", active }, { "selfPeer", "peer-a" }, { "locks", var (locks) } }));
+        };
+        const auto leadKey = logicalIdOf (lead), takesKey = logicalIdOf (takes);
+        check (leadKey.isNotEmpty() && takesKey.isNotEmpty() && leadKey != takesKey, "both lanes have a logicalId");
+        check (storedOn (lead) == "wavein_pair_a" && storedOn (takes) == "wavein_pair_a", "the pair starts on wavein_pair_a");
+
+        check (ok (syncLocks (takesKey, true)), "a peer locks the Takes lane");
+        const auto fromLead = setInput (lead, "wavein_pair_b");
+        check (! ok (fromLead) && errorOf (fromLead).startsWith ("blocked: locked by"),
+               "set_track_input on the Lead is blocked by the peer's lock on Takes (" + errorOf (fromLead) + ")");
+        check (storedOn (lead) == "wavein_pair_a" && storedOn (takes) == "wavein_pair_a",
+               "...and neither lane's stored input changed (lead '" + storedOn (lead) + "', takes '" + storedOn (takes) + "')");
+        const auto clearFromLead = setInput (lead, "");
+        check (! ok (clearFromLead) && storedOn (takes) == "wavein_pair_a", "No Input from the Lead is blocked the same way");
+        if (other.isNotEmpty())
+        {
+            const auto free = setInput (other, "wavein_other");
+            check (ok (free) && storedOn (other) == "wavein_other",
+                   "a track outside the pair is not caught by the Takes lock" + why (free));
+            setInput (other, "");
+        }
+
+        check (ok (syncLocks (leadKey, true)), "the peer locks the Lead instead");
+        const auto fromTakes = setInput (takes, "wavein_pair_b");
+        check (! ok (fromTakes) && errorOf (fromTakes).startsWith ("blocked: locked by"),
+               "set_track_input on Takes is blocked by the peer's lock on the Lead (" + errorOf (fromTakes) + ")");
+        check (storedOn (lead) == "wavein_pair_a" && storedOn (takes) == "wavein_pair_a",
+               "...and neither lane's stored input changed");
+
+        check (ok (syncLocks ({}, false)), "the multiplayer session ends");
+        const auto freed = setInput (lead, "wavein_pair_b");
+        check (ok (freed) && storedOn (lead) == "wavein_pair_b" && storedOn (takes) == "wavein_pair_b",
+               "with no lock the same call lands on both lanes" + why (freed));
+    }
+
     check (revisionOf (ops) == revisionAtStart,
            "none of it opened an undo transaction (an input choice is a preference)");
+    // The refusal while recording is not reachable headless (nothing can roll without an
+    // input): it is proven by --v3-booth-smoke and Catch2 [input-pair].
+}
 
-    // The refusal while recording cannot be reached here: nothing can roll without an input
-    // device. Stated as a check so the section's name is not read as proof of it.
-    check (! (bool) ops.snapshot().getProperty ("transport", var()).getProperty ("recording", true),
-           "nothing is recording here: the refusal while recording is proven by --v3-booth-smoke and Catch2 [input-pair]");
+/** REC-MONITOR-QUEUE: a monitor mode asked for while NO input feeds the track. The speaker
+    guard's "off" used to be dropped here with "no input device", and the next arm or loop
+    start opened a live microphone into the loudspeakers. It is kept, shown as the track's
+    mode, shared by the Lead / Takes pair (one microphone), and replaced by a later request.
+    That it lands on the device at the next arm / claim needs an input: --v3-booth-smoke. */
+void runMonitorQueue (MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
+{
+    const auto& section = callbacks.section;
+    const auto& check = callbacks.check;
+
+    section ("REC-MONITOR-QUEUE: set_input_monitor with no input on the track is kept, not dropped");
+
+    const auto made = command (ops, "new_project", object ({ { "template", "vocal" } }));
+    const auto lead  = dataOf (made).getProperty ("leadTrackId", var()).toString();
+    const auto takes = dataOf (made).getProperty ("takesTrackId", var()).toString();
+    check (ok (made) && lead.isNotEmpty() && takes.isNotEmpty(), "a fresh recording template" + why (made));
+    if (lead.isEmpty() || takes.isEmpty())
+        return;
+    String other;
+    {
+        const auto tracks = ops.snapshot().getProperty ("tracks", var());
+        if (auto* arr = tracks.getArray())
+            for (auto& t : *arr)
+            {
+                const auto id = t.getProperty ("id", var()).toString();
+                if (id != lead && id != takes && t.getProperty ("type", var()).toString() == "audio")
+                    other = id;
+            }
+    }
+    auto monitorOf = [&ops] (const String& id) { return trackVar (ops, id).getProperty ("monitor", var()).toString(); };
+    auto setMonitor = [&ops] (const String& id, const String& mode)
+    {
+        return command (ops, "set_input_monitor", object ({ { "trackId", id }, { "mode", mode } }));
+    };
+
+    check (monitorOf (takes) == "automatic" && monitorOf (lead) == "automatic"
+               && ! (bool) trackVar (ops, takes).getProperty ("hasInput", true),
+           "headless: no input on either lane, monitor reads the default");
+    const int revision = revisionOf (ops);
+
+    const auto off = setMonitor (takes, "off");
+    check (ok (off) && ! (bool) dataOf (off).getProperty ("applied", true)
+               && (bool) dataOf (off).getProperty ("queued", false),
+           "off with no input: ok, applied:false, queued:true" + why (off));
+    check (monitorOf (takes) == "off", "the snapshot shows the Takes lane off (got '" + monitorOf (takes) + "')");
+    check (monitorOf (lead) == "off", "...and the Lead with it: one microphone on the pair (got '" + monitorOf (lead) + "')");
+    check (other.isEmpty() || monitorOf (other) == "automatic", "a track outside the pair is untouched");
+
+    // The latest request wins, whichever lane it names.
+    const auto on = setMonitor (lead, "on");
+    check (ok (on) && (bool) dataOf (on).getProperty ("queued", false) && monitorOf (lead) == "on" && monitorOf (takes) == "on",
+           "a later request on the Lead replaces it for both lanes (lead '" + monitorOf (lead) + "', takes '" + monitorOf (takes) + "')");
+    const auto back = setMonitor (takes, "automatic");
+    check (ok (back) && monitorOf (lead) == "automatic" && monitorOf (takes) == "automatic", "and automatic puts both back");
+
+    check (revisionOf (ops) == revision, "none of it opened an undo transaction");
+
+    // A queued mode belongs to the project it was asked in.
+    setMonitor (takes, "off");
+    const auto next = command (ops, "new_project", object ({ { "template", "vocal" } }));
+    const auto nextTakes = dataOf (next).getProperty ("takesTrackId", var()).toString();
+    check (ok (next) && nextTakes.isNotEmpty() && monitorOf (nextTakes) == "automatic",
+           "a new project starts with nothing queued (got '" + monitorOf (nextTakes) + "')");
 }
 
 /** The "rec_wave" rail (MoshOps.RecWave.cpp) while nothing records. recWaveFrame() is the
@@ -372,7 +477,7 @@ void runRecWaveSilent (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestC
     check (ops.recWaveFrame().isVoid(), "a start that did not roll sends nothing");
     check (ops.recWaveFrame().isVoid(), "and owes no `ended` frame afterwards");
 
-    // Playback is not recording.
+    // A plain stop owes nothing either. (Playback cannot be reached headless.)
     check (ok (command (ops, "set_transport", object ({ { "action", "stop" } }))), "transport stop");
     check (ops.recWaveFrame().isVoid(), "silent after a plain stop");
 }
@@ -417,6 +522,7 @@ void runRecordingTargetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
 {
     runKeepOwner (eng, ops, callbacks);
     runInPair (ops, callbacks);
+    runMonitorQueue (ops, callbacks);
     runRecWaveSilent (eng, ops, callbacks);
     runAudioRoute (eng, ops, callbacks);
 }

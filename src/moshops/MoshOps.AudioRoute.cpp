@@ -151,6 +151,7 @@ void MoshOps::restoreIntendedOutputIfDue()
     facts.commandRunning = execDepth_ > 0;
     facts.pinnedByEnvironment = outputPinnedByEnvironment_;
     facts.failedSinceListed = outputRestoreFailed_;
+    facts.openTimedOut = eng.outputOpenTimedOut (intended.output);
 
     const auto plan = audio::planOutputRestore (facts);
     outputRestorePending_ = plan == audio::OutputRestore::wait;
@@ -162,6 +163,16 @@ void MoshOps::restoreIntendedOutputIfDue()
     a->setProperty ("outputDevice", intended.output);
     a->setProperty ("restoredIntended", true);
     const var args (a);
+
+    // Nobody asked for this open, so it is bounded first: a device can be listed before it
+    // can be opened (Bluetooth), and applyAudioDeviceSetup opens on the message thread with
+    // no limit. A probe that fails leaves the open device exactly as it is.
+    if (const auto refused = eng.probeOutputOpen (intended.output); refused.isNotEmpty())
+    {
+        outputRestoreFailed_ = true;
+        logLine ("set_audio_device", args, false, refused, false);
+        return;
+    }
 
     const auto error = applyAudioDeviceSetup (args);
     if (error.isNotEmpty())

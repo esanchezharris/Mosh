@@ -175,6 +175,7 @@ struct OutputRestoreFacts
     bool commandRunning = false;     // inside execute(): never re-open a device under a command
     bool pinnedByEnvironment = false;// MOSH_AUDIO_OUTPUT_DEVICE chose this run's device
     bool failedSinceListed = false;  // already tried since it (re)appeared, and it failed
+    bool openTimedOut = false;       // the bounded open already timed out on it in this run
 };
 
 enum class OutputRestore
@@ -198,6 +199,10 @@ enum class OutputRestore
     if (f.intendedOutput == f.currentOutput)
         return OutputRestore::nothing;
     if (! f.intendedListed || f.failedSinceListed)
+        return OutputRestore::nothing;
+    // A device whose open stalled once is never opened again unasked (AUD-017): the user
+    // picks it by hand, or presses Retry.
+    if (f.openTimedOut)
         return OutputRestore::nothing;
     if (f.recording || f.commandRunning)
         return OutputRestore::wait;

@@ -27,7 +27,8 @@ export interface LoopRunReport {
   /** The command did not do what was asked: refused (ok:false), answered applied:false
    *  (a start that did not roll, a take that captured nothing), or kept / redid the take
    *  but could not start the next one (restarted:false). A change that is only waiting for
-   *  the take to end (deferred:true) is not a failure. */
+   *  the take to end (deferred:true), or for an input to land on the track (queued:true), is
+ *  not a failure. */
   failed: boolean;
 }
 
@@ -35,10 +36,10 @@ export interface LoopRunReport {
 export function describeLoopResult(command: string, result: CommandResult): LoopRunReport {
   if (!result.ok) return { text: result.error ?? `${command} failed`, rolling: false, failed: true };
   const data = result.data as {
-    detail?: unknown; currentId?: unknown; applied?: unknown; deferred?: unknown; restarted?: unknown; reason?: unknown;
+    detail?: unknown; currentId?: unknown; applied?: unknown; deferred?: unknown; queued?: unknown; restarted?: unknown; reason?: unknown;
   } | undefined;
   const detail = typeof data?.detail === "string" && data.detail ? data.detail : null;
-  const failed = (data?.applied === false && data?.deferred !== true) || data?.restarted === false;
+  const failed = (data?.applied === false && data?.deferred !== true && data?.queued !== true) || data?.restarted === false;
   const reason = typeof data?.reason === "string" && data.reason ? data.reason : null;
   const text = detail ?? (failed ? (reason ?? `${command} did not apply`) : null);
   const rolling = typeof data?.currentId === "string" && data.currentId !== "";
@@ -47,7 +48,6 @@ export function describeLoopResult(command: string, result: CommandResult): Loop
 
 export interface LoopRunner {
   pending: boolean;
-  status: LoopRunStatus | null;
   note: string | null;
   setNote: (text: string | null) => void;
   /** Runs one command, shows its answer, refreshes on success. Null when the bridge threw. */
@@ -95,5 +95,5 @@ export function useLoopRunner(recording: boolean, onFailure?: (text: string) => 
     }
   }, [setNote]);
 
-  return { pending, status, note: status?.text ?? null, setNote, run };
+  return { pending, note: status?.text ?? null, setNote, run };
 }

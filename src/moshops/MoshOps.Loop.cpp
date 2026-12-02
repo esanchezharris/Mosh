@@ -136,6 +136,12 @@ bool trackIsArmed (te::Edit& edit, te::AudioTrack& track)
 }
 
 /** A one-line args object for the sub-commands loop_setup composes. */
+const char* monitorModeName (te::InputDevice::MonitorMode mode)
+{
+    return mode == te::InputDevice::MonitorMode::off ? "off"
+         : mode == te::InputDevice::MonitorMode::on  ? "on" : "automatic";
+}
+
 juce::var objectOf (std::initializer_list<std::pair<const char*, juce::var>> fields)
 {
     auto* object = new juce::DynamicObject();
@@ -447,10 +453,45 @@ bool MoshOps::loopClaimRecordTarget (LoopClaim& claim, juce::String& reason)
         return false;   // validated before anything is written
     }
 
+    const bool queuedMonitor = queuedMonitorModeFor (*takes).has_value();
+    if (! plan.isNoOp())
+    {
+        // Still validation -- nothing has been written. Tracktion cannot move an input that
+        // is recording (setTarget fails), and by then the disarms below would have run.
+        if (plan.needsRetarget && chosen->isRecording())
+        {
+            reason = "Stop recording before starting a take";
+            return false;
+        }
+        // loop_record is Unguarded (the loop is a transport), but the claim reaches tracks:
+        // a peer's lock on a track it would disarm, or on the Takes lane, refuses the start
+        // exactly as arm_track would have.
+        for (auto& trackId : recording::loopClaimTouchedTracks (plan, request.takesId))
+            if (const auto refusal = peerLockRefusal (findTrack (trackId)); refusal.isNotEmpty())
+            {
+                reason = refusal;
+                return false;
+            }
+    }
+
     claim.trackId  = request.takesId;
     claim.deviceID = plan.takesDevice;
     if (plan.isNoOp())
-        return true;   // the Keep / Again restart: nothing to write, nothing to log
+    {
+        // The Keep / Again restart: nothing to write, nothing to log -- unless a monitor
+        // mode is waiting for this lane's input (asked for before it had one).
+        if (queuedMonitor)
+        {
+            const auto before = chosen->getInputDevice().getMonitorMode();
+            applyQueuedMonitorMode (*takes, *chosen);
+            if (chosen->getInputDevice().getMonitorMode() != before)
+                logLine ("set_input_monitor",
+                         objectOf ({ { "trackId", request.takesId },
+                                     { "mode", monitorModeName (chosen->getInputDevice().getMonitorMode()) } }),
+                         true, {}, false);
+        }
+        return true;
+    }
 
     // Arm and target changes are monitoring preferences, never session edits: null
     // UndoManager and no transaction, the posture of arm_track / set_track_input.
@@ -489,17 +530,34 @@ bool MoshOps::loopClaimRecordTarget (LoopClaim& claim, juce::String& reason)
             return false;
         }
     }
-    chosen->setRecordingEnabled (takes->itemID, true);
 
     // Monitor mode is per DEVICE. Nothing is recording here (Keep / Again finalize before
-    // they restart), so setMonitorMode's transport restart cannot end a take.
+    // they restart), so setMonitorMode's transport restart cannot end a take. It is settled
+    // BEFORE the arm: on "automatic" the arm is what opens the microphone to the output,
+    // and a mode asked for while this lane had no input (the speaker guard's "off") must
+    // already be in place then.
+    auto& device = chosen->getInputDevice();
+    const auto monitorBefore = device.getMonitorMode();
     if (carriedMonitor.has_value())
     {
-        auto& device = chosen->getInputDevice();
         pendingMonitorModes_.remove (device.getDeviceID());
         if (device.getMonitorMode() != *carriedMonitor)
             device.setMonitorMode (*carriedMonitor);
     }
+    applyQueuedMonitorMode (*takes, *chosen);
+    chosen->setRecordingEnabled (takes->itemID, true);
+
+    // The JSONL explains everything the claim changed, as arm_track / set_track_input /
+    // set_input_monitor would have (all preferences: undoable:false). The disarms were
+    // logged above; the no-op path stays silent.
+    if (plan.needsRetarget)
+        logLine ("set_track_input", objectOf ({ { "trackId", request.takesId }, { "deviceID", plan.takesDevice } }), true, {}, false);
+    logLine ("arm_track", objectOf ({ { "trackId", request.takesId }, { "armed", true } }), true, {}, false);
+    if (device.getMonitorMode() != monitorBefore)
+        logLine ("set_input_monitor",
+                 objectOf ({ { "trackId", request.takesId },
+                             { "mode", monitorModeName (device.getMonitorMode()) } }),
+                 true, {}, false);
     return true;
 }
 

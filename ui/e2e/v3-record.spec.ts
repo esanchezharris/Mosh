@@ -294,10 +294,6 @@ test("recording shows the take growing on its lane, a REC pill and a REC header,
   await expect(row(takesId).getByTestId("v3-track-rec")).toHaveText("REC");
   await expect(row(leadId)).not.toHaveClass(/\brecording\b/);
   await expect(row(leadId).getByTestId("v3-track-rec")).toHaveCount(0);
-  // Clips that were already there keep their own colour: only the growing take is live.
-  await expect(page.locator('[data-testid="v3-clip"] [data-live]')).toHaveCount(0);
-  await expect(page.getByTestId("v3-clip").first()).toBeVisible();          // anti-vacuity: clips exist
-
   const liveFile = await page.evaluate((id) => (window as unknown as LiveWindow).__moshStore.getState().recWave[id]?.file ?? "", takesId);
   expect(liveFile).not.toBe("");
 
@@ -360,6 +356,12 @@ test("Keep and Again each land the take and keep showing a live one", async ({ p
   await expect(take).not.toHaveAttribute("data-key", keyA!);
   await expect.poll(async () => Number(await take.getAttribute("data-bins"))).toBeGreaterThan(5);
   await expect(page.getByTestId("v3-record")).toHaveClass(/on/);
+  // The armed, recording Takes lane now holds a LANDED clip (the redo) beside the growing
+  // take. The old bug coloured every wave clip on the armed lane as live: only the growing
+  // take is, and the landed clip keeps its own colour.
+  expect(await row(takesId).getByTestId("v3-clip").count()).toBeGreaterThanOrEqual(1);
+  await expect(row(takesId).locator('[data-testid="v3-clip"] [data-live]')).toHaveCount(0);
+  await expect(take.getByTestId("v3-silhouette")).toHaveAttribute("data-live", "true");
 
   // Each finished take was handed to its clip: nothing is left waiting for one.
   await expect.poll(() => page.evaluate(() => (window as unknown as LiveWindow).__moshStore.getState().recWaveDone.length)).toBe(0);

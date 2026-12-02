@@ -538,6 +538,13 @@ logs one `set_audio_device` line with `args.restoredIntended: true`, `origin: "n
 
 - never while a take rolls or a loop pass is in flight, and never inside a command — it
   waits and the timer asks again;
+- never an unbounded open: nobody asked for this one, so `MoshEngine::probeOutputOpen` runs
+  the AUD-017 child-process probe on the intended output first (a Bluetooth device can be
+  listed before it can be opened). A probe that fails or times out is logged as the failed
+  `set_audio_device` line and leaves the open device as it is; a device whose bounded open
+  has timed out in this run (at launch or here) is never opened again unasked
+  (`OutputRestoreFacts::openTimedOut`). The probe is read from source and unit-tested as a
+  plan only: it has not been run against a stalling device;
 - never against a choice: picking another output by hand REPLACES the intention, so after
   the user chooses the speakers with the headphones plugged in, nothing moves;
 - not in a run whose device came from `MOSH_AUDIO_OUTPUT_DEVICE` (harnesses, the live

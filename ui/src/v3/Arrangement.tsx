@@ -198,7 +198,6 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
 
   return (
     <div className={`trk${sel ? " sel" : ""}${recordingHere ? " recording" : ""}`} data-testid="v3-track" data-track-id={track.id}
-      data-recording={recordingHere || undefined}
       data-locked-by={lockedByOther ? lockOwner : undefined} data-mute={track.mute || undefined}
       data-drop-target={dropTarget || undefined}
       data-clip-drop={ghostHere ? (ghostHere.refused ? "refused" : "ok") : undefined}>

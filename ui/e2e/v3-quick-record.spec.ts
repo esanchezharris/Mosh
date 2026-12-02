@@ -189,3 +189,91 @@ test("a Record that does not roll says why in the strip and in the workspace's e
   await expect(pad(page, "record")).toBeEnabled();            // not stuck dark
   await expect(pad(page, "record")).toHaveAttribute("aria-pressed", "false");
 });
+
+// ── the count-in, seen by the assembled UI ───────────────────────────────────────────────
+// The mock rolls a loop start from one bar before its entry when the count-in is on
+// (bridge.mock.ts loopStartCapture), as the engine does: recording, but not the take yet.
+test("a count-in start: the pill reads COUNT IN and only Stop is live, then the take begins", async ({ page }) => {
+  await bootV3(page);
+  await selectKeys(page);
+  await page.getByTestId("v3-quick-record-trigger").click();
+  await page.getByTestId("v3-quick-setup").click();
+  await expect(pad(page, "record")).toBeEnabled();
+  // Room for a pre-roll: the next pass enters at bar 3, with one bar counted in.
+  await page.evaluate(async () => {
+    const store = (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a?: Record<string, unknown>) => Promise<unknown>; refresh: () => Promise<void> } } }).__moshStore.getState();
+    await store.exec("loop_navigate", { bar: 3 });
+    await store.refresh();
+  });
+  await page.getByLabel("Count-in").selectOption("1");
+
+  await pad(page, "record").click();
+  await expectDispatched(page, "loop_record");
+  const pill = page.getByTestId("v3-rec-pill");
+  await expect(pill).toHaveText("COUNT IN");
+  await expect(pill).toHaveAttribute("data-state", "count-in");
+  // Inside the count-in there is no take to keep or redo: every pad but Stop is dark.
+  for (const action of PADS) {
+    if (action === "stop") await expect(pad(page, action)).toBeEnabled();
+    else await expect(pad(page, action)).toBeDisabled();
+  }
+  expect(await count(page, "loop_keep")).toBe(0);
+
+  // The downbeat: the same pill counts the take, and Keep / Again come alive.
+  await expect(pill).toHaveText(/^REC \d:\d\d · Keys · Takes$/);
+  await expect(pill).toHaveAttribute("data-state", "recording");
+  await expect(pad(page, "keep")).toBeEnabled();
+  await expect(pad(page, "again")).toBeEnabled();
+  await pad(page, "stop").click();
+  await expect(pill).toHaveCount(0);
+});
+
+// ── the speaker guard and a loop start ───────────────────────────────────────────────────
+// A reopened song over speakers: monitoring is on automatic and NOTHING is armed, so nothing
+// is heard yet. Record arms the Takes lane and rolls in the same command; a guard that waits
+// to see an armed lane mutes too late (the engine defers a monitor change to the end of the
+// take), and the microphone feeds the speakers for the whole take.
+test("over speakers the Takes lane is muted before Record can open the microphone", async ({ page }) => {
+  await bootV3(page);
+  const plug = (outputDevice: string) => page.evaluate((name) => {
+    (window as unknown as { __moshMockOutputChangedForTests: (n: string) => void }).__moshMockOutputChangedForTests(name);
+  }, outputDevice);
+  const takes = async () => {
+    const snap = await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { snapshot: { tracks: { name: string; id: string; armed?: boolean; monitor?: string }[]; transport: { recording: boolean } } } } }).__moshStore.getState().snapshot);
+    const lane = snap.tracks.find((t) => t.name === "Keys · Takes");
+    return { id: lane?.id ?? "", armed: lane?.armed === true, monitor: lane?.monitor ?? "automatic", recording: snap.transport.recording };
+  };
+  const exec = (command: string, args: Record<string, unknown>) => page.evaluate(async ([c, a]) => {
+    const store = (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a?: Record<string, unknown>) => Promise<unknown>; refresh: () => Promise<void> } } }).__moshStore.getState();
+    await store.exec(c as string, a as Record<string, unknown>);
+    await store.refresh();
+  }, [command, args] as const);
+
+  // Headphones in while the song is set up, so the lane is on automatic by the guard's own hand.
+  await plug("External Headphones");
+  await selectKeys(page);
+  await page.getByTestId("v3-quick-record-trigger").click();
+  await page.getByTestId("v3-quick-setup").click();
+  await expect(pad(page, "record")).toBeEnabled();
+  await expect.poll(async () => (await takes()).monitor).toBe("automatic");
+  await exec("arm_track", { trackId: (await takes()).id, armed: false });
+  expect(await takes()).toMatchObject({ armed: false, monitor: "automatic", recording: false });
+  const monitorModes = async () => (await commandTrace(page)).filter((c) => c.command === "set_input_monitor").map((c) => (c.args as { mode?: string }).mode);
+  const sentBefore = (await monitorModes()).length;
+
+  // The headphones come out. Nothing is armed, and the lane is muted all the same.
+  await plug("MacBook Pro Speakers");
+  await expect.poll(async () => (await takes()).monitor).toBe("off");
+  expect((await takes()).armed).toBe(false);
+
+  await pad(page, "record").click();
+  await expectDispatched(page, "loop_record");
+  await expect(page.getByTestId("v3-record")).toHaveClass(/on/);
+  // Rolling, armed, and silent: the mute was in place before the take, not queued behind it.
+  expect(await takes()).toMatchObject({ armed: true, monitor: "off", recording: true });
+  const trace = (await commandTrace(page)).map((c) => `${c.command}${c.command === "set_input_monitor" ? `:${(c.args as { mode?: string }).mode}` : ""}`);
+  expect(trace.lastIndexOf("set_input_monitor:off")).toBeGreaterThan(-1);
+  expect(trace.lastIndexOf("set_input_monitor:off")).toBeLessThan(trace.indexOf("loop_record"));
+  expect((await monitorModes()).slice(sentBefore)).toEqual(["off"]);
+  await pad(page, "stop").click();
+});

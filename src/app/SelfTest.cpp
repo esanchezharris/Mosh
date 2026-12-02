@@ -22112,6 +22112,47 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
             lastMid = landed.getProperty ("lastId", var()).toString();
         }
 
+        // A START THAT CANNOT ROLL, WITH AN EARLIER PASS PRESENT (added 2026-12-02; not yet
+        // run on hardware when written). loop_record is Unguarded for multiplayer, but the
+        // claim asks about the tracks it writes to: a peer's lock on the Takes lane refuses
+        // it before anything is written. This is also the one live way to make a start fail
+        // with an input present, so it carries PR #730 round 3's guarantee: such a start
+        // names no stale pass even though `lastId` is set.
+        {
+            eng.ensurePlaybackContext();
+            auto disarm = cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", false }}));
+            check (ok (disarm) && armedAudioTracks().isEmpty(), "locked claim: Takes disarmed, nothing armed");
+            String takesKey;
+            {
+                const auto snap = ops.snapshot();
+                if (auto* arr = snap["tracks"].getArray())
+                    for (auto& tr : *arr)
+                        if (tr.getProperty ("id", var()).toString() == takesId)
+                            takesKey = tr.getProperty ("logicalId", var()).toString();
+            }
+            check (takesKey.isNotEmpty(), "locked claim: the Takes lane has a logicalId");
+            auto* locks = new DynamicObject();
+            locks->setProperty (juce::Identifier (takesKey), "peer-b");
+            check (ok (cmd (ops, "mp_sync_locks", objN ({ { "active", true }, { "selfPeer", "peer-a" }, { "locks", var (locks) } }))),
+                   "locked claim: a peer locks the Takes lane");
+
+            auto refused = cmd (ops, "loop_record");
+            const auto reason = refused["data"].getProperty ("reason", var()).toString();
+            check (ok (refused) && ! (bool) refused["data"].getProperty ("applied", true),
+                   "locked claim: the start is answered, not rolled (ok, applied:false)");
+            check (reason.startsWith ("blocked: locked by"), "locked claim: the reason names the lock ('" + reason + "')");
+            check (refused["data"].getProperty ("currentId", var()).toString().isEmpty()
+                       && boothLoop().getProperty ("currentId", var()).toString().isEmpty(),
+                   "locked claim: no pass is named, though an earlier one exists (lastId '" + lastMid + "')");
+            check (boothLoop().getProperty ("lastId", var()).toString() == lastMid, "locked claim: lastId did not move");
+            check (! eng.edit().getTransport().isRecording() && armedAudioTracks().isEmpty(),
+                   "locked claim: nothing rolls and the claim armed nothing");
+
+            check (ok (cmd (ops, "mp_sync_locks", objN ({ { "active", false } }))), "locked claim: the multiplayer session ends");
+            auto rearm = cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}));
+            check (ok (rearm) && armedAudioTracks() == StringArray (takesId), "locked claim: Takes armed again, as the last start left it");
+        }
+
         check (ok (cmd (ops, "set_transport", args1 ("action", "record"))), "bypassed stop: TopBar Record starts an ordinary take");
         pump (1500);
         check (eng.edit().getTransport().isRecording(), "bypassed stop: the ordinary take is rolling");

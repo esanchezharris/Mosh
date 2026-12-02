@@ -473,9 +473,20 @@ describe("v3 Booth — the desktop recording pad", () => {
       expect(note()).toBe(HEADPHONES_BACK_NOTE);
     });
 
-    it("leaves an unarmed lane on automatic alone: nothing is heard through it", async () => {
+    // A reopened song: monitoring is back on automatic and nothing is armed. Any loop start
+    // arms the Takes lane and rolls in the same command, so by the time the guard could see
+    // an armed lane the take is running and the mute would wait for its end.
+    it("turns Hear myself off on the Takes lane even while it is NOT armed", async () => {
       setUp(withAudio(live("automatic", false), "External Headphones"));
+      await act(async () => {});
+      expect(calls).toEqual([]);
       await show(withAudio(live("automatic", false), "MacBook Pro Speakers"));
+      expect(calls).toEqual([{ command: "set_input_monitor", args: { trackId: "12", mode: "off" } }]);
+    });
+
+    it("leaves an unarmed lane alone when it is already off", async () => {
+      setUp(withAudio(live("off", false), "External Headphones"));
+      await show(withAudio(live("off", false), "MacBook Pro Speakers"));
       expect(calls).toEqual([]);
     });
 
@@ -550,6 +561,21 @@ describe("v3 Booth — the desktop recording pad", () => {
       render(snapshot(loopState(), "automatic"));
       await act(async () => { monitor()!.click(); });
       expect(host.querySelector('[data-testid="v3-booth-note"]')!.textContent).toContain("no input device");
+    });
+
+    // The engine keeps a mode asked for while no input feeds the lane (queued:true) and the
+    // snapshot shows it: that is a change that took, not "Monitoring unchanged".
+    it("a change the engine queued for a lane with no input yet is not reported as a failure", async () => {
+      useStore.setState({
+        exec: vi.fn(async (command: string, args?: Record<string, unknown>): Promise<CommandResult> => {
+          calls.push({ command, args });
+          return { ok: true, command, data: { trackId: "12", mode: "off", applied: false, queued: true, reason: "no input device" } };
+        }),
+      });
+      render(snapshot(loopState(), "automatic"));
+      await act(async () => { monitor()!.click(); });
+      expect(calls).toEqual([{ command: "set_input_monitor", args: { trackId: "12", mode: "off" } }]);
+      expect(host.querySelector('[data-testid="v3-booth-note"]')).toBeNull();
     });
 
     // 2026-09-24 finding c — a mode change sent mid-take comes back {applied:false,

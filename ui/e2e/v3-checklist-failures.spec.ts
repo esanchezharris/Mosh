@@ -131,6 +131,7 @@ test("headphones pulled out turn Hear myself off, and plugging them back in turn
   await openItem(page, "voice");
   await expect(page.getByTestId("v3-check-monitor")).toHaveText("Hear myself: On");
   expect(await monitorOf(page, TAKES)).toBe("automatic");
+  const sentBefore = (await monitorCommands(page)).length;
 
   await plug(page, SPEAKERS);
   await expect.poll(() => monitorOf(page, TAKES)).toBe("off");
@@ -143,8 +144,9 @@ test("headphones pulled out turn Hear myself off, and plugging them back in turn
   await expect(page.getByTestId("v3-check-monitor")).toHaveText("Hear myself: On");
   await expect(page.getByTestId("v3-check-note")).toHaveText("Headphones are back — Hear myself is on");
   await settled(page, false);
-  // One mute, one restore: the guard did not fight itself on the way.
-  expect((await monitorCommands(page)).slice(-2)).toEqual(["off", "automatic"]);
+  // One mute, one restore, and nothing else since the first unplug: a flap (off, automatic,
+  // off, automatic) or a doubled mute would show up here.
+  expect((await monitorCommands(page)).slice(sentBefore)).toEqual(["off", "automatic"]);
 });
 
 test("a song that opened on speakers gets Hear myself back when headphones go in", async ({ page }) => {

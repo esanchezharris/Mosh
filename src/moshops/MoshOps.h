@@ -864,7 +864,28 @@ private:
         replacement, same as loopCurrent_ above: it was tied to a recording in an Edit that
         is now gone. */
     juce::HashMap<juce::String, int> pendingMonitorModes_;
+    /** A set_input_monitor for a track NO input feeds yet (a reopened project before the
+        first arm; an output fallback that closed the input): track itemID -> the requested
+        MonitorMode, as int. Monitor mode belongs to the input DEVICE, and there is none to
+        write it on, so the request is kept and written the moment an input lands on the
+        track (arm_track, set_track_input, the loop's claim -- before anything rolls). Until
+        then the snapshot reports it as the track's monitor mode. Without this the speaker
+        guard's "off" was dropped with "no input device", and the next arm or loop start
+        opened a live microphone into the loudspeakers. Cleared on a project replacement. */
+    juce::HashMap<juce::String, int> queuedMonitorModes_;
+    /** The queued mode for `track` (or, on the vocal loop's pair, for its partner lane: one
+        microphone), if any. */
+    std::optional<int> queuedMonitorModeFor (te::AudioTrack& track);
+    /** Writes the queued mode for `track` onto `instance`'s device and forgets it. Deferred
+        like any other monitor change while a take rolls. A MIDI input has no monitoring. */
+    void applyQueuedMonitorMode (te::AudioTrack& track, te::InputDeviceInstance& instance);
+    /** The other lane of the vocal loop's Lead / Takes pair, or nullptr. */
+    te::AudioTrack* loopPairPartner (te::AudioTrack& track);
+    /** "blocked: locked by ..." when a multiplayer peer holds `track`'s lock, else empty.
+        For Unguarded commands that reach a track they were not named with. */
+    juce::String peerLockRefusal (te::Track* track);
     juce::String loopAuditionedId_;                              // the pass Review is soloing, if any
+    bool loopCountingInLastTick_ = false;                        // timerCallback: the count-in's falling edge
     /** Per-PROCESS identity: a reload or a relaunch means the phone's authority is stale
         even when the project id is unchanged. */
     juce::String loopHostEpoch_ { juce::Uuid().toString() };

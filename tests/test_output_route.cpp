@@ -200,6 +200,14 @@ TEST_CASE ("output restore: nothing to do", "[output-route][output-restore]")
         f.failedSinceListed = true;
         CHECK (planOutputRestore (f) == OutputRestore::nothing);
     }
+    SECTION ("its bounded open already timed out in this run: never opened again unasked")
+    {
+        auto f = fellBack();
+        f.openTimedOut = true;
+        CHECK (planOutputRestore (f) == OutputRestore::nothing);
+        f.recording = true;       // ...and it is not parked as "wait" either
+        CHECK (planOutputRestore (f) == OutputRestore::nothing);
+    }
     SECTION ("the choice was made under another device type")
     {
         auto f = fellBack();
@@ -210,11 +218,14 @@ TEST_CASE ("output restore: nothing to do", "[output-route][output-restore]")
     }
 }
 
-TEST_CASE ("output route watcher: reads this machine's hardware and lets go of it", "[output-route][output-route-watcher]")
+TEST_CASE ("output route watcher: builds and lets go; a name nothing has reads unknown", "[output-route][output-route-watcher]")
 {
-    int calls = 0;
+    // What this proves: the watcher constructs and destructs with the system listeners, and
+    // a name no device has is "not found / unknown". It does NOT exercise the per-device
+    // listeners (that needs a real device name: the hidden HAL dump below, and the live
+    // smoke) nor the callback (there is no message loop in this binary).
     {
-        OutputRouteWatcher watcher ([&calls] { ++calls; });
+        OutputRouteWatcher watcher ([] {});
 
         // A name nothing has: not found, unknown.
         watcher.setOutputName ("no such output device 7f3a");
@@ -224,17 +235,9 @@ TEST_CASE ("output route watcher: reads this machine's hardware and lets go of i
 
         watcher.setOutputName ({});
         CHECK_FALSE (watcher.facts().found);
-
-        // Re-pointing it repeatedly adds and removes the device listeners cleanly.
-        for (int i = 0; i < 3; ++i)
-        {
-            watcher.setOutputName ("no such output device 7f3a");
-            watcher.setOutputName ({});
-        }
+        CHECK (watcher.facts().name.isEmpty());
+        CHECK (watcher.route() == OutputRoute::unknown);
     }
-    // Destroyed with nothing delivered: no callback ran (there is no message loop here,
-    // and a dead watcher's queued notification must do nothing).
-    CHECK (calls == 0);
     CHECK (OutputRouteWatcher::supported() == (bool) JUCE_MAC);
 }
 

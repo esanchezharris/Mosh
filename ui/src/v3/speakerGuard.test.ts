@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { Snapshot, Track } from "../types";
 import {
   GUARD_INITIAL, HEADPHONES_BACK_NOTE, HEADPHONES_BACK_PENDING_NOTE, SPEAKER_MUTE_PENDING_NOTE,
-  createSpeakerGuard, guardAdopt, guardObserve, guardResult, guardUserToggled, guardViewOf, isHeardLive,
-  speakerMutedNote,
+  createSpeakerGuard, guardAdopt, guardObserve, guardRestored, guardResult, guardUserToggled, guardViewOf, isHeardLive,
+  speakerMuteFailedNote, speakerMutedNote,
   type GuardAction, type GuardRoute, type GuardState, type GuardTrack, type GuardView,
 } from "./speakerGuard";
 import { outputRouteOf } from "./vocalSetup";
@@ -16,19 +16,21 @@ const PHONES = "External Headphones";
 const USB = "Scarlett 2i2";
 
 const t = (id: string, over: Partial<GuardTrack> = {}): GuardTrack =>
-  ({ id, monitor: "automatic", armed: true, device: `track:${id}`, ...over });
+  ({ id, monitor: "automatic", armed: true, hasInput: true, device: `track:${id}`, ...over });
 const view = (outputDevice: string, route: GuardRoute, tracks: GuardTrack[], projectEpoch = 1): GuardView =>
   ({ projectEpoch, outputDevice, route, tracks });
 
-/** Feed views through the reducer, answering every mute as applied and showing the result
- *  in the next view the caller gives. Returns the state and every action asked for. */
+/** Feed views through the reducer, answering every mute and every restore as applied and
+ *  showing the result in the next view the caller gives. Returns the state and every action
+ *  asked for. */
 function drive(start: GuardState, views: GuardView[]): { state: GuardState; actions: GuardAction[] } {
   let state = start;
   const all: GuardAction[] = [];
   for (const v of views) {
     const step = guardObserve(state, v);
     state = step.state;
-    for (const a of step.actions) if (a.kind === "mute") state = guardResult(state, a.device, a.trackId, true);
+    for (const a of step.actions)
+      state = a.kind === "mute" ? guardResult(state, a.device, a.trackId, true) : guardRestored(state, a.device, a.trackId, true);
     all.push(...step.actions);
   }
   return { state, actions: all };
@@ -42,6 +44,9 @@ describe("which tracks the microphone is heard through", () => {
     [{ armed: true, monitor: "on" }, true],
     [{ armed: true, monitor: "off" }, false],
     [{ armed: false, monitor: "off" }, false],
+    // The engaged loop's Takes lane: any loop start arms it and rolls in the same command.
+    [{ armed: false, willArm: true, monitor: "automatic" }, true],
+    [{ armed: false, willArm: true, monitor: "off" }, false],
   ] as const)("%o → %s", (track, heard) => expect(isHeardLive(track)).toBe(heard));
 });
 
@@ -83,11 +88,29 @@ describe("guardViewOf", () => {
     expect(guardViewOf(snap, 7)).toEqual({
       projectEpoch: 7, outputDevice: USB, route: "unknown",
       tracks: [
-        { id: "1", monitor: "automatic", armed: true, device: "device:mic" },
-        { id: "2", monitor: "on", armed: false, device: "device:mic" },
-        { id: "3", monitor: "automatic", armed: true, device: "track:3" },
+        { id: "1", monitor: "automatic", armed: true, hasInput: true, device: "device:mic" },
+        { id: "2", monitor: "on", armed: false, hasInput: true, device: "device:mic" },
+        { id: "3", monitor: "automatic", armed: true, hasInput: true, device: "track:3" },
       ],
     });
+  });
+  it("reads the engaged loop's Lead and Takes lanes as ONE microphone, and Takes as about to be armed", () => {
+    const audio = { type: "CoreAudio", outputDevice: SPEAKERS, inputDevice: "", sampleRate: 48000, bufferSize: 128, outputRoute: "speakers" };
+    const loop = { engaged: true, leadTrackId: "11", takesTrackId: "12" };
+    const noChoice = { tracks: [track("11", { hasInput: false }), track("12", { armed: true, hasInput: true }), track("13")], audio, loop } as unknown as Snapshot;
+    expect(guardViewOf(noChoice, 1).tracks).toEqual([
+      { id: "11", monitor: "automatic", armed: false, hasInput: false, device: "pair:12" },
+      { id: "12", monitor: "automatic", armed: true, hasInput: true, willArm: true, device: "pair:12" },
+      { id: "13", monitor: "automatic", armed: false, hasInput: true, device: "track:13" },
+    ]);
+    // A chosen input names the pair's device: Takes' choice first, as the loop's claim reads it.
+    const chosen = { tracks: [track("11", { input: { deviceID: "usb", kind: "wave" } }), track("12", { input: { deviceID: "mic", kind: "wave" } })], audio, loop } as unknown as Snapshot;
+    expect(guardViewOf(chosen, 1).tracks.map((x) => x.device)).toEqual(["device:mic", "device:mic"]);
+    const leadOnly = { tracks: [track("11", { input: { deviceID: "usb", kind: "wave" } }), track("12")], audio, loop } as unknown as Snapshot;
+    expect(guardViewOf(leadOnly, 1).tracks.map((x) => x.device)).toEqual(["device:usb", "device:usb"]);
+    // A loop that is not engaged pairs nothing.
+    const idle = { tracks: [track("11"), track("12")], audio, loop: { ...loop, engaged: false } } as unknown as Snapshot;
+    expect(guardViewOf(idle, 1).tracks.map((x) => [x.device, x.willArm])).toEqual([["track:11", undefined], ["track:12", undefined]]);
   });
   it("a snapshot with no audio block is an unknown route, never speakers", () => {
     expect(guardViewOf({ tracks: [] } as unknown as Snapshot, 1)).toEqual({ projectEpoch: 1, outputDevice: "", route: "unknown", tracks: [] });
@@ -271,13 +294,136 @@ describe("the guard's rules", () => {
     expect(back.actions).toEqual([{ kind: "restore", device: "track:12", trackId: "12", mode: "automatic" }]);
   });
 
-  it("a refused mute is not retried until the output changes", () => {
+  it("a refused mute is not resent while nothing changes, and is tried again when the output moves", () => {
     const first = guardObserve(GUARD_INITIAL, view(SPEAKERS, "speakers", [t("12")]));
     const failed = guardResult(first.state, "track:12", "12", false);
     expect(guardObserve(failed, view(SPEAKERS, "speakers", [t("12")])).actions).toEqual([]);
+    expect(guardObserve(failed, view(SPEAKERS, "speakers", [t("12")])).actions).toEqual([]);   // no loop
     const phones = guardObserve(failed, view(PHONES, "headphones", [t("12")]));
     expect(phones.actions).toEqual([]);                     // nothing was muted, nothing to restore
     expect(guardObserve(phones.state, view(SPEAKERS, "speakers", [t("12")])).actions).toHaveLength(1);
+  });
+
+  // The Apple Silicon unplug: the fallback to the speakers closes the input too, and the
+  // route event reaches the guard while the tracks are still the old ones (armed, heard).
+  it("a mute refused because the input had just closed does not block the next one", () => {
+    const first = guardObserve(GUARD_INITIAL, view(SPEAKERS, "speakers", [t("12")]));
+    expect(first.actions).toHaveLength(1);
+    let state = guardResult(first.state, "track:12", "12", false);          // "no input device"
+    // The refresh: the track lost its input, and reads unarmed / automatic by default.
+    const closed = guardObserve(state, view(SPEAKERS, "speakers", [t("12", { armed: false, hasInput: false })]));
+    expect(closed.actions).toEqual([]);
+    expect(closed.state.mutes).toEqual({});                 // the refusal is forgotten, not kept as a block
+    // The next arm reopens the input: still on speakers, so it is muted. This is the retry
+    // the old guard never made (it waited for the OUTPUT to change).
+    const armed = guardObserve(closed.state, view(SPEAKERS, "speakers", [t("12")]));
+    expect(armed.actions).toEqual([{ kind: "mute", device: "track:12", trackId: "12", outputDevice: SPEAKERS }]);
+    state = guardResult(armed.state, "track:12", "12", true);
+    expect(state.mutes["track:12"].status).toBe("pending");
+  });
+
+  it("mutes the engaged loop's Takes lane before it is armed: a loop start arms and rolls at once", () => {
+    const lead = t("11", { armed: false, hasInput: false, device: "pair:12" });
+    const takes = t("12", { armed: false, willArm: true, device: "pair:12" });
+    const { actions } = drive(GUARD_INITIAL, [view(SPEAKERS, "speakers", [lead, takes])]);
+    expect(actions).toEqual([{ kind: "mute", device: "pair:12", trackId: "12", outputDevice: SPEAKERS }]);
+    // An ordinary unarmed track on automatic is still left alone.
+    expect(drive(GUARD_INITIAL, [view(SPEAKERS, "speakers", [t("13", { armed: false })])]).actions).toEqual([]);
+  });
+
+  // The owner's state: the Lead is armed by hand over speakers, then a loop start moves the
+  // microphone to the Takes lane. The Lead then has no input and reads "automatic" by default.
+  describe("a mute follows the microphone between the Lead and Takes", () => {
+    const pair = { device: "pair:12" };
+    const leadLive = t("11", pair);
+    const takesIdle = t("12", { ...pair, armed: false, hasInput: false });
+    const leadMuted = t("11", { ...pair, monitor: "off" });
+    const leadGone = t("11", { ...pair, armed: false, hasInput: false });                 // lost the mic: default mode
+    const takesMuted = t("12", { ...pair, monitor: "off", willArm: true });
+
+    it("mute on the Lead → claim to Takes → headphones back restores Hear on Takes", () => {
+      const { state, actions } = drive(GUARD_INITIAL, [
+        view(PHONES, "headphones", [leadLive, takesIdle]),
+        view(SPEAKERS, "speakers", [leadLive, takesIdle]),
+        view(SPEAKERS, "speakers", [leadMuted, takesIdle]),
+        view(SPEAKERS, "speakers", [leadGone, takesMuted]),      // loop_record claimed the microphone
+      ]);
+      expect(actions).toEqual([{ kind: "mute", device: "pair:12", trackId: "11", outputDevice: SPEAKERS }]);
+      expect(state.override).toBe(false);                        // nobody turned anything on
+      expect(state.mutes["pair:12"]).toMatchObject({ trackId: "12", status: "muted", mode: "automatic" });
+      const back = guardObserve(state, view(PHONES, "headphones", [leadGone, takesMuted]));
+      expect(back.actions).toEqual([{ kind: "restore", device: "pair:12", trackId: "12", mode: "automatic" }]);
+    });
+
+    it("the mirror: muted through Takes, then the Lead is armed by hand", () => {
+      const takesLive = t("12", { ...pair, willArm: true });
+      const { state } = drive(GUARD_INITIAL, [
+        view(PHONES, "headphones", [leadGone, takesLive]),
+        view(SPEAKERS, "speakers", [leadGone, takesLive]),
+        view(SPEAKERS, "speakers", [leadGone, takesMuted]),
+        // arm_track on the Lead moves the microphone there; Takes reads its default again.
+        view(SPEAKERS, "speakers", [leadMuted, t("12", { ...pair, armed: false, hasInput: false, willArm: true })]),
+      ]);
+      expect(state.override).toBe(false);
+      expect(state.mutes["pair:12"]).toMatchObject({ trackId: "11", status: "muted" });
+      const back = guardObserve(state, view(PHONES, "headphones", [leadMuted, t("12", { ...pair, armed: false, hasInput: false, willArm: true })]));
+      expect(back.actions).toEqual([{ kind: "restore", device: "pair:12", trackId: "11", mode: "automatic" }]);
+    });
+
+    it("a lane with NO input reading 'automatic' is never taken for someone turning Hear on", () => {
+      // Neither lane has the microphone for a moment (the input closed): keep the mute.
+      const { state } = drive(GUARD_INITIAL, [
+        view(SPEAKERS, "speakers", [leadLive, takesIdle]),
+        view(SPEAKERS, "speakers", [leadMuted, takesIdle]),
+        view(SPEAKERS, "speakers", [leadGone, takesIdle]),
+      ]);
+      expect(state.override).toBe(false);
+      expect(state.mutes["pair:12"]).toMatchObject({ status: "muted" });
+    });
+
+    it("a lane that HAS the microphone and reads on again is still the singer's choice", () => {
+      const { state } = drive(GUARD_INITIAL, [
+        view(SPEAKERS, "speakers", [leadLive, takesIdle]),
+        view(SPEAKERS, "speakers", [leadMuted, takesIdle]),
+        view(SPEAKERS, "speakers", [leadGone, t("12", { ...pair, willArm: true })]),   // Takes has it, and it is on
+      ]);
+      expect(state.override).toBe(true);
+      expect(state.mutes).toEqual({});
+    });
+  });
+
+  it("keeps the mute until the engine has answered the restore, and asks again after a refusal", () => {
+    const muted = drive(GUARD_INITIAL, [
+      view(PHONES, "headphones", [t("12")]),
+      view(SPEAKERS, "speakers", [t("12")]),
+      view(SPEAKERS, "speakers", [t("12", { monitor: "off" })]),
+    ]).state;
+    const back = guardObserve(muted, view(PHONES, "headphones", [t("12", { monitor: "off" })]));
+    expect(back.actions.map((a) => a.kind)).toEqual(["restore"]);
+    expect(back.state.mutes["track:12"]).toMatchObject({ status: "restoring" });    // not forgotten yet
+    expect(guardObserve(back.state, view(PHONES, "headphones", [t("12", { monitor: "off" })])).actions).toEqual([]);   // in flight: once
+
+    // Refused (the track had lost its input): still the guard's, not asked again in a loop…
+    const refused = guardRestored(back.state, "track:12", "12", false);
+    expect(refused.mutes["track:12"]).toMatchObject({ status: "muted" });
+    const same = guardObserve(refused, view(PHONES, "headphones", [t("12", { monitor: "off" })]));
+    expect(same.actions).toEqual([]);
+    // …and asked again as soon as the track changes (an input lands on it).
+    const changed = guardObserve(same.state, view(PHONES, "headphones", [t("12", { monitor: "off", armed: false })]));
+    expect(changed.actions).toEqual([{ kind: "restore", device: "track:12", trackId: "12", mode: "automatic" }]);
+    expect(guardRestored(changed.state, "track:12", "12", true).mutes).toEqual({});
+
+    // A refused restore is also tried again when the output goes away and comes back.
+    const out = guardObserve(same.state, view(SPEAKERS, "speakers", [t("12", { monitor: "off" })]));
+    expect(out.actions).toEqual([]);
+    expect(guardObserve(out.state, view(PHONES, "headphones", [t("12", { monitor: "off" })])).actions.map((a) => a.kind)).toEqual(["restore"]);
+  });
+
+  it("a late restore answer for a mute the singer already took over changes nothing", () => {
+    const muted = drive(GUARD_INITIAL, [view(SPEAKERS, "speakers", [t("12")]), view(SPEAKERS, "speakers", [t("12", { monitor: "off" })])]).state;
+    const back = guardObserve(muted, view(PHONES, "headphones", [t("12", { monitor: "off" })])).state;
+    const taken = guardUserToggled(back, "track:12", false);
+    expect(guardRestored(taken, "track:12", "12", true)).toBe(taken);
   });
 
   it("a mute still in flight when the headphones return is restored once it has landed", () => {
@@ -359,14 +505,47 @@ describe("the guard store", () => {
     expect(store.getState().note).toBe(HEADPHONES_BACK_PENDING_NOTE);
   });
 
-  it("a refused mute says nothing and is not sent again", async () => {
-    const { calls, store } = make(() => ({ ok: false, deferred: false }));
+  it("a refused mute is said out loud, not resent while nothing changes, and resent when the track does", async () => {
+    let refuse = true;
+    const { calls, store } = make(() => ({ ok: !refuse, deferred: false }));
     store.getState().observe(view(SPEAKERS, "speakers", [t("12")]));
     await settle();
     store.getState().observe(view(SPEAKERS, "speakers", [t("12")]));
     await settle();
     expect(calls).toHaveLength(1);
-    expect(store.getState().note).toBeNull();
+    expect(store.getState().note).toBe(speakerMuteFailedNote(SPEAKERS));
+    expect(store.getState().note).toMatch(/could not be turned off/);
+    // The input closed with the output (the refresh), then the singer arms again.
+    store.getState().observe(view(SPEAKERS, "speakers", [t("12", { armed: false, hasInput: false })]));
+    await settle();
+    expect(calls).toHaveLength(1);
+    refuse = false;
+    store.getState().observe(view(SPEAKERS, "speakers", [t("12")]));
+    await settle();
+    expect(calls).toEqual([{ trackId: "12", mode: "off" }, { trackId: "12", mode: "off" }]);
+    expect(store.getState().note).toBe(speakerMutedNote(SPEAKERS));
+  });
+
+  it("a refused restore keeps the mute, says nothing false, and goes again when the track changes", async () => {
+    let refuseRestore = true;
+    const { calls, store } = make((call) => ({ ok: call.mode === "off" || !refuseRestore, deferred: false }));
+    store.getState().observe(view(SPEAKERS, "speakers", [t("12")]));
+    await settle();
+    store.getState().observe(view(SPEAKERS, "speakers", [t("12", { monitor: "off" })]));
+    store.getState().observe(view(PHONES, "headphones", [t("12", { monitor: "off" })]));
+    await settle();
+    expect(calls.map((c) => c.mode)).toEqual(["off", "automatic"]);
+    expect(store.getState().note).toBe(speakerMutedNote(SPEAKERS));           // no "Headphones are back" for a restore that did not land
+    expect(store.getState().guard.mutes["track:12"]).toMatchObject({ status: "muted" });
+    store.getState().observe(view(PHONES, "headphones", [t("12", { monitor: "off" })]));
+    await settle();
+    expect(calls).toHaveLength(2);                                            // not hammered
+    refuseRestore = false;
+    store.getState().observe(view(PHONES, "headphones", [t("12", { monitor: "off", armed: false })]));
+    await settle();
+    expect(calls.map((c) => c.mode)).toEqual(["off", "automatic", "automatic"]);
+    expect(store.getState().note).toBe(HEADPHONES_BACK_NOTE);
+    expect(store.getState().guard.mutes).toEqual({});
   });
 
   it("userToggled finds the track's device, and only overrides on speakers", async () => {

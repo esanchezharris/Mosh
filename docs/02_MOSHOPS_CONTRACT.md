@@ -409,6 +409,10 @@ sound (absent when every note it covers reaches a narrower one); `durationSec`,
   command, with no `ended` between); `file` is the recording file, which is the landed clip's
   `sourceFile`. One `{takes: [], ended: true}` when the transport leaves record. Details and the
   engine facts behind it: `docs/ENGINE_API_NOTES.md`.
+- `loop` — the `loop_state` object. Besides the phone-presence edge it is sent, with a
+  `snapshot_invalidated`, from the 30 Hz timer at the moment a pass stops counting in (the
+  downbeat): `phase` is computed when it is read, and the desktop gates Keep / Again on
+  `phase === "count_in"`, so without this they stayed dark for the whole take.
 - `audio_route` — `{outputRoute: "speakers" | "headphones" | "unknown", outputDevice}`, sent when the
   route or the open output's name changes (headphones pulled or plugged in, a device picked, the
   intended output put back). Not a command and never in the JSONL log; it comes **without** a
@@ -499,3 +503,27 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
 *`freeze_layer` / `unfreeze_layer` (2026-07-26): freeze keeps the rendered audio and DISARMS the Phase-3 reactive loop — it sets `ids::reactive=false`, the flag `reactiveTouch` gates on, so edits stop re-rendering the layer. It also writes `status="frozen"`, but that is only a label: a later `set_render_param` overwrites it with `"dirty"` while the layer stays frozen, so the snapshot's `renderLayer.reactive` is the ONLY reliable read of the freeze (a UI keying on `status` loses the badge at the first knob turn). `unfreeze_layer` re-arms the loop and reports `"dirty"` rather than `"ready"` — edits made while frozen deliberately skipped their re-render, so freshness cannot be claimed. Both are undoable, one transaction each. Until this landed, freeze wrote the label and nothing else: nothing read it, no thaw existed, and a "frozen" layer re-rendered on the very next edit.*
 
 *TASTE-002 (2026-07-19): the in-place overhaul (PR #185) removed accept/reject from the wave loop, so the flywheel stalled. The restored spigot: `reset_render_layer` logs as the workflow's explicit **negative** label, and a successful `save` / `export_audio` sweeps every still-applied (`appliedInPlace`, not bypassed) layer and logs one `render_kept` line — a **soft positive**, deduped on layerId per process. `render_kept` is a log-line type, NOT an executable command. All three carry `{clipId, layerId, cacheKey, adapter}` so each label joins to its render artifact. Consumer: `service/taste/census.py` (branch `claude/taste-loop-week1`) — explicit labels supersede a same-segment `render_kept`.*
+
+## Monitoring with no input on the track, and what a loop start writes (2026-12-02)
+
+- `set_input_monitor` on a track **no input feeds** (a reopened project before the first arm, an
+  output fallback that closed the input) answers `applied:false, queued:true, reason:"no input
+  device"`. The mode is kept per track (`queuedMonitorModes_`, cleared on a project replacement),
+  reported as that track's `monitor` in the snapshot, and written on the input device the moment an
+  input lands on the track: in `arm_track` (before the arm), `set_track_input`, and the loop's claim
+  (before the arm, so before anything rolls). On the vocal loop's Lead / Takes pair the two lanes are
+  one microphone: a request aimed at the lane that has no input is applied through the lane that has
+  it, and a queued mode is the pair's.
+- The loop's claim (`loop_record`, and a Keep / Again restart that is not a no-op) logs what it
+  changed as the commands that would have done it, all `undoable:false`: `arm_track {armed:false}`
+  per disarmed track, `set_track_input` on a retarget, `arm_track {armed:true}` for Takes, and
+  `set_input_monitor` when the monitor mode changed. The no-op restart logs nothing.
+- `loop_record` stays `Unguarded` for multiplayer, but the claim asks about the tracks it writes to
+  (`recording::loopClaimTouchedTracks`: every track it would disarm, then Takes) before the first
+  write. A peer's lock on any of them refuses the start (`applied:false`, `reason: "blocked: locked
+  by …"`) with nothing changed. A no-op restart touches no track and is never refused this way.
+- `set_track_input` answers to the partner lane's lock only when the choice is mirrored: a MIDI
+  controller is never mirrored, so it is checked against the named track alone.
+- The claim is validated before its first write: a retarget whose input is still recording is
+  refused (`Stop recording before starting a take`) instead of failing after the disarms.
+

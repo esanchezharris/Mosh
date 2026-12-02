@@ -4,6 +4,7 @@
 #include "moshops/RecoveryIds.h"
 #include "files/DirectoryListing.h"
 #include "MoshOpsInternal.h"
+#include "LoopRecordTarget.h"
 #include "AgentMemoryStore.h"
 #include "DrumPattern.h"
 #include "AutomationMode.h"
@@ -632,6 +633,19 @@ void MoshOps::timerCallback()
     if (auto frame = recWaveFrame(); ! frame.isVoid())
         emit ("rec_wave", frame);
 
+    // The loop's count-in ends at the downbeat, with no command to say so: say it here.
+    {
+        const bool countingIn = loopCurrent_.active
+            && recording::loopInCountIn (transport.isRecording(), transport.getPosition().inSeconds(),
+                                         loopQnToSeconds (loopCurrent_.entryQn));
+        if (recording::loopCountInJustEnded (loopCountingInLastTick_, countingIn))
+        {
+            emit ("loop", loopStateVar());
+            emitSnapshotInvalidated();
+        }
+        loopCountingInLastTick_ = countingIn;
+    }
+
     // Master spectral feed (Moshi reactivity). Only live with a real playback context
     // (an audio device) — headless / --selftest has none, so the tap is NEVER inserted
     // and the edit state is untouched. One zero on the play→stop edge so Moshi settles.
@@ -1208,12 +1222,22 @@ std::vector<juce::String> MoshOps::lockKeysFor (LockManager::Scope scope,
             // set_track_input on either lane of the vocal loop's Lead / Takes pair writes
             // the choice on BOTH lanes and retargets whichever records, so a peer's lock on
             // the other lane has to refuse it too.
+            // A MIDI controller is never mirrored (planTrackInputPair), so it does not
+            // answer to the other lane's lock.
             if (command == "set_track_input")
             {
+                auto* chosen = eng.engine().getDeviceManager().findInputDeviceForID (
+                    args.getProperty ("deviceID", var()).toString());
+                const bool midi = chosen != nullptr && chosen->isMidi();
                 auto* lead = loopLeadTrack();
                 auto* takes = loopTakesTrack();
-                if (lead != nullptr && takes != nullptr && (t == lead || t == takes))
-                    addTrackKey (t == lead ? takes : lead);
+                recording::TrackInputPairRequest pairRequest;
+                pairRequest.trackId = t->itemID.toString();
+                pairRequest.leadId  = lead  != nullptr ? lead->itemID.toString()  : juce::String();
+                pairRequest.takesId = takes != nullptr ? takes->itemID.toString() : juce::String();
+                pairRequest.isMidiDevice = midi;
+                if (const auto pair = recording::planTrackInputPair (pairRequest); pair.paired)
+                    addTrackKey (findTrack (pair.partnerId));
             }
             return keys;
         }
@@ -4154,6 +4178,10 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
     // InputDevice behind the instance (per-device, surfaced per-track).
     {
         bool armed = false; juce::String monitor = "automatic"; bool hasInput = false;
+        // No input feeds the track yet: a mode asked for meanwhile is what it will have.
+        if (const auto queued = queuedMonitorModeFor (t))
+            monitor = *queued == (int) te::InputDevice::MonitorMode::off ? "off"
+                    : *queued == (int) te::InputDevice::MonitorMode::on  ? "on" : "automatic";
         juce::String inputType = "wave"; juce::String midiInputName;
         for (auto* inst : eng.edit().getAllInputDevices())
             if (inst != nullptr && te::isOnTargetTrack (*inst, t, 0))
@@ -4608,6 +4636,7 @@ void MoshOps::emitProjectReplaced (const juce::String& reason)
     // is meaningless once that Edit is gone: drop it rather than applying a stale intent to
     // whatever the new project's input devices happen to be.
     pendingMonitorModes_.clear();
+    queuedMonitorModes_.clear();
     txnFingerprintRevision_ = -1;
     auto* payload = new DynamicObject();
     payload->setProperty ("projectReplaced", true);

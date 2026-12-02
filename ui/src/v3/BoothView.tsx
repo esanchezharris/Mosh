@@ -28,7 +28,6 @@ import { InputMeter } from "./InputMeter";
 // mic into laptop speakers howls.
 
 // The pads and the Lead pick live in loopPads.ts (shared with the quick record strip).
-export { isLeadCandidate, pickLeadTrack } from "./loopPads";
 
 export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   const loop = snapshot.loop;
@@ -90,7 +89,10 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   // pending until the take ends).
   const setMonitor = async (takesTrackId: string, targetMode: "off" | "automatic"): Promise<boolean> => {
     const result = await run("set_input_monitor", { trackId: takesTrackId, mode: targetMode });
-    const data = result?.ok ? result.data as { applied?: unknown; deferred?: unknown; reason?: unknown } | undefined : undefined;
+    const data = result?.ok ? result.data as { applied?: unknown; deferred?: unknown; queued?: unknown; reason?: unknown } | undefined : undefined;
+    // No input feeds the lane yet: the engine keeps the mode (the snapshot shows it) and
+    // writes it on the input before the lane is armed.
+    if (data?.queued === true) return true;
     if (data?.deferred === true) {
       // Recording is still rolling (2026-09-24 finding c): the change is honestly pending,
       // not applied -- show that instead of a toggle that looks like it did nothing.

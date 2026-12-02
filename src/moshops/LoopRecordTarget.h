@@ -152,6 +152,20 @@ inline juce::String loopNoInputReason()
         "The Takes lane has no usable input \xe2\x80\x94 pick one in the track's In menu"));
 }
 
+/** The tracks a claim writes to, in the order it writes: every track it disarms, then the
+    Takes lane. Empty for a no-op (the Keep / Again restart) and for a plan that cannot roll.
+    loop_record is Unguarded for multiplayer (the loop is a transport), so these are the
+    tracks whose peer locks the claim has to ask about itself, before the first write. */
+inline std::vector<juce::String> loopClaimTouchedTracks (const LoopClaimPlan& plan,
+                                                         const juce::String& takesId)
+{
+    if (! plan.usable() || plan.isNoOp())
+        return {};
+    auto touched = plan.disarm;
+    touched.push_back (takesId);
+    return touched;
+}
+
 /** startRecord() returned but the transport, or the Takes input, is not recording. */
 inline juce::String loopStartFailedReason()
 {
@@ -170,6 +184,15 @@ inline juce::String loopCountInRefusal()
 inline bool loopInCountIn (bool recording, double positionSec, double entrySec)
 {
     return recording && positionSec < entrySec;
+}
+
+/** The downbeat. loop_state's phase is computed when it is read, and the desktop reads it
+    only on a snapshot -- so the moment a pass stops counting in has to be SAID (a "loop"
+    event and a snapshot refresh), or the desktop's Keep / Again, which are dark during the
+    count-in, stay dark for the whole take. (The phone polls loop_state and needs nothing.) */
+inline bool loopCountInJustEnded (bool wasCountingIn, bool countingInNow)
+{
+    return wasCountingIn && ! countingInNow;
 }
 
 /** Why Keep / Again found no pass after the stop. With the claim in place a take cannot

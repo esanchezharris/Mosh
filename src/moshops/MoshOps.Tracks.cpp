@@ -874,6 +874,9 @@ juce::var MoshOps::cmdSetTrackInput (const juce::var& args)
             if (device.getMonitorMode() != *carriedMonitor)
                 device.setMonitorMode (*carriedMonitor);
         }
+        // ...and a mode asked for while no input fed the lane wins over the carried one.
+        if (auto* lane = dynamic_cast<te::AudioTrack*> (effective); lane != nullptr && ! wantMidi)
+            applyQueuedMonitorMode (*lane, *chosen);
         if (! wantMidi)
             switch (device.getMonitorMode())
             {
@@ -1269,6 +1272,10 @@ juce::var MoshOps::cmdArmTrack (const juce::var& args)
 
     if (target != nullptr)
     {
+        // A monitor mode asked for while no input fed this track goes on first, so an arm
+        // never opens a microphone the speaker guard had already asked to be silent.
+        if (auto* audioTrack = dynamic_cast<te::AudioTrack*> (track))
+            applyQueuedMonitorMode (*audioTrack, *target);
         target->setRecordingEnabled (track->itemID, armed);
         applied = true;
     }
@@ -1544,6 +1551,63 @@ void MoshOps::measureLandedClipPeak (te::Clip& c)
     c.state.setProperty (ids::moshPeakLevel, (double) peak, nullptr);   // non-undoable metadata
 }
 
+te::AudioTrack* MoshOps::loopPairPartner (te::AudioTrack& track)
+{
+    auto* lead = loopLeadTrack();
+    auto* takes = loopTakesTrack();
+    if (lead == nullptr || takes == nullptr || lead == takes)
+        return nullptr;
+    return &track == lead ? takes : &track == takes ? lead : nullptr;
+}
+
+std::optional<int> MoshOps::queuedMonitorModeFor (te::AudioTrack& track)
+{
+    if (queuedMonitorModes_.size() == 0)
+        return {};
+    const auto id = track.itemID.toString();
+    if (queuedMonitorModes_.contains (id))
+        return queuedMonitorModes_[id];
+    if (auto* partner = loopPairPartner (track))
+        if (const auto partnerId = partner->itemID.toString(); queuedMonitorModes_.contains (partnerId))
+            return queuedMonitorModes_[partnerId];
+    return {};
+}
+
+void MoshOps::applyQueuedMonitorMode (te::AudioTrack& track, te::InputDeviceInstance& instance)
+{
+    const auto queued = queuedMonitorModeFor (track);
+    if (! queued.has_value())
+        return;
+    queuedMonitorModes_.remove (track.itemID.toString());
+    if (auto* partner = loopPairPartner (track))
+        queuedMonitorModes_.remove (partner->itemID.toString());
+
+    auto& device = instance.getInputDevice();
+    if (device.isMidi())
+        return;
+    const auto mode = (te::InputDevice::MonitorMode) *queued;
+    if (recording::shouldDeferMonitorChange (eng.edit().getTransport().isRecording(),
+                                             device.getMonitorMode() != mode))
+    {
+        pendingMonitorModes_.set (device.getDeviceID(), (int) mode);
+        return;
+    }
+    pendingMonitorModes_.remove (device.getDeviceID());
+    if (device.getMonitorMode() != mode)
+        device.setMonitorMode (mode);
+}
+
+juce::String MoshOps::peerLockRefusal (te::Track* track)
+{
+    if (track == nullptr || ! lockManager_.isActive() || applyingRemote_)
+        return {};
+    const auto key = logicalid::track (track->state);
+    if (key.isEmpty())
+        return {};
+    const auto decision = lockManager_.decide (LockManager::Scope::Track, key);
+    return decision.allow ? juce::String() : "blocked: " + decision.reason;
+}
+
 juce::var MoshOps::cmdSetInputMonitor (const juce::var& args)
 {
     auto* track = findTrack (args.getProperty ("trackId", var()).toString());
@@ -1571,10 +1635,42 @@ juce::var MoshOps::cmdSetInputMonitor (const juce::var& args)
     // Monitor mode is a property of the shared InputDevice (the *device*, not the
     // instance) — two tracks fed by the same physical input share one monitor mode.
     // Headless getAllInputDevices() is empty → no-op, applied:false (never an error).
+    //
+    // On the vocal loop's Lead / Takes pair the microphone sits on whichever lane records
+    // (the loop's claim moves it), so a request aimed at the lane that has just lost it is
+    // a request for the same microphone: it is applied through the partner.
     bool applied = false;
     bool deferred = false;
-    for (auto* inst : eng.edit().getAllInputDevices())
-        if (inst != nullptr && te::isOnTargetTrack (*inst, *track, 0))
+    bool queued = false;
+    auto instanceOn = [this] (te::AudioTrack* lane) -> te::InputDeviceInstance*
+    {
+        if (lane != nullptr)
+            for (auto* inst : eng.edit().getAllInputDevices())
+                if (inst != nullptr && te::isOnTargetTrack (*inst, *lane, 0))
+                    return inst;
+        return nullptr;
+    };
+    auto* audioTrack = dynamic_cast<te::AudioTrack*> (track);
+    auto* carrier = instanceOn (audioTrack);
+    if (carrier == nullptr && audioTrack != nullptr)
+        if (auto* partner = loopPairPartner (*audioTrack))
+            if (auto* onPartner = instanceOn (partner); onPartner != nullptr && ! onPartner->getInputDevice().isMidi())
+                carrier = onPartner;
+    if (audioTrack != nullptr)
+    {
+        // The latest request wins over anything queued for this track (or its pair).
+        queuedMonitorModes_.remove (audioTrack->itemID.toString());
+        if (auto* partner = loopPairPartner (*audioTrack))
+            queuedMonitorModes_.remove (partner->itemID.toString());
+        // No input feeds the track at all: keep the request for when one does.
+        if (carrier == nullptr)
+        {
+            queuedMonitorModes_.set (audioTrack->itemID.toString(), (int) mode);
+            queued = true;
+        }
+    }
+    for (auto* inst : { carrier })
+        if (inst != nullptr)
         {
             auto& device = inst->getInputDevice();
             // setMonitorMode calls Tracktion's restartAllTransports() the instant the mode
@@ -1619,6 +1715,9 @@ juce::var MoshOps::cmdSetInputMonitor (const juce::var& args)
     // "no input device" -- it must not read as a change that took effect but silently did
     // nothing. `deferred` lets a caller (and the vitest/smoke below) tell the two apart.
     if (deferred) data->setProperty ("deferred", true);
+    // Not applied, not lost: it is what the track's input gets when one lands on it, and
+    // what the snapshot shows as the track's monitor mode until then.
+    if (queued) data->setProperty ("queued", true);
     if (! applied)
         data->setProperty ("reason", deferred
             ? "recording in progress - will apply when the take ends"
