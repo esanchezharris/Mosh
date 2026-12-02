@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3Start } from "./helpers";
+import { bootV3Start, commandTrace } from "./helpers";
 
 // The first-run checklist's failure paths (StartChecklist.tsx), against the in-memory
 // mock's fault knobs (bridge.mock.ts: ?mockFault=<comma list>, plus the older
@@ -98,6 +98,118 @@ test("speakers: the song opens with Hear myself off, the Headphones row names th
   await expect(monitor).toHaveAttribute("aria-pressed", "false");
   // Speakers warn; they do not block: the mic is fine, so the rapper can still go.
   await expect(page.getByTestId("v3-check-voice-ok")).toHaveText("Sounds right");
+});
+
+// ── the speaker guard: headphones pulled out and plugged back in (speakerGuard.ts) ──────
+// The mock's hardware hook (bridge.mock.ts __moshMockOutputChangedForTests) does what
+// native does when the plug moves: the open output changes and "audio_route" is emitted,
+// with no snapshot_invalidated. Nothing here picks a device by hand.
+
+const TAKES = "Lead vocal · Takes";
+const SPEAKERS = "MacBook Pro Speakers";
+const PHONES = "External Headphones";
+const plug = (page: Page, outputDevice: string) => page.evaluate((name) => {
+  (window as unknown as { __moshMockOutputChangedForTests: (n: string) => void }).__moshMockOutputChangedForTests(name);
+}, outputDevice);
+const monitorOf = async (page: Page, name: string) => (await snap(page)).tracks.find((t) => t.name === name)?.monitor;
+const monitorCommands = async (page: Page) =>
+  (await commandTrace(page)).filter((c) => c.command === "set_input_monitor").map((c) => (c.args as { mode?: string }).mode);
+/** Everything the guard would do about the current output has been done: the checklist
+ *  shows the new output, and two full engine round trips have come back since. */
+const settled = async (page: Page, onSpeakers: boolean) => {
+  const row = page.getByTestId("v3-check-headphones");
+  if (onSpeakers) await expect(row).toHaveClass(/warn/); else await expect(row).not.toHaveClass(/warn/);
+  await page.evaluate(async () => {
+    const store = (window as unknown as { __moshStore: { getState: () => { refresh: () => Promise<void> } } }).__moshStore;
+    await store.getState().refresh();
+    await store.getState().refresh();
+  });
+};
+
+test("headphones pulled out turn Hear myself off, and plugging them back in turns it on again", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  await openItem(page, "voice");
+  await expect(page.getByTestId("v3-check-monitor")).toHaveText("Hear myself: On");
+  expect(await monitorOf(page, TAKES)).toBe("automatic");
+
+  await plug(page, SPEAKERS);
+  await expect.poll(() => monitorOf(page, TAKES)).toBe("off");
+  await expect(page.getByTestId("v3-check-monitor")).toHaveText("Hear myself: Off");
+  await expect(page.getByTestId("v3-check-note")).toContainText("Hear myself is off: sound is playing through MacBook Pro Speakers");
+  await expect(page.getByTestId("v3-check-headphones")).toHaveClass(/warn/);
+
+  await plug(page, PHONES);
+  await expect.poll(() => monitorOf(page, TAKES)).toBe("automatic");
+  await expect(page.getByTestId("v3-check-monitor")).toHaveText("Hear myself: On");
+  await expect(page.getByTestId("v3-check-note")).toHaveText("Headphones are back — Hear myself is on");
+  await settled(page, false);
+  // One mute, one restore: the guard did not fight itself on the way.
+  expect((await monitorCommands(page)).slice(-2)).toEqual(["off", "automatic"]);
+});
+
+test("a song that opened on speakers gets Hear myself back when headphones go in", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh", fault: "speakers" });
+  await expect.poll(() => monitorOf(page, TAKES)).toBe("off");
+  await openItem(page, "voice");
+  await plug(page, PHONES);
+  await expect.poll(() => monitorOf(page, TAKES)).toBe("automatic");
+  await expect(page.getByTestId("v3-check-note")).toHaveText("Headphones are back — Hear myself is on");
+});
+
+test("Hear myself turned off by hand stays off when the headphones come back", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  await openItem(page, "voice");
+  await plug(page, SPEAKERS);
+  await expect.poll(() => monitorOf(page, TAKES)).toBe("off");
+  // The rapper takes the switch over: on (their call, over speakers), then off.
+  const monitor = page.getByTestId("v3-check-monitor");
+  await monitor.click();
+  await expect(monitor).toHaveText("Hear myself: On");
+  await monitor.click();
+  await expect(monitor).toHaveText("Hear myself: Off");
+  const before = await monitorCommands(page);
+
+  await plug(page, PHONES);
+  await settled(page, false);
+  expect(await monitorCommands(page), "the guard sends nothing: this Off is the rapper's").toEqual(before);
+  expect(await monitorOf(page, TAKES)).toBe("off");
+  await expect(monitor).toHaveText("Hear myself: Off");
+});
+
+test("Hear myself turned on over speakers is left alone, and the guard is back on duty at the next unplug", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  await openItem(page, "voice");
+  await plug(page, SPEAKERS);
+  await expect.poll(() => monitorOf(page, TAKES)).toBe("off");
+  const monitor = page.getByTestId("v3-check-monitor");
+  await monitor.click();
+  await expect(monitor).toHaveText("Hear myself: On");
+  await settled(page, true);
+  expect(await monitorOf(page, TAKES), "not turned back off: the rapper chose it").toBe("automatic");
+
+  await plug(page, PHONES);
+  await settled(page, false);
+  expect(await monitorOf(page, TAKES)).toBe("automatic");
+  // Pulled out again: the override was for the last time only.
+  await plug(page, SPEAKERS);
+  await expect.poll(() => monitorOf(page, TAKES)).toBe("off");
+  await expect(monitor).toHaveText("Hear myself: Off");
+});
+
+test("the track header's HEAR switch used on headphones does not switch the guard off for good", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  await page.getByTestId("v3-check-dismiss").click();
+  await expect(page.getByTestId("v3-checklist")).toHaveCount(0);
+  const hear = page.locator('[data-testid="v3-track"]', { hasText: TAKES }).getByTestId("v3-track-hear");
+  await expect(hear).toHaveAttribute("aria-pressed", "true");
+  await hear.click();
+  await expect(hear).toHaveAttribute("aria-pressed", "false");
+  await hear.click();
+  await expect(hear).toHaveAttribute("aria-pressed", "true");
+
+  await plug(page, SPEAKERS);
+  await expect.poll(() => monitorOf(page, TAKES)).toBe("off");
+  await expect(hear).toHaveAttribute("aria-pressed", "false");
 });
 
 // ── the tempo ───────────────────────────────────────────────────────────────────────

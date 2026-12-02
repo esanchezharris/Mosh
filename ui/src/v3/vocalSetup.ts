@@ -1,4 +1,4 @@
-import type { CommandResult, Snapshot, Track } from "../types";
+import type { AudioSelection, CommandResult, OutputRoute, Snapshot, Track } from "../types";
 import { acceptsTrackPreset, trackPresetLabel } from "./MixInspector";
 
 // The Booth's first-run defaults for a singer: one vocal chain, and no live mic into
@@ -19,6 +19,19 @@ export const TUNED_VOCAL_CHAIN = "mosh-tuned-lead-v0";
 export function looksLikeSpeakers(outputDevice: string | null | undefined): boolean {
   const name = (outputDevice ?? "").trim();
   return /speakers?\b/i.test(name) || /^built-in output$/i.test(name);
+}
+
+/** Where the open output plays, for the speaker guard and every "plug in headphones"
+ *  warning. The engine's own answer wins when it names one (it reads the hardware: a
+ *  television is "speakers" whatever it is called). When it says "unknown" the device's name
+ *  is the tiebreak, so "MacBook Pro Speakers" still reads as speakers; an engine that sends
+ *  no route at all is read by name both ways. */
+export function outputRouteOf(audio: Pick<Partial<AudioSelection>, "outputRoute" | "outputDevice"> | null | undefined): OutputRoute {
+  const route = audio?.outputRoute;
+  if (route === "speakers" || route === "headphones") return route;
+  if (looksLikeSpeakers(audio?.outputDevice)) return "speakers";
+  if (route === undefined && /headphone/i.test(audio?.outputDevice ?? "")) return "headphones";
+  return "unknown";
 }
 
 /** Which of the loop's two tracks get the default chain: both, so what you hear while
@@ -42,6 +55,9 @@ export interface VocalSetupIO {
   query: (command: string, args?: Record<string, unknown>) => Promise<CommandResult | null>;
   snapshot: () => Snapshot | null;
   setMonitor: (takesTrackId: string, mode: "off" | "automatic") => Promise<boolean>;
+  /** The recipe turned Hear myself off because of the speakers: the speaker guard takes
+   *  that mute over, so plugging headphones in brings it back. */
+  speakerMuted?: (takesTrackId: string) => void;
 }
 
 /** The bundled track-chain preset file for `name` (a file stem), or undefined when this
@@ -96,8 +112,9 @@ export async function setupVocalLoop(io: VocalSetupIO, leadId: string, fallback:
   const armed = typeof data?.armed === "boolean" ? data.armed : undefined;
   const notes: string[] = [];
   if (!setup?.ok || !takesId) return { setup, leadId, takesId, armed, notes };
-  if (looksLikeSpeakers((io.snapshot() ?? fallback).audio?.outputDevice)
+  if (outputRouteOf((io.snapshot() ?? fallback).audio) === "speakers"
     && await io.setMonitor(takesId, "off")) {
+    io.speakerMuted?.(takesId);
     notes.push("Hear myself is off: plug in headphones first");
   }
   const chain = await addDefaultChain(io, leadId, takesId, fallback);
@@ -151,7 +168,7 @@ export async function mirrorLeadChain(io: VocalSetupIO, leadId: string, takesId:
  *  is pending until the take ends. For callers without the Booth's pending display. */
 export async function setInputMonitor(
   exec: (command: string, args?: Record<string, unknown>) => Promise<CommandResult | null>,
-  takesTrackId: string, mode: "off" | "automatic",
+  takesTrackId: string, mode: "off" | "automatic" | "on",
 ): Promise<{ ok: boolean; deferred: boolean; reason: string | null }> {
   const result = await exec("set_input_monitor", { trackId: takesTrackId, mode });
   const data = result?.ok ? result.data as { applied?: unknown; deferred?: unknown; reason?: unknown } | undefined : undefined;

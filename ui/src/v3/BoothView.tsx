@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useStore } from "../store";
 import type { Snapshot } from "../types";
 import { useV3 } from "./shellState";
@@ -9,8 +9,8 @@ import {
 import { PADS, pickLeadTrack } from "./loopPads";
 import { useLoopRunner } from "./useLoopRunner";
 import { phoneStatusLine } from "./phoneStatus";
-import { setupVocalLoop, type VocalSetupIO } from "./vocalSetup";
-import { speakerMutedNote, useSpeakerGuard } from "./useSpeakerGuard";
+import { outputRouteOf, setupVocalLoop, type VocalSetupIO } from "./vocalSetup";
+import { speakerGuard, useSpeakerGuardStore } from "./speakerGuard";
 import { InputMeter } from "./InputMeter";
 
 // The Booth is the DESKTOP phone pad: the same eleven commands, the same availability
@@ -104,21 +104,22 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
     return !!result?.ok;
   };
 
-  // Headphones pulled out mid-session (or a relaunch, which resets monitoring to automatic,
-  // on a Mac playing through its speakers): turn Hear myself off before the mic howls.
-  const { onSpeakers, markOverride } = useSpeakerGuard({
-    outputDevice,
-    hearingMyself,
-    takesTrackId: takesTrack?.id,
-    pendingMonitor: pendingMonitor !== null,
-    turnOff: (takesTrackId) => setMonitor(takesTrackId, "off"),
-    onMuted: (device) => setNote(speakerMutedNote(device)),
-  });
+  // The speaker guard is RecordingSetup's (one for the whole app, speakerGuard.ts): the
+  // Booth shows what it did and tells it when the producer uses the switch by hand.
+  const onSpeakers = outputRouteOf(snapshot.audio) === "speakers";
+  const guardNoteSeq = useSpeakerGuardStore((s) => s.noteSeq);
+  const guardNoteSeen = useRef(guardNoteSeq);
+  useEffect(() => {
+    if (guardNoteSeen.current === guardNoteSeq) return;
+    guardNoteSeen.current = guardNoteSeq;
+    const guardNote = useSpeakerGuardStore.getState().note;
+    if (guardNote) setNote(guardNote);
+  }, [guardNoteSeq, setNote]);
 
   const toggleHearMyself = async () => {
     if (!loop?.takesTrackId) return;
     const targetMode: "off" | "automatic" = hearingMyself ? "off" : "automatic";
-    if (targetMode === "automatic" && onSpeakers) markOverride();
+    speakerGuard.userToggled(loop.takesTrackId, targetMode === "automatic");
     await setMonitor(loop.takesTrackId, targetMode);
   };
 
@@ -130,6 +131,7 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
       query: (command, args) => exec(command, args ?? {}),
       snapshot: () => useStore.getState().snapshot,
       setMonitor,
+      speakerMuted: (trackId) => speakerGuard.adopt(trackId),
     };
     const { notes } = await setupVocalLoop(io, leadId, snapshot);
     if (notes.length > 0) setNote(notes.join(" · "));

@@ -4053,8 +4053,14 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // recording would cut a Booth pass short from underneath BoothView's Hear-myself
       // toggle. Defer instead -- remember it, apply it once the take actually ends
       // (finalizeMockRecording), same as native's pendingMonitorModes_.
+      // Monitoring belongs to the input DEVICE (native: InputDevice::setMonitorMode), so
+      // every track whose chosen wave input is the same device moves with this one. A
+      // track with no chosen input stands alone here: the mock has no default device model.
+      const sameDevice = t.input?.deviceID && t.input.kind !== "midi"
+        ? snapshot.tracks.filter((o) => o.input?.kind !== "midi" && o.input?.deviceID === t.input!.deviceID)
+        : [t];
       if (snapshot.transport.recording && resolved !== t.monitor) {
-        mockPendingMonitor.set(t.id, resolved);
+        for (const o of sameDevice) mockPendingMonitor.set(o.id, resolved);
         invalidate();
         return ok(command, {
           trackId: t.id, mode: resolved, applied: false, deferred: true,
@@ -4063,8 +4069,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       }
       // The latest request wins: an immediate apply cancels any change deferred earlier for
       // this track (review of PR #739), same as native's pendingMonitorModes_.remove.
-      mockPendingMonitor.delete(t.id);
-      t.monitor = resolved;
+      for (const o of sameDevice) { mockPendingMonitor.delete(o.id); o.monitor = resolved; }
       invalidate();
       // Mirrors the NATIVE result shape (MoshOps.cpp cmdSetInputMonitor): {trackId, mode,
       // applied, reason?} — not the {monitor} this used to return before anything called

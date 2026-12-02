@@ -24,17 +24,19 @@ import { useAgentTaskLive } from "./agentTask";
 import { IconSnap, IconZoomIn, IconZoomOut } from "./icons";
 import { SNAP_DIVISIONS, type SnapDiv } from "../time";
 import { setInputMonitor } from "./vocalSetup";
-import { speakerGuard } from "./startSong";
+import { speakerGuard } from "./speakerGuard";
 import { useStartMemory } from "./startMemory";
 import { LiveTake } from "./LiveTake";
 
-/** The track header's Hear switch: live mic through this track, on or off. Turning it on is
- *  the singer's own choice, so the speaker guard stands down until the output changes. */
+/** The track header's Hear switch: live mic through this track, on or off. Either way it
+ *  is the singer's own choice now, so the speaker guard will not put back what it muted
+ *  here; turning it ON over speakers also stands the guard down until the output changes
+ *  (on headphones there is nothing to stand down from: the next unplug must still mute). */
 export async function toggleHearTrack(track: Pick<Track, "id" | "monitor">): Promise<void> {
   const store = useStore.getState();
   const target = track.monitor === "off" ? "automatic" : "off";
+  speakerGuard.userToggled(track.id, target === "automatic");
   if (target === "automatic") {
-    speakerGuard.markOverride();
     useStartMemory.getState().setNote(null);   // the guard's "Hear myself is off" note is now stale
   }
   const r = await setInputMonitor(store.exec, track.id, target);

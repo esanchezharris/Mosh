@@ -24,7 +24,7 @@ import { HISTORY_MOVES, movesUndoHead, noteUndoHeadMove, undoHeadMark } from "./
 // Per-rail "mosh_event" handler bodies (verbatim motion from init(); the dispatch
 // order + conditions stay in init() below, which is load-bearing).
 import {
-  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onRecWave, adoptLiveTakes, onSpectrum, onPluginScanProgress,
+  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onRecWave, adoptLiveTakes, onAudioRoute, withAudioRoute, onSpectrum, onPluginScanProgress,
   onTranscribeStatus, onBuildLyricsStatus, onSkeletonStatus, onSketchStatus,
   onLayerRenderProgress, onLayerStatus, onMpState,
   onPeerSelection, onPeerPresence, onMpCommitDone,
@@ -407,9 +407,14 @@ async function refreshSnapshot(
 ): Promise<boolean> {
   if (!isNative() || (get().projectTransitioning && !allowProjectTransition)) return false;
   try {
-    const snap = await getSnapshot<Snapshot>();
+    const routeSeq = get().audioRouteSeq;
+    let snap = await getSnapshot<Snapshot>();
     if (get().projectEpoch !== projectEpoch
       || (get().projectTransitioning && !allowProjectTransition)) return false;
+    // An "audio_route" event arrived while this snapshot was being fetched: the snapshot may
+    // predate it, and showing the old output again would make the speaker guard flap.
+    const route = get().audioRoute;
+    if (route && get().audioRouteSeq !== routeSeq) snap = withAudioRoute(snap, route);
     set({ snapshot: snap, connected: true, transport: snap.transport });
     // PRJ-FMT — surface a version banner (file-format refusal or snapshot-schema mismatch).
     const banner = versionBannerError(snap);
@@ -664,6 +669,8 @@ export const useStore = create<State>((set, get, api) => ({
         onPluginMeters(ev, set);
       } else if (ev.type === "rec_wave") {
         onRecWave(ev, set);
+      } else if (ev.type === "audio_route") {
+        onAudioRoute(ev, set, get);
       } else if (ev.type === "spectrum") {
         onSpectrum(ev, set);
       } else if (ev.type === "plugin_scan_progress") {

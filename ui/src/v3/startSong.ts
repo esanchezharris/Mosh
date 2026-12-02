@@ -7,7 +7,8 @@ import type { CommandResult } from "../types";
 import { MIC_COPY } from "./micCheck";
 import { trackById, type MicState } from "./startFlow";
 import { useStartMemory } from "./startMemory";
-import { looksLikeSpeakers, setInputMonitor, type VocalSetupIO } from "./vocalSetup";
+import { outputRouteOf, setInputMonitor, type VocalSetupIO } from "./vocalSetup";
+import { speakerGuard } from "./speakerGuard";
 
 // Making the recording song, and the one way the first-run checklist talks to the engine.
 // React-free: the launch path (RecordingSetup.tsx) and the checklist's own "New song"
@@ -45,11 +46,8 @@ export const startIO: VocalSetupIO = {
     if (!r.ok && r.reason) useStartMemory.getState().setNote(`Hear myself unchanged: ${r.reason}`);
     return r.ok;
   },
+  speakerMuted: (trackId) => speakerGuard.adopt(trackId),
 };
-
-/** The checklist's speaker guard lives in RecordingSetup (always mounted); the checklist's
- *  own "Hear myself" button reaches its override through here. */
-export const speakerGuard: { markOverride: () => void } = { markOverride: () => undefined };
 
 /** Ask macOS about the mic BEFORE anything arms a track. Re-reads the live status every
  *  time (a timed-out or failed request is asked again). `proceed` is false while macOS is
@@ -108,9 +106,9 @@ export async function createRecordingSong(): Promise<boolean> {
     // engine makes none, and the Lead itself holds the mic).
     const takesId = made.takesTrackId && trackById(snap(), made.takesTrackId) ? made.takesTrackId : null;
     const micId = takesId ?? leadId;
-    const output = snap()?.audio?.outputDevice;
-    if (looksLikeSpeakers(output) && trackById(snap(), micId)?.monitor !== "off"
+    if (outputRouteOf(snap()?.audio) === "speakers" && trackById(snap(), micId)?.monitor !== "off"
       && await startIO.setMonitor(micId, "off")) {
+      speakerGuard.adopt(micId);   // the guard brings it back when headphones go in
       useStartMemory.getState().setNote("Hear myself is off: plug in headphones first.");
     }
     useStartMemory.getState().patch({

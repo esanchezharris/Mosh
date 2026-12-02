@@ -6,6 +6,7 @@ import {
 import { PADS, isLeadCandidate, pickLeadTrack, type LoopPad } from "./loopPads";
 import { useLoopRunner } from "./useLoopRunner";
 import { setupVocalLoop, type VocalSetupIO } from "./vocalSetup";
+import { speakerGuard } from "./speakerGuard";
 import { useStartMemory } from "./startMemory";
 
 // Quick record: the six loop pads as one row of big buttons, directly above the Moshi dock
@@ -97,6 +98,7 @@ export function QuickRecord({ snapshot }: { snapshot: Snapshot }) {
         const result = await run("set_input_monitor", { trackId: takesTrackId, mode });
         return !!result?.ok && (result.data as { applied?: unknown } | undefined)?.applied !== false;
       },
+      speakerMuted: (trackId) => speakerGuard.adopt(trackId),
     };
     const { setup, notes } = await setupVocalLoop(io, leadId, snapshot);
     if (setup?.ok && notes.length > 0) setNote(notes.join(" · "));

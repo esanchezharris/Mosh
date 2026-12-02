@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BoothView } from "./BoothView";
 import { useV3 } from "./shellState";
 import { useStore } from "../store";
+import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests } from "./speakerGuard";
+import { useSpeakerGuard } from "./useSpeakerGuard";
 import type { CommandResult, LoopContribution, LoopState, Snapshot, Track } from "../types";
 
 const track = (id: string, name: string, over: Partial<Track> = {}): Track =>
@@ -55,12 +57,19 @@ describe("v3 Booth — the desktop recording pad", () => {
   let root: Root;
   const calls: { command: string; args?: Record<string, unknown> }[] = [];
 
-  const render = (snap: Snapshot) => act(() => root.render(React.createElement(BoothView, { snapshot: snap })));
+  // The Booth beside the app's one speaker guard, as AppV3 mounts them (RecordingSetup owns
+  // the guard; the Booth only reads it).
+  function BoothWithGuard({ snapshot: snap }: { snapshot: Snapshot }) {
+    useSpeakerGuard(snap);
+    return React.createElement(BoothView, { snapshot: snap });
+  }
+  const render = (snap: Snapshot) => act(() => root.render(React.createElement(BoothWithGuard, { snapshot: snap })));
   const pad = (testId: string) => host.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
 
   beforeEach(() => {
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     calls.length = 0;
+    __resetSpeakerGuardForTests();
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -201,7 +210,7 @@ describe("v3 Booth — the desktop recording pad", () => {
         return { ok: true, command, data: { applied: true, stoppedRecording: true, detail: "Stopped" } };
       }),
       // run() awaits refresh() BEFORE it clears `pending`, so the stopped snapshot arrives mid-command.
-      refresh: vi.fn(async () => { root.render(React.createElement(BoothView, { snapshot: idle })); }),
+      refresh: vi.fn(async () => { root.render(React.createElement(BoothWithGuard, { snapshot: idle })); }),
     });
     render(snapshot(loopState({ phase: "recording", currentId: "p1",
       transport: { recording: true, playing: true, positionSec: 5 } })));
@@ -433,26 +442,61 @@ describe("v3 Booth — the desktop recording pad", () => {
       expect(note()).toContain("Hear myself is off");
     });
 
+    // The guard watches a lane the microphone is HEARD through: armed, monitoring automatic.
+    const live = (monitor: Track["monitor"], armed = true): Snapshot => snapshotWith([
+      track("11", "Keys"), track("12", "Keys · Takes", { monitor, armed }),
+    ], loopState());
+    const show = async (snap: Snapshot) => {
+      useStore.setState({ snapshot: snap });
+      await act(async () => { render(snap); });
+      await act(async () => {});
+    };
+
     it("turns Hear myself off when the output moves to the speakers, and not on headphones", async () => {
-      setUp(withAudio(snapshot(loopState(), "automatic"), "External Headphones"));
+      setUp(withAudio(live("automatic"), "External Headphones"));
       await act(async () => {});
       expect(calls).toEqual([]);
-      const unplugged = withAudio(snapshot(loopState(), "automatic"), "MacBook Pro Speakers");
-      useStore.setState({ snapshot: unplugged });
-      await act(async () => { render(unplugged); });
+      await show(withAudio(live("automatic"), "MacBook Pro Speakers"));
       expect(calls).toEqual([{ command: "set_input_monitor", args: { trackId: "12", mode: "off" } }]);
-      expect(note()).toContain("Plug in headphones");
+      expect(note()).toMatch(/^Hear myself is off: sound is playing through MacBook Pro Speakers/);
+    });
+
+    it("turns it back on when the headphones return, and says so in the Booth", async () => {
+      setUp(withAudio(live("automatic"), "External Headphones"));
+      await show(withAudio(live("automatic"), "MacBook Pro Speakers"));
+      await show(withAudio(live("off"), "MacBook Pro Speakers"));
+      await show(withAudio(live("off"), "External Headphones"));
+      expect(calls).toEqual([
+        { command: "set_input_monitor", args: { trackId: "12", mode: "off" } },
+        { command: "set_input_monitor", args: { trackId: "12", mode: "automatic" } },
+      ]);
+      expect(note()).toBe(HEADPHONES_BACK_NOTE);
+    });
+
+    it("leaves an unarmed lane on automatic alone: nothing is heard through it", async () => {
+      setUp(withAudio(live("automatic", false), "External Headphones"));
+      await show(withAudio(live("automatic", false), "MacBook Pro Speakers"));
+      expect(calls).toEqual([]);
     });
 
     it("stands down when the producer turns it back on over speakers", async () => {
-      const off = withAudio(snapshot(loopState(), "off"), "MacBook Pro Speakers");
-      setUp(off);
+      setUp(withAudio(live("off"), "MacBook Pro Speakers"));
       await act(async () => {});
       expect(calls).toEqual([]);
       await act(async () => { pad("v3-booth-monitor")!.click(); });
-      const on = withAudio(snapshot(loopState(), "automatic"), "MacBook Pro Speakers");
-      await act(async () => { render(on); });
+      await show(withAudio(live("automatic"), "MacBook Pro Speakers"));
       expect(calls).toEqual([{ command: "set_input_monitor", args: { trackId: "12", mode: "automatic" } }]);
+    });
+
+    it("the Booth's switch used on headphones is no override: the next unplug mutes", async () => {
+      setUp(withAudio(live("off"), "External Headphones"));
+      await act(async () => { pad("v3-booth-monitor")!.click(); });
+      await show(withAudio(live("automatic"), "External Headphones"));
+      await show(withAudio(live("automatic"), "MacBook Pro Speakers"));
+      expect(calls).toEqual([
+        { command: "set_input_monitor", args: { trackId: "12", mode: "automatic" } },
+        { command: "set_input_monitor", args: { trackId: "12", mode: "off" } },
+      ]);
     });
   });
 

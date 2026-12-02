@@ -17,7 +17,7 @@ import { isTrackPatch, applyTrackPatch } from "../snapshotPatch";
 import { pruneOfflineLocks, type PeerInfo, type PeerPresence } from "../multiplayer/sync";
 // Type-only imports from the store module (erased at compile time — no runtime cycle).
 import type { State, Spectrum } from "../store";
-import type { TunerReading, PluginMeterReading, LiveTakeWave, Snapshot } from "../types";
+import type { TunerReading, PluginMeterReading, LiveTakeWave, Snapshot, AudioRouteEvent } from "../types";
 import { pluginKey, tunerKey } from "../ui/tuner";
 
 type Set = StoreApi<State>["setState"];
@@ -31,6 +31,39 @@ export function onSnapshotInvalidated(ev: MoshEvent, set: Set, get: Get): void {
     if (patched) { set({ snapshot: patched, ...(adoptLiveTakes(patched, get()) ?? {}) }); return; }
   }
   void get().refresh();   // full invalidation (or a scoped target not in the snapshot → resync)
+}
+
+/** A well-formed "audio_route" payload, or null. */
+export function audioRouteOf(payload: unknown): AudioRouteEvent | null {
+  const p = payload as Partial<AudioRouteEvent> | null | undefined;
+  if (!p || typeof p.outputDevice !== "string") return null;
+  if (p.outputRoute !== "speakers" && p.outputRoute !== "headphones" && p.outputRoute !== "unknown") return null;
+  return { outputRoute: p.outputRoute, outputDevice: p.outputDevice };
+}
+
+/** `snapshot` with the route event's two fields written over its audio block. */
+export function withAudioRoute(snapshot: Snapshot, route: AudioRouteEvent): Snapshot {
+  if (!snapshot.audio) return snapshot;
+  if (snapshot.audio.outputRoute === route.outputRoute && snapshot.audio.outputDevice === route.outputDevice) return snapshot;
+  return { ...snapshot, audio: { ...snapshot.audio, ...route } };
+}
+
+export function onAudioRoute(ev: MoshEvent, set: Set, get: Get): void {
+  // Headphones pulled or plugged back in. The event comes WITHOUT a snapshot_invalidated,
+  // and the speaker guard must not wait a round trip while a live mic plays into speakers:
+  // the payload is written into the snapshot right here (so the guard and every "plug in
+  // headphones" line react at once), then ONE refresh brings the rest (the input the
+  // fallback closed, intendedOutputDevice). `audioRouteSeq` lets a refresh that was already
+  // in flight keep these two fields instead of putting the old output back.
+  const route = audioRouteOf(ev.payload);
+  if (route) {
+    set((s) => ({
+      audioRoute: route,
+      audioRouteSeq: s.audioRouteSeq + 1,
+      ...(s.snapshot ? { snapshot: withAudioRoute(s.snapshot, route) } : {}),
+    }));
+  }
+  void get().refresh();
 }
 
 export function onTransport(ev: MoshEvent, set: Set): void {

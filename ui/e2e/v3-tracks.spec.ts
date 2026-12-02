@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3, expectDispatched } from "./helpers";
+import { bootV3, expectDispatched, useHeadphones } from "./helpers";
 
 // Ported from master-bus, record-arm, uireach-input-monitor and uireach-remove-track
 // (v2 shell, retired).
@@ -136,6 +136,9 @@ test("set_track_input: an audio track exposes an input picker in the Inspector a
 
 test("set_input_monitor: an armed audio track shows Hear, and it flips the track's monitor mode", async ({ page }) => {
   await bootV3(page);
+  // On the seed's speakers the speaker guard turns Hear off the moment a track is armed
+  // (v3-checklist-failures covers that); the switch itself is tested on headphones.
+  await useHeadphones(page);
   const bass = row(page, "Keys");
   const id = (await bass.getAttribute("data-track-id"))!;
   await expect(bass.getByTestId("v3-track-hear")).toHaveCount(0);            // only a track that is taking the mic has it
