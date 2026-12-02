@@ -10,6 +10,7 @@
 #include <vector>
 #include "engine/MoshEngine.h"
 #include "audio/LatencyCalibrationSession.h"
+#include "audio/MacOutputRouteWatcher.h"
 #include "moshops/AgentTxn.h"
 #include "moshops/AgentRequest.h"
 #include "moshops/RecWave.h"
@@ -105,6 +106,10 @@ public:
         timerCallback, which a headless run never pumps. One caller at a time: each call
         advances the per-lane cursors. */
     juce::var recWaveFrame();
+
+    /** Selftest probe: the CoreAudio output-route watcher exists. It must not headless
+        (MoshOps.AudioRoute.cpp builds it only for a session that asked for audio). */
+    bool outputRouteWatcherActiveForTest() const noexcept { return outputRouteWatcher_ != nullptr; }
 
     /** The render-layer cache's source signature for a non-wave clip, exactly as
         render_layer folds it into the fingerprint: the clip's notes plus its track's
@@ -1318,6 +1323,46 @@ private:
     // Applies a device-setup patch; returns the error string (empty == success). No
     // logging — callers log once under their own command name (one JSONL line / action).
     juce::String applyAudioDeviceSetup (const juce::var& args);
+
+    // ── Output route + the intended output (MoshOps.AudioRoute.cpp) ──────────────────
+    // Speakers or headphones, as "audio_route" {outputRoute, outputDevice} and
+    // snapshot.audio.outputRoute; and the output the user last chose by hand, put back at
+    // launch and when it reappears. Nothing here exists headless.
+    // The JUCE device manager broadcasts after it has rescanned and, if the open device
+    // went away, after it has fallen back -- which is when the setup's output name changed.
+    struct AudioDeviceChangeRelay final : private juce::ChangeListener
+    {
+        AudioDeviceChangeRelay (MoshOps& o, juce::AudioDeviceManager& m) : owner (o), manager (m) { manager.addChangeListener (this); }
+        ~AudioDeviceChangeRelay() override { manager.removeChangeListener (this); }
+        void changeListenerCallback (juce::ChangeBroadcaster*) override { owner.outputRouteChanged(); }
+        MoshOps& owner;
+        juce::AudioDeviceManager& manager;
+    };
+    struct IntendedOutput { juce::String type, output; };
+    /** Builds the watcher once this session has asked for audio. Idempotent. */
+    void ensureOutputRouteWatcher();
+    /** Before the engine's device manager goes: called from the destructor. */
+    void destroyOutputRouteWatcher();
+    /** The hardware or the open device changed (message thread): publish, then restore. */
+    void outputRouteChanged();
+    /** Re-reads the route; emits "audio_route" and returns true when it or the name moved. */
+    bool publishOutputRoute();
+    /** Re-opens the intended output when audio/OutputRoute.h planOutputRestore says so. */
+    void restoreIntendedOutputIfDue();
+    IntendedOutput intendedOutput();
+    /** An explicit set_audio_device {outputDevice}: the new intention ("" forgets it). */
+    void rememberIntendedOutput (const juce::String& type, const juce::String& output);
+
+    std::unique_ptr<audio::OutputRouteWatcher> outputRouteWatcher_;
+    std::unique_ptr<AudioDeviceChangeRelay>    audioDeviceChangeRelay_;
+    juce::String   outputRoute_ { "unknown" };   // what the last audio_route said
+    juce::String   outputRouteDevice_;
+    IntendedOutput intendedOutput_;
+    bool intendedOutputLoaded_ = false;
+    bool outputPinnedByEnvironment_ = false;
+    bool outputRestorePending_ = false;      // due, but a take or a command was in the way
+    bool outputRestoreFailed_ = false;       // tried since it appeared; not again until it reappears
+    bool restoringIntendedOutput_ = false;
 
     // ── Standalone audition (file preview): plays an arbitrary audio file through the
     //    device, independent of the Edit (no undo, no log). Wired to the device manager

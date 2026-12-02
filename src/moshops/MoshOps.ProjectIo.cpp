@@ -1489,6 +1489,13 @@ juce::var MoshOps::currentAudioSelection (const juce::String& requestedOutput)
                     dm.getCurrentAudioDevice() != nullptr
                         ? dm.getCurrentAudioDevice()->getName() : String());
     o->setProperty ("audioReady", eng.audioReady());
+    // Additive. "speakers" | "headphones" | "unknown" for the open output, as the last
+    // audio_route event said it (MoshOps.AudioRoute.cpp); always "unknown" headless and off
+    // macOS. intendedOutputDevice is the output the user last picked by hand, when there
+    // is one -- it differs from outputDevice while that device is unplugged.
+    o->setProperty ("outputRoute", outputRoute_);
+    if (const auto intended = intendedOutput(); intended.output.isNotEmpty())
+        o->setProperty ("intendedOutputDevice", intended.output);
 
     // Monitoring delay, as the open device reports it (additive, read-only). `combining`
     // says how the input and output are joined: one device ("single"), two devices as one
@@ -1772,6 +1779,14 @@ juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
     }
 
     eng.adoptOpenedAudioDevice();   // also clears a stale error after a healthy device switch
+
+    // A device picked by hand is the new intended output: it replaces whatever was being
+    // waited for, so the restore in MoshOps.AudioRoute.cpp can never undo this choice.
+    if (args.hasProperty ("outputDevice"))
+        rememberIntendedOutput (adm().getCurrentAudioDeviceType(),
+                                args.getProperty ("outputDevice", var()).toString());
+    ensureOutputRouteWatcher();
+    publishOutputRoute();           // so the result and the next snapshot carry the new route
 
     logLine ("set_audio_device", args, true, {}, false);   // machine preference — not undoable
     emitSnapshotInvalidated();

@@ -435,6 +435,7 @@ MoshOps::MoshOps (MoshEngine& engineToUse)
 MoshOps::~MoshOps()
 {
     eventSink = {};
+    destroyOutputRouteWatcher();   // HAL listeners + the device-manager listener, before anything else goes
     cancelDirectRenders ("Application closing; inference may continue.");
     restoreDirectAuditions();
     eng.beforePersist = {};
@@ -500,6 +501,14 @@ void MoshOps::timerCallback()
     // this is a bool test on every tick after the first.
     if (eng.hasAudio())
         ensureKeyboardInputDevice();
+
+    // Speakers or headphones, and the output the user chose (MoshOps.AudioRoute.cpp). The
+    // watcher is built on the first tick of a session that asked for audio -- never
+    // headless -- and a restore that a take or a command put off is retried here.
+    if (eng.audioRequested())
+        ensureOutputRouteWatcher();
+    if (outputRestorePending_ && execDepth_ == 0)
+        restoreIntendedOutputIfDue();
 
     // Lane A — drive the render-ahead scheduler off the transport clock while a Live clip plays.
     // Gated on hasAudio() so headless --selftest (which never arms it) is untouched.

@@ -376,6 +376,41 @@ void runRecWaveSilent (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestC
     check (ok (command (ops, "set_transport", object ({ { "action", "stop" } }))), "transport stop");
     check (ops.recWaveFrame().isVoid(), "silent after a plain stop");
 }
+
+/** AUD-ROUTE: the output route in a session with no audio. The watcher (CoreAudio listeners,
+    audio/MacOutputRouteWatcher.cpp) is for a session that asked for audio; headless it must
+    not exist, the snapshot says "unknown", and a refused set_audio_device records no
+    intended output. What a real unplug does is an owner row (VERIFICATION START-speakers). */
+void runAudioRoute (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
+{
+    const auto& section = callbacks.section;
+    const auto& check = callbacks.check;
+
+    section ("AUD-ROUTE: snapshot.audio.outputRoute present and unknown headless");
+
+    check (! eng.audioRequested(), "this session did not ask for audio");
+    const auto audio = ops.snapshot().getProperty ("audio", var());   // bound, never a temporary
+    check (audio.hasProperty ("outputRoute"), "snapshot.audio carries outputRoute");
+    check (audio.getProperty ("outputRoute", var()).toString() == "unknown",
+           "outputRoute is \"unknown\" (got \"" + audio.getProperty ("outputRoute", var()).toString() + "\")");
+    check (! audio.hasProperty ("intendedOutputDevice"), "no intended output has been chosen");
+    check (audio.hasProperty ("outputDevice") && audio.hasProperty ("audioReady"),
+           "the existing audio fields are still there (additive)");
+    check (! ops.outputRouteWatcherActiveForTest(), "no CoreAudio watcher was built");
+
+    // A device pick that is refused (no audio here) is not a choice to put back later.
+    const auto intent = eng.sessionDir().getChildFile ("audio-output-intent.json");
+    const bool intentBefore = intent.existsAsFile();
+    const int revision = revisionOf (ops);
+    const auto picked = command (ops, "set_audio_device", object ({ { "outputDevice", "External Headphones" } }));
+    check (! ok (picked), "set_audio_device is refused headless");
+    check (intent.existsAsFile() == intentBefore && ! intentBefore, "the refusal recorded no intended output");
+    check (revisionOf (ops) == revision, "and opened no undo transaction");
+    const auto after = ops.snapshot().getProperty ("audio", var());
+    check (after.getProperty ("outputRoute", var()).toString() == "unknown" && ! after.hasProperty ("intendedOutputDevice"),
+           "the snapshot is unchanged: still unknown, still no intended output");
+    check (! ops.outputRouteWatcherActiveForTest(), "still no watcher after the refused pick");
+}
 } // namespace
 
 void runRecordingTargetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& callbacks)
@@ -383,5 +418,6 @@ void runRecordingTargetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
     runKeepOwner (eng, ops, callbacks);
     runInPair (ops, callbacks);
     runRecWaveSilent (eng, ops, callbacks);
+    runAudioRoute (eng, ops, callbacks);
 }
 } // namespace mosh

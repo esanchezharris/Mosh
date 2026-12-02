@@ -128,6 +128,10 @@ target_sources(MoshTests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/audio/CombinedAudioDevice.cpp
     # macOS only by its own #if; carries the hidden real-hardware test [.audio-combine-live].
     ${CMAKE_SOURCE_DIR}/src/audio/MacCoreAudioAggregateType.cpp
+    # Output route (speakers / headphones) and the put-back-the-chosen-output planner:
+    # pure, plus one read-only case for the CoreAudio watcher (a stub off macOS).
+    test_output_route.cpp
+    ${CMAKE_SOURCE_DIR}/src/audio/MacOutputRouteWatcher.cpp
     ${CMAKE_SOURCE_DIR}/src/multiplayer/LockManager.cpp
     ${CMAKE_SOURCE_DIR}/src/multiplayer/AudioRefValidation.cpp
     ${CMAKE_SOURCE_DIR}/src/multiplayer/OutboundQueue.cpp

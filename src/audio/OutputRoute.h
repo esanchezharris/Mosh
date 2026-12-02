@@ -1,0 +1,206 @@
+#pragma once
+
+#include <juce_core/juce_core.h>
+
+#include <cstdint>
+
+/** Where the sound Mosh plays comes out: a loudspeaker the microphone can hear, or
+    headphones it cannot. The speaker guard in the UI turns live monitoring off on the
+    first and back on with the second, so this is deliberately a three-way answer:
+    `unknown` means "the hardware does not say", and the UI then falls back to the
+    device's name (ui/src/v3/vocalSetup.ts looksLikeSpeakers).
+
+    What Mosh and JUCE do when the open output goes away (read from the sources on
+    2026-12-02, not reproduced by pulling a plug):
+
+      - On an Apple Silicon Mac the headphone jack is its own CoreAudio device
+        ("External Headphones") that appears and disappears; the speakers are another
+        ("MacBook Pro Speakers"). On older Macs it is one device ("Built-in Output") whose
+        data source flips between 'hdpn' and 'ispk'.
+      - JUCE's CoreAudioIODeviceType listens for kAudioHardwarePropertyDevices, rescans,
+        and Mosh's aggregate-aware type (MacCoreAudioAggregateType.cpp) forwards the change
+        unless only its own private aggregates came or went.
+      - juce::AudioDeviceManager::audioDeviceListChanged then looks for the OPEN device's
+        name in the list. Mosh's open device is named after the OUTPUT (a single device, a
+        CombinedDeviceProxy, or JUCE's two-device combiner), so losing the output means
+        "gone": JUCE closes it and re-initialises from its last explicit settings, which
+        still name the lost device, fails, and falls back to the SYSTEM DEFAULT output.
+        That fallback asks for the channel counts Mosh opened with at launch (no inputs),
+        so the input closes too; the loop's claim (activateAudioInput) reopens it at the
+        next record start.
+      - After the fallback `getAudioDeviceSetup().outputDeviceName` -- and so
+        `snapshot.audio.outputDevice` -- names the fallback device. Nothing told the UI.
+      - When the lost device comes back, the open device is still listed, so JUCE does
+        nothing: Mosh stays on the speakers until the user picks the headphones again.
+      - audio-device.xml is not rewritten by the fallback itself, but the next
+        activateAudioInput / set_buffer_size writes the manager's state with the fallback
+        as the chosen output, so the next launch opens the speakers even with the
+        headphones plugged in.
+
+    Hence the two halves here: the route classifier, and the planner for putting back the
+    output the user chose (MoshOps.AudioRoute.cpp keeps that choice in its own file).
+
+    Pure and engine-free: tests/test_output_route.cpp. The CoreAudio half is
+    MacOutputRouteWatcher.{h,cpp}. */
+namespace mosh::audio
+{
+enum class OutputRoute { unknown, speakers, headphones };
+
+[[nodiscard]] inline const char* outputRouteName (OutputRoute route) noexcept
+{
+    switch (route)
+    {
+        case OutputRoute::speakers:   return "speakers";
+        case OutputRoute::headphones: return "headphones";
+        case OutputRoute::unknown:    break;
+    }
+    return "unknown";
+}
+
+[[nodiscard]] constexpr std::uint32_t fourCC (char a, char b, char c, char d) noexcept
+{
+    return (std::uint32_t ((unsigned char) a) << 24) | (std::uint32_t ((unsigned char) b) << 16)
+         | (std::uint32_t ((unsigned char) c) << 8) | std::uint32_t ((unsigned char) d);
+}
+
+// CoreAudio's kAudioDeviceTransportType* values, spelled out so this header (and its
+// tests) need no CoreAudio headers. MacOutputRouteWatcher.cpp static_asserts them.
+namespace transport
+{
+    inline constexpr std::uint32_t builtIn     = fourCC ('b', 'l', 't', 'n');
+    inline constexpr std::uint32_t aggregate   = fourCC ('g', 'r', 'u', 'p');
+    inline constexpr std::uint32_t virtualDev  = fourCC ('v', 'i', 'r', 't');
+    inline constexpr std::uint32_t usb         = fourCC ('u', 's', 'b', ' ');
+    inline constexpr std::uint32_t bluetooth   = fourCC ('b', 'l', 'u', 'e');
+    inline constexpr std::uint32_t bluetoothLE = fourCC ('b', 'l', 'e', 'a');
+    inline constexpr std::uint32_t hdmi        = fourCC ('h', 'd', 'm', 'i');
+    inline constexpr std::uint32_t displayPort = fourCC ('d', 'p', 'r', 't');
+    inline constexpr std::uint32_t airPlay     = fourCC ('a', 'i', 'r', 'p');
+    inline constexpr std::uint32_t thunderbolt = fourCC ('t', 'h', 'u', 'n');
+}
+
+// The built-in output's data sources (kAudioDevicePropertyDataSource, output scope).
+namespace dataSource
+{
+    inline constexpr std::uint32_t headphones      = fourCC ('h', 'd', 'p', 'n');
+    inline constexpr std::uint32_t internalSpeaker = fourCC ('i', 's', 'p', 'k');
+}
+
+/** What the HAL says about the output device. `found` is false when no device of that
+    name exists (headless, a non-Mac build, or the name is stale). */
+struct OutputRouteFacts
+{
+    bool          found = false;
+    std::uint32_t transportType = 0;
+    bool          hasDataSource = false;
+    std::uint32_t dataSource = 0;
+    bool          hasJack = false;
+    bool          jackConnected = false;
+    juce::String  name;
+};
+
+/** The same test the UI makes (vocalSetup.ts looksLikeSpeakers): "MacBook Pro Speakers",
+    "iMac Speakers", "Speaker", or the old "Built-in Output". */
+[[nodiscard]] inline bool nameLooksLikeSpeakers (const juce::String& deviceName)
+{
+    const auto name = deviceName.trim().toLowerCase();
+    if (name == "built-in output")
+        return true;
+    for (int at = name.indexOf ("speaker"); at >= 0; at = name.indexOf (at + 1, "speaker"))
+    {
+        int end = at + 7;
+        if (end < name.length() && name[end] == 's')
+            ++end;
+        const auto next = end < name.length() ? name[end] : juce::juce_wchar (0);
+        if (! (juce::CharacterFunctions::isLetterOrDigit (next) || next == '_'))
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool nameLooksLikeHeadphones (const juce::String& deviceName)
+{
+    return deviceName.containsIgnoreCase ("headphone");
+}
+
+/** Only what the hardware is sure of.
+      - Built-in: the data source decides ('hdpn' / 'ispk'). Without one (Apple Silicon:
+        the jack is its own device) the name does, then a connected jack.
+      - HDMI, DisplayPort, AirPlay: a television or a room, i.e. speakers.
+      - USB, Bluetooth, Thunderbolt, aggregate, virtual: an interface or a headset or a
+        speaker -- the transport cannot tell, so `unknown`, even when the name says
+        "Speakers". The UI's name tiebreak covers that; guessing here would let a
+        Bluetooth speaker called "Headphones" switch monitoring on. */
+[[nodiscard]] inline OutputRoute classifyOutputRoute (const OutputRouteFacts& facts)
+{
+    if (! facts.found)
+        return OutputRoute::unknown;
+
+    switch (facts.transportType)
+    {
+        case transport::hdmi:
+        case transport::displayPort:
+        case transport::airPlay:
+            return OutputRoute::speakers;
+
+        case transport::builtIn:
+            if (facts.hasDataSource)
+            {
+                if (facts.dataSource == dataSource::headphones)      return OutputRoute::headphones;
+                if (facts.dataSource == dataSource::internalSpeaker) return OutputRoute::speakers;
+            }
+            if (nameLooksLikeHeadphones (facts.name)) return OutputRoute::headphones;
+            if (nameLooksLikeSpeakers (facts.name))   return OutputRoute::speakers;
+            if (facts.hasJack && facts.jackConnected)  return OutputRoute::headphones;
+            return OutputRoute::unknown;
+
+        default:
+            break;
+    }
+    return OutputRoute::unknown;
+}
+
+// ── Putting back the output the user chose ─────────────────────────────────────────
+
+/** Everything the decision needs, gathered by MoshOps on the message thread. */
+struct OutputRestoreFacts
+{
+    juce::String intendedType;       // the device type of the user's last explicit choice
+    juce::String intendedOutput;     // its output device; empty = the user never chose one
+    juce::String currentType;
+    juce::String currentOutput;      // what is open now
+    bool intendedListed = false;     // the intended output is in the type's device list
+    bool audioWanted = false;        // this session uses audio at all (false headless)
+    bool recording = false;          // a take is rolling
+    bool commandRunning = false;     // inside execute(): never re-open a device under a command
+    bool pinnedByEnvironment = false;// MOSH_AUDIO_OUTPUT_DEVICE chose this run's device
+    bool failedSinceListed = false;  // already tried since it (re)appeared, and it failed
+};
+
+enum class OutputRestore
+{
+    nothing,   // nothing to put back
+    wait,      // it should go back, but not now -- ask again on a later tick
+    apply      // re-open the intended output now
+};
+
+/** The intended output is put back whenever it is available and is not what is open --
+    at launch (audio-device.xml may carry a fallback) and when a lost device returns.
+    An explicit set_audio_device REPLACES the intention, so this can never undo a choice:
+    after the user picks the speakers with the headphones still plugged in, the speakers
+    ARE the intended output. Never during a take: re-opening the device would end it. */
+[[nodiscard]] inline OutputRestore planOutputRestore (const OutputRestoreFacts& f)
+{
+    if (f.intendedOutput.isEmpty() || f.pinnedByEnvironment || ! f.audioWanted)
+        return OutputRestore::nothing;
+    if (f.intendedType.isNotEmpty() && f.intendedType != f.currentType)
+        return OutputRestore::nothing;
+    if (f.intendedOutput == f.currentOutput)
+        return OutputRestore::nothing;
+    if (! f.intendedListed || f.failedSinceListed)
+        return OutputRestore::nothing;
+    if (f.recording || f.commandRunning)
+        return OutputRestore::wait;
+    return OutputRestore::apply;
+}
+} // namespace mosh::audio

@@ -17,7 +17,7 @@
 import { scalePitchClasses } from "./ui/tuner";
 import { ottGainDb } from "./v3/panels/ott";
 import { xfMaxCuts, xfThreshold } from "./v3/panels/xfeedback";
-import type { AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
+import type { OutputRoute, AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
 import type { MicrophonePermissionResult, MicrophonePermissionStatus, RemoteResult, RemoteStatus } from "./bridge";
 import { syllablesForWord, countSyllables } from "./lyrics/flowMeter";
 import { parseDrumPattern, normalizeDrumVelocity } from "./ui/drumPatternUtil";
@@ -230,6 +230,10 @@ const MOCK_FRESH = MOCK_SEED === "fresh";
 //   phone-connect
 //       2 s after a pairing is minted, snapshot.loop.phoneConnected turns true (and stays
 //       true), with a snapshot_invalidated + loop event so the UI notices.
+//   route:speakers | route:headphones | route:unknown
+//       snapshot.audio.outputRoute and the audio_route event report THIS route whatever the
+//       output device is called (native reads the hardware, not the name: a USB interface
+//       is "unknown", a television is "speakers"). Without it the route follows the name.
 //   lost-autotune
 //       apply_track_preset of the TUNED preset drops its moshAutoTune stage, as a project
 //       saved before #794 came back from a relaunch.
@@ -437,11 +441,51 @@ function agentMemoryItemValid(item: unknown): boolean {
 // A fresh install (?mockSeed=fresh) boots on headphones, so the Start page's speaker
 // warning is opt-in through ?mockFault=speakers; every other seed keeps the speakers
 // default existing specs rely on.
-const mockAudioSel = {
+const seedAudioSel = () => ({
   type: "CoreAudio",
   outputDevice: MOCK_FRESH && !mockFault("speakers") ? "External Headphones" : "MacBook Pro Speakers",
   inputDevice: "MacBook Pro Microphone",
-};
+});
+const mockAudioSel = seedAudioSel();
+
+// ── The output route (native: src/audio/OutputRoute.h, MoshOps.AudioRoute.cpp) ──────
+// Native asks CoreAudio; the mock's two outputs are both built-in devices, which native
+// tells apart by name too, so the name is the whole model here. ?mockFault=route:<route>
+// pins it for the cases a name cannot express.
+/** The output the user last picked by hand ("" = never): snapshot.audio.intendedOutputDevice. */
+let mockIntendedOutput = "";
+export function mockOutputRouteFor(outputDevice: string): OutputRoute {
+  for (const route of ["speakers", "headphones", "unknown"] as const)
+    if (mockFault(`route:${route}`)) return route;
+  const name = outputDevice.trim();
+  if (/headphone/i.test(name)) return "headphones";
+  if (/speakers?\b/i.test(name) || /^built-in output$/i.test(name)) return "speakers";
+  return "unknown";
+}
+/** MoshOps::publishOutputRoute: "audio_route" when the route or the output's name moved,
+ *  and no snapshot_invalidated with it. */
+function mockRouteNow(): { outputRoute: OutputRoute; outputDevice: string } {
+  const outputDevice = snapshot.session?.audioDeviceError ? "" : mockAudioSel.outputDevice;
+  return { outputRoute: mockOutputRouteFor(outputDevice), outputDevice };
+}
+function publishMockOutputRoute(before: { outputRoute: OutputRoute; outputDevice: string }): void {
+  const now = mockRouteNow();
+  if (now.outputRoute !== before.outputRoute || now.outputDevice !== before.outputDevice)
+    emit("audio_route", now);
+}
+/** TEST-ONLY: the hardware changed under Mosh, as when headphones are pulled (JUCE falls
+ *  back to the system default, here `outputDevice`) or plugged back in (Mosh re-opens the
+ *  intended output). The open output becomes `outputDevice`; the INTENDED output is not
+ *  touched, because nobody picked anything. Emits audio_route exactly as native does. */
+export function __mockOutputHardwareChangedForTests(outputDevice: string): void {
+  const before = mockRouteNow();
+  mockAudioSel.outputDevice = outputDevice;
+  publishMockOutputRoute(before);
+}
+if (MOCK_ENABLED && typeof window !== "undefined") {
+  (window as Window & { __moshMockOutputChangedForTests?: typeof __mockOutputHardwareChangedForTests })
+    .__moshMockOutputChangedForTests = __mockOutputHardwareChangedForTests;
+}
 
 // ── the macOS microphone permission (dev/e2e) ─────────────────────────────────
 // The bridge's microphonePermissionStatus / requestMicrophonePermission land here outside
@@ -2290,6 +2334,8 @@ function syncLoopSnapshot(): void {
     inputDevice: dead ? "" : mockAudioSel.inputDevice,
     sampleRate: SR,
     bufferSize: snapshot.session?.bufferSize ?? 512,
+    outputRoute: mockOutputRouteFor(dead ? "" : mockAudioSel.outputDevice),
+    ...(mockIntendedOutput ? { intendedOutputDevice: mockIntendedOutput } : {}),
   };
 }
 
@@ -4970,7 +5016,12 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "set_audio_device": {
       // Machine preference (undoable:false on the backend) — reflect into the mock
       // selection so the next list_audio_devices shows the new device.
-      if (typeof args.outputDevice === "string") mockAudioSel.outputDevice = args.outputDevice;
+      const routeBefore = mockRouteNow();
+      // A device picked by hand is the new INTENDED output (MoshOps::rememberIntendedOutput).
+      if (typeof args.outputDevice === "string") {
+        mockAudioSel.outputDevice = args.outputDevice;
+        mockIntendedOutput = args.outputDevice;
+      }
       if (typeof args.inputDevice === "string") mockAudioSel.inputDevice = args.inputDevice;
       if (typeof args.type === "string") mockAudioSel.type = args.type;
       // DEGRADED-recovery mirror: a successful pick from the failed-open state IS
@@ -4981,6 +5032,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         snapshot.session.audioEnabled = true;
         invalidate();
       }
+      publishMockOutputRoute(routeBefore);
       return ok(command);
     }
     case "retry_audio_device": {
@@ -6848,6 +6900,8 @@ export function __resetMockForTests(): void {
   mockRemoteReset();
   mockClipTempo.clear();
   mockMicPermission = seedMicPermission();
+  Object.assign(mockAudioSel, seedAudioSel());
+  mockIntendedOutput = "";
 }
 
 // Test-only: inject a synthetic "mosh_event" of the given type/payload straight

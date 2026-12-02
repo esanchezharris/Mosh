@@ -25,6 +25,10 @@ namespace mosh
                       start that did not roll. The frames of a real take are in the live
                       smoke.
 
+      AUD-ROUTE       snapshot.audio.outputRoute in a session with no audio: present,
+                      "unknown", no CoreAudio watcher built, and a refused set_audio_device
+                      records no intended output. A real unplug is an owner row.
+
     The half that needs a microphone -- Takes really becomes the sole record target and the
     restart really rolls -- is `Mosh --v3-booth-smoke` on a loopback device, which the gate
     does not run. Starts with new_project, so it runs after the preset and start-flow

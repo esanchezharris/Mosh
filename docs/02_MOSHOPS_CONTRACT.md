@@ -409,6 +409,13 @@ sound (absent when every note it covers reaches a narrower one); `durationSec`,
   command, with no `ended` between); `file` is the recording file, which is the landed clip's
   `sourceFile`. One `{takes: [], ended: true}` when the transport leaves record. Details and the
   engine facts behind it: `docs/ENGINE_API_NOTES.md`.
+- `audio_route` — `{outputRoute: "speakers" | "headphones" | "unknown", outputDevice}`, sent when the
+  route or the open output's name changes (headphones pulled or plugged in, a device picked, the
+  intended output put back). Not a command and never in the JSONL log; it comes **without** a
+  `snapshot_invalidated`, so its listener does one refresh of its own. The same route is
+  `snapshot.audio.outputRoute` (additive; always `"unknown"` headless and off macOS), next to
+  `audio.intendedOutputDevice` once the user has picked an output by hand. See
+  `docs/ENGINE_API_NOTES.md` ("Output route").
 - `plugin_meters` — `{plugins: [{trackId, index, itemId, type, seq, …fields}]}`, the 30 Hz live meters of
   the native plugins that publish them (`MoshOps::pluginMeters`, public so `--selftest` asserts it).
   Volatile telemetry: never in the snapshot. An entry appears only for a TRACK plugin that is

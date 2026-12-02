@@ -743,6 +743,16 @@ export type AiToolsInstallStatus = {
   sizeEstimateMb: number;
 };
 
+/** Where the open output plays: a loudspeaker the microphone hears, headphones it does
+ *  not, or "unknown" when the hardware does not say (a USB interface, Bluetooth, a
+ *  headless or non-Mac session). Native: src/audio/OutputRoute.h. */
+export type OutputRoute = "speakers" | "headphones" | "unknown";
+
+/** The "audio_route" event: the route or the open output's name changed (headphones
+ *  pulled or plugged back in, a device picked). Not a command, never in the log, and it
+ *  comes WITHOUT a snapshot_invalidated -- the listener does its own one refresh. */
+export type AudioRouteEvent = { outputRoute: OutputRoute; outputDevice: string };
+
 export type AudioSelection = {
   type: string;
   outputDevice: string;
@@ -752,6 +762,11 @@ export type AudioSelection = {
   requestedOutputDevice?: string;
   activeOutputDevice?: string;
   audioReady?: boolean;
+  /** Additive (absent on older native builds): see OutputRoute. */
+  outputRoute?: OutputRoute;
+  /** The output last picked by hand, when there is one. It differs from outputDevice
+   *  while that device is unplugged; Mosh re-opens it when it comes back. */
+  intendedOutputDevice?: string;
   /** How the open device joins its input and output: one device, two devices opened as
    *  one (macOS aggregate), two devices through a FIFO (the slow fallback), or "none"
    *  when no input is open. */
