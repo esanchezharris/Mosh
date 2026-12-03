@@ -82,7 +82,8 @@ public:
     /** Live meters of the native plugins that publish them, for the 30 Hz
         "plugin_meters" rail: `{plugins:[{trackId, index, itemId, type, seq, ...fields}]}`.
         compressor/softclip: {grDb, inDb, outDb}; moshOTT: {bands:[{levelDb, gainDb}] x3,
-        clipped}; moshXFeedback: {candidates:[{hz, score}], cuts:[{hz, score, depthDb}]};
+        clipped}; moshGate: {levelDb, gainDb, open};
+        moshXFeedback: {candidates:[{hz, score}], cuts:[{hz, score, depthDb}]};
         4osc: {outDb, held:[notes], struck:[notes]}, only while not rendering offline and
         not idle (docs/02_MOSHOPS_CONTRACT.md). `seq` counts each plugin's reported frames. Only track plugins that are enabled AND were run by
         the audio thread since the previous call appear; peaks and gain reduction are the
@@ -510,6 +511,15 @@ private:
     // A track-chain preset ("Mosh Clean Lead v0"): an ordered group of built-in effects
     // applied to ONE explicitly named audio track as ONE undo step. UI-only by design.
     juce::var cmdApplyTrackPreset (const juce::var& args);
+    // The user's own track-chain presets: write the track's visible effect chain to the
+    // user library, and remove a file from it. File I/O only: no Edit state, no
+    // transaction, undoable:false. UI-only.
+    juce::var cmdSaveTrackPreset   (const juce::var& args);
+    juce::var cmdDeleteTrackPreset (const juce::var& args);
+    // This Mac's default chain for a new recording song's Lead vocal or Ad-libs
+    // (<presetsUserRoot>/defaults.json). A machine preference: no Edit state, no
+    // transaction, undoable:false. UI-only.
+    juce::var cmdSetDefaultTrackPreset (const juce::var& args);
     juce::var cmdAssignSample   (const juce::var& args);
     juce::var cmdSetDrumLane    (const juce::var& args);
     // Drum-rack pads: per-pad mixer/identity/choke, and the inverse of assign_sample.
@@ -1096,9 +1106,26 @@ private:
     juce::File           drumKitDir (const juce::String& kitId) const;
     // Preset library roots (P1 preset seam). Bundled mirrors drumKitsRoot's resolution
     // (env MOSH_PRESETS_DIR → app bundle Resources/presets → exe-sibling presets);
-    // user is ~/Library/Mosh/presets/<pluginKey>/ and wins on name collisions.
+    // user is <user root>/<pluginKey>/ and wins on name collisions (list_presets drops
+    // the bundled entry of the same plugin and file stem). The user root resolves:
+    // env MOSH_PRESETS_USER_DIR (absolute) → <session dir>/presets-user for every engine
+    // that is not the owner's GUI session → ~/Library/Mosh/presets. An override naming
+    // the owner's library (or a folder inside it) is ignored outside the owner's session
+    // (trackpreset::resolveUserPresetRoot). JUCE ignores $HOME,
+    // so without the middle rule a selftest or script would read (and, once presets can
+    // be saved, write) the owner's real library.
     juce::File           presetsBundledRoot() const;
     juce::File           presetsUserRoot() const;
+    // What defaults.json names for `role` ("lead" | "adlibs"). `stem` is empty when no
+    // default is set; `file` is empty when the stem names nothing in the user or bundled
+    // track-chain folder (user first); `valid` says the file parses as a track preset.
+    struct DefaultTrackChain
+    {
+        juce::String stem, title, source;   // source: "user" | "bundled"
+        juce::File file;
+        bool valid = false;
+    };
+    DefaultTrackChain    defaultTrackChain (const juce::String& role) const;
     int                  trackPresetFaultPoint_ = 0;          // selftest only; see setTrackPresetHooksForSelfTest
     bool                 trackPresetPretendRecording_ = false;
     // True when at least one bundled pad is resolvable — guard mutations that load

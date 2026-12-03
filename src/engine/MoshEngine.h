@@ -122,6 +122,10 @@ public:
     juce::File  latencyCalibrationFile() const { return session.getChildFile ("latency-calibration.json"); }
 
     juce::File sessionDir() const { return session; }
+    /** True only for the GUI's own session (~/Library/Mosh/session). Every harness,
+        selftest and script engine is isolated and must keep off the owner's machine-wide
+        libraries (see MoshOps::presetsUserRoot). */
+    bool isOwnerSession() const { return ownerSession; }
     juce::File editFile()   const { return editPath; }
 
     /** Where PluginHost persists the plugin catalog, block reasons and scan pedal, and
@@ -286,6 +290,7 @@ private:
     // to MoshEngine.cpp. Lets the PRF-001 accessors mutate its audioThreads atomic.
     te::EngineBehaviour*        behaviourPtr = nullptr;
     juce::File session;
+    bool ownerSession = false;
     juce::File editPath;
     juce::File pluginStateDirectory;
     juce::File pluginSeedDirectory;

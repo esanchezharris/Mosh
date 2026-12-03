@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { LoopState, Plugin, Snapshot, Track } from "../types";
 import {
   EMPTY_PROGRESS, beatClipOf, beatDone, checklistOpensAtLaunch, checklistSettled, firstOpenItem, hasOwnChain, isBeatTrackName,
+  customPresetOf, hasTuner, sameVoice,
   itemStates, loopCoversClip, micLaneOf, pickBackingTrack, pickContinueLead, PRESET_IDS, repairTarget, resolveIds, setKeyArgs,
   songReady, tempoStillConfirmed, voiceBlocker, voicePresetOf,
   type BeatLocal, type ChecklistProgress, type MicState, type StartIds,
@@ -25,6 +26,12 @@ const cleanChain = (): Plugin[] => [stage(PRESET_IDS.clean, 0, "eq"), stage(PRES
 const tunedChain = (): Plugin[] => [
   stage(PRESET_IDS.tuned, 0, "moshAutoTune"), stage(PRESET_IDS.tuned, 1, "eq"), stage(PRESET_IDS.tuned, 2, "compressor"),
 ];
+
+/** One of the singer's own saved presets (save_track_preset tags its stages "user.<slug>"). */
+const OWN = "user.my-vox";
+const ownChain = (id = OWN, tuner = true): Plugin[] => [
+  ...(tuner ? [{ ...stage(id, 0, "moshAutoTune") }] : []), stage(id, 1, "eq"), stage(id, 2, "reverb"),
+].map((p) => ({ ...p, preset: { ...p.preset!, name: id === OWN ? "My Vox" : id } }));
 
 const clip = (id: string, start: number, length: number, type = "audio") => ({ id, name: id, start, length, type });
 
@@ -111,6 +118,58 @@ describe("voicePresetOf", () => {
   it("reads clean and tuned stages on one track as mixed", () => {
     expect(voicePresetOf(track("L", { plugins: [...cleanChain(), ...tunedChain()] }))).toBe("mixed");
     expect(voicePresetOf(track("L", { plugins: [stage(PRESET_IDS.clean, 0), stage(PRESET_IDS.tuned, 1)] }))).toBe("mixed");
+  });
+});
+
+describe("the singer's own preset (custom)", () => {
+  it("one preset of their own, alone on the track, is a sound in its own right", () => {
+    expect(voicePresetOf(track("L", { plugins: ownChain() }))).toBe("custom");
+    expect(voicePresetOf(track("L", { plugins: ownChain(OWN, false) }))).toBe("custom");   // no tuner needed
+    expect(voicePresetOf(track("L", { plugins: [stage(OWN, 0)] }))).toBe("custom");          // any number of stages
+    // their untagged effects beside it do not change what the preset is (as with Clean)
+    expect(voicePresetOf(track("L", { plugins: [...ownChain(), plugin({ type: "delay" })] }))).toBe("custom");
+  });
+
+  it("beside a Mosh chain, or beside another of their own, it reads as mixed", () => {
+    expect(voicePresetOf(track("L", { plugins: [...ownChain(), ...cleanChain()] }))).toBe("mixed");
+    expect(voicePresetOf(track("L", { plugins: [...tunedChain(), ...ownChain()] }))).toBe("mixed");
+    expect(voicePresetOf(track("L", { plugins: [...ownChain(), ...ownChain("user.other")] }))).toBe("mixed");
+  });
+
+  it("the Mosh chains still read as themselves", () => {
+    expect(voicePresetOf(track("L", { plugins: cleanChain() }))).toBe("clean");
+    expect(voicePresetOf(track("L", { plugins: tunedChain() }))).toBe("tuned");
+  });
+
+  it("customPresetOf names it (id and saved name), and is null for anything else", () => {
+    expect(customPresetOf(track("L", { plugins: ownChain() }))).toEqual({ id: OWN, name: "My Vox" });
+    expect(customPresetOf(track("L", { plugins: tunedChain() }))).toBeNull();
+    expect(customPresetOf(track("L", { plugins: [...ownChain(), ...cleanChain()] }))).toBeNull();
+    expect(customPresetOf(track("L"))).toBeNull();
+    expect(customPresetOf(undefined)).toBeNull();
+  });
+
+  it("sameVoice: the mic's lane must carry the Lead's own preset, by id", () => {
+    const lead = track("L", { plugins: ownChain() });
+    expect(sameVoice(lead, track("T", { plugins: ownChain() }))).toBe(true);
+    expect(sameVoice(lead, track("T", { plugins: ownChain("user.other") }))).toBe(false);   // custom, but another one
+    expect(sameVoice(lead, track("T", { plugins: tunedChain() }))).toBe(false);
+    expect(sameVoice(lead, track("T"))).toBe(false);
+    expect(sameVoice(lead, lead)).toBe(true);            // the Lead takes the mic itself
+    expect(sameVoice(lead, undefined)).toBe(true);
+    expect(sameVoice(track("L", { plugins: tunedChain() }), track("T", { plugins: tunedChain() }))).toBe(true);
+    expect(sameVoice(track("L", { plugins: tunedChain() }), track("T", { plugins: cleanChain() }))).toBe(false);
+    expect(sameVoice(track("L"), track("T"))).toBe(false);                                   // no sound at all
+    expect(sameVoice(track("L", { plugins: [...ownChain(), ...cleanChain()] }), undefined)).toBe(false);
+  });
+
+  it("hasTuner is about the plugin, not the preset that put it there", () => {
+    expect(hasTuner(track("L", { plugins: ownChain() }))).toBe(true);
+    expect(hasTuner(track("L", { plugins: ownChain(OWN, false) }))).toBe(false);
+    expect(hasTuner(track("L", { plugins: tunedChain() }))).toBe(true);
+    expect(hasTuner(track("L", { plugins: [plugin({ type: "moshAutoTune" })] }))).toBe(true);   // untagged
+    expect(hasTuner(track("L", { plugins: cleanChain() }))).toBe(false);
+    expect(hasTuner(undefined)).toBe(false);
   });
 });
 
@@ -342,6 +401,15 @@ describe("voiceBlocker", () => {
   it("is null when everything is in place (clean on both, or tuned on both)", () => {
     expect(voiceBlocker(input())).toBeNull();
     expect(voiceBlocker(input({ lead: { plugins: tunedChain() }, takes: { plugins: tunedChain() } }))).toBeNull();
+  });
+
+  it("the singer's own preset on Lead and Takes is a finished voice; on the Lead alone it is not", () => {
+    expect(voiceBlocker(input({ lead: { plugins: ownChain() }, takes: { plugins: ownChain() } }))).toBeNull();
+    expect(voiceBlocker(input({ lead: { plugins: ownChain() }, takes: { plugins: tunedChain() } }))).toBe("Finish your voice");
+    expect(voiceBlocker(input({ lead: { plugins: ownChain() }, takes: { plugins: ownChain("user.other") } }))).toBe("Finish your voice");
+    expect(voiceBlocker(input({ lead: { plugins: [...ownChain(), ...tunedChain()] }, takes: { plugins: ownChain() } }))).toBe("Finish your voice");
+    const noTakes = { ...IDS, takesTrackId: null };
+    expect(voiceBlocker(input({ lead: { armed: true, plugins: ownChain() }, ids: noTakes }))).toBeNull();
   });
 
   it("asks for a song before anything else when there is no vocal track", () => {
