@@ -10,9 +10,23 @@ Mac. It opens `/pad#token=<hex>` in Safari — the token rides in the URL **frag
 so it never reaches an access log, and the page keeps it only in memory (no
 localStorage, cookies, or telemetry). Reloading the page requires scanning a fresh QR.
 
-The pad reuses the DAWN companion visual design (dark, high-contrast, thumb-sized
-targets) but is a distinct bundle from the `/web` DAWN Bridge / legacy Mosh-mode
-companion — see [IPHONE_COMPANION.md](IPHONE_COMPANION.md).
+Since 2026-12-03 the pad wears the V3 look: the desktop shell's dark surfaces, lime
+primary and record red, with thumb-sized targets (`ui/src/phonepad/DESIGN.md`). The
+colours are copies of `ui/src/v3/tokens.css`, pinned by
+`ui/src/phonepad/tests/v3Parity.test.ts`; the pad is dark only and lime only, whatever
+colorway the desktop uses. It is a distinct bundle from the `/web` DAWN Bridge / legacy
+Mosh-mode companion, which keeps its own paper look — see
+[IPHONE_COMPANION.md](IPHONE_COMPANION.md).
+
+| Banner | The tiles |
+|---|---|
+| PAIR PHONE, SETUP NEEDED, DISCONNECTED, PAUSED | All five disabled: unfilled, muted labels, still visible as tiles |
+| READY, REVIEWING and other stopped states | Keep lime; Again amber outline; Play All and Stop neutral; Put Me In dark red |
+| RECORDING | Banner and state in record red; Put Me In is disabled and filled record red as a status light; Keep, Again and Stop stay live |
+| Playing | Banner border and state in lime |
+
+What is live in each state is the policy's (`ui/src/phonepad/src/policy.ts`), not the
+stylesheet's.
 
 ## Where the pieces live
 
@@ -253,14 +267,20 @@ confirm the staged file is newer than its source and actually contains the pad:
 ```sh
 find Contents/Resources/companion/pad.html -newer ui/src/phonepad/src/view.ts
 grep -c 'MOSHI · LOCAL' Contents/Resources/companion/pad.html   # expect 1
+grep -ci '#161a1a' Contents/Resources/companion/pad.html        # expect 1: the V3 look is in
 ```
+
+The last line looks for a colour that exists only in the stylesheet (`--surface`), and
+ignores case because the minifier may rewrite hex. `#0B0C0C` would prove nothing: it is
+also the `theme-color` in the HTML head.
 
 ## Tests and their boundaries
 
 - **`npm test`** (`vitest run`, from `ui/`) — the pad's pure logic lives in
   `ui/src/phonepad/tests/policy.test.ts` and is picked up automatically by the root
   `vitest.config.ts`'s `include: ["src/**/*.test.ts"]`; no separate invocation is
-  needed to include it in a normal `npm test` run.
+  needed to include it in a normal `npm test` run. `v3Parity.test.ts` beside it compares
+  the V3 colours copied into the pad's stylesheet with `ui/src/v3/tokens.css`.
 - **`npm run test:e2e`** (`playwright test`, from `ui/`) runs every configured
   project, including two the pad owns specifically: `chromium` (the React WebView
   app, unaffected by this work) and `phonepad` — a `375×812` viewport project that
@@ -309,6 +329,11 @@ remain owner acceptance:
   and take placement by ear are owner acceptance.** No gate, screenshot, or headless
   test can close these — see `docs/VERIFICATION.md` rows `PHONE-pair`, `PHONE-loop`,
   and `PHONE-recover`.
+- **How the pad looks on a phone is owner acceptance** (`PHONE-look`). The look is
+  asserted as computed styles in desktop Chrome at 375×812 and 375×635; safe areas, the
+  status-bar colour, focus zoom, which of the two layouts Safari picks, and legibility
+  in a hand are not something a browser fixture can show. The installed app serves the
+  pad it was built with, so the new look appears only after a rebuild and reinstall.
 - **Phone presence is now the engine's verdict** (fix wave, landed). `loopStateVar()`
   emits `phoneConnected`, and `ui/src/v3/phoneStatus.ts` reads it rather than comparing
   `phoneSeenMs` to `Date.now()` — a comparison that could never be true, because

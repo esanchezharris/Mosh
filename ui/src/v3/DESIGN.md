@@ -6,6 +6,8 @@ Preserve the compact dark studio, waveform lanes, stacked inspector and lime sel
 ## 2. Color
 Use `tokens.css`: `--bg`, `--surface`, `--surface2`, `--insp`, `--text`, `--muted`, `--fog-line`, `--line`, `--accent`, `--warn`. Honor all four colorways. Shared controls must not inherit another shell's palette.
 
+**Phone pad (2026-12-03).** The phone pad at `/pad` (`ui/src/phonepad`) wears this look but is a separate single-file bundle, so it carries copies of these values as literals instead of importing `tokens.css`; `ui/src/phonepad/tests/v3Parity.test.ts` fails when they drift, so change `tokens.css` and the pad together. Explicit exemption: the pad is lime only (it cannot learn the desktop's colorway without a new field in the phone's state) and dark only. Its body font is the iOS system stack on purpose, not this shell's. Its button roles follow `.btn`, `.btn.pri` and the transport's record button; the contract is `ui/src/phonepad/DESIGN.md`. The `/web` companion (`ui/src/companion`) is out of scope and keeps its own look.
+
 ## 3. Typography
 Keep the system font and existing dense studio scale. Direct fields and explanations use 12px with 1.4 line height; numbers are tabular. Clip names use ellipsis and full accessible labels.
 
