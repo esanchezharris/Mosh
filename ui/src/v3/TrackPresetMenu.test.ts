@@ -473,6 +473,60 @@ describe("TrackPresetMenu", () => {
     expect(titles("Yours")).toEqual(["A"]);
   });
 
+  // Delete… unmounts itself when its question appears, and the question's buttons unmount
+  // when pressed. Each time, focus has to land somewhere in the menu, not on the page.
+  const USER_A = listing([{ name: "user.a", file: "/u/a.json", source: "user", title: "A" },
+    { name: "user.b", file: "/u/b.json", source: "user", title: "B" }]);
+  const askToDelete = async (title: string) => {
+    await click(must("v3-track-preset"));
+    await click(must("v3-track-preset-more", rowFor(title)));
+    const trigger = must("v3-track-preset-delete", rowFor(title));
+    trigger.focus();
+    await click(trigger);
+  };
+
+  it("asking to delete moves focus to the question's Delete button", async () => {
+    await mountScripted(USER_A);
+    await askToDelete("B");
+    expect(document.activeElement).toBe(must("v3-track-preset-delete-confirm"));
+  });
+
+  it("Cancel, and Escape, hand focus back to that row's Delete…", async () => {
+    await mountScripted(USER_A);
+    await askToDelete("B");
+    await click(must("v3-track-preset-delete-cancel"));
+    expect(el("v3-track-preset-delete-ask")).toBeNull();
+    expect(document.activeElement).toBe(must("v3-track-preset-delete", rowFor("B")));   // B's, not A's
+
+    await click(must("v3-track-preset-delete", rowFor("B")));
+    await escape();
+    expect(el("v3-track-preset-menu")).not.toBeNull();
+    expect(document.activeElement).toBe(must("v3-track-preset-delete", rowFor("B")));
+  });
+
+  it("a delete that went through hands focus to the Preset button; a refused one back to the row", async () => {
+    await mountOnMock();
+    await click(must("v3-track-preset"));
+    await saveAs("My Vox");
+    await click(must("v3-track-preset-more", rowFor("My Vox")));
+    await click(must("v3-track-preset-delete", rowFor("My Vox")));
+    const confirm = must("v3-track-preset-delete-confirm");
+    confirm.focus();
+    await click(confirm);
+    expect(titles("Yours")).toEqual([]);
+    expect(document.activeElement).toBe(must("v3-track-preset"));
+
+    await act(async () => { root.unmount(); });
+    root = createRoot(host);
+    calls = [];
+    await mountScripted((call) => USER_A(call)
+      ?? (call.command === "delete_track_preset" ? { ok: false, command: call.command, error: "no" } : undefined));
+    await askToDelete("A");
+    await click(must("v3-track-preset-delete-confirm"));
+    expect(must("v3-track-preset-error").textContent).toBe("no");
+    expect(document.activeElement).toBe(must("v3-track-preset-delete", rowFor("A")));
+  });
+
   // ── the saved preset is the chain ───────────────────────────────────────────────────
   it("the preset just saved applies to its own track without doubling the chain", async () => {
     const { trackId, rack } = await mountOnMock();

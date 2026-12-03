@@ -22,7 +22,10 @@ import type { CommandResult, Plugin } from "../types";
 // nothing here promises arrow keys it does not have. Whatever closes the panel while focus
 // is inside it (Escape, applying a row, the button itself) hands focus back to the Preset
 // button, and leaving the name field hands it to the Save entry, so focus never falls to
-// the top of the window.
+// the top of the window. Delete works the same way: "Delete…" is replaced by its question,
+// so focus moves to the question's Delete button; Cancel (or Escape) gives it back to the
+// row's "Delete…", and a delete that went through, which takes the row away, gives it to
+// the Preset button.
 //
 // It opens in the flow of the inspector's Plugins group, not as a floating layer: the
 // inspector scrolls, and a name field must not be clipped or closed by the pointer leaving.
@@ -98,6 +101,9 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const saveRef = useRef<HTMLButtonElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  /** The row whose delete question just went away without a delete: focus goes back to it. */
+  const refocusRow = useRef<string | null>(null);
   /** Leaving the name field took focus with it: give it to the Save entry once that is back. */
   const refocusSave = useRef(false);
   const menuId = useId();
@@ -123,6 +129,15 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
 
   const focusInside = () => !!hostRef.current && hostRef.current.contains(document.activeElement)
     && document.activeElement !== buttonRef.current;
+  /** Focus is in the menu, or fell to the page because the focused button unmounted. */
+  const focusOursToPlace = () => {
+    const at = document.activeElement;
+    return !at || at === document.body || !!hostRef.current?.contains(at);
+  };
+  const cancelConfirm = () => {
+    refocusRow.current = confirmFile;
+    setConfirmFile(null);
+  };
   const cancelNaming = () => {
     if (naming && focusInside()) refocusSave.current = true;
     setNaming(false); setName(""); setReplace(null);
@@ -131,6 +146,7 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
   const close = (refocus = true) => {
     if (refocus && focusInside()) buttonRef.current?.focus();
     refocusSave.current = false;
+    refocusRow.current = null;
     setOpen(false); setMoreFile(null); setConfirmFile(null);
     setNaming(false); setName(""); setReplace(null);
   };
@@ -140,7 +156,7 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
     if (!open) return;
     return pushEscapeHandler(() => {
       if (naming) cancelNaming();
-      else if (confirmFile) setConfirmFile(null);
+      else if (confirmFile) cancelConfirm();
       else close();
     });
   }, [open, naming, confirmFile]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -165,6 +181,22 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
     if (saveRef.current && !saveRef.current.disabled) saveRef.current.focus();
     else buttonRef.current?.focus();
   }, [naming, busy]);
+
+  // The delete question replaces "Delete…": focus follows it in, and comes back out to
+  // the row it belongs to when the question is dismissed. The row's "Delete…" is disabled
+  // while a command runs, so wait for it; its "⋯" stands in if "Delete…" is not there.
+  useEffect(() => {
+    if (confirmFile) { confirmRef.current?.focus(); return; }
+    const file = refocusRow.current;
+    if (!file || busy) return;
+    refocusRow.current = null;
+    if (!focusOursToPlace()) return;
+    const rowEl = [...(hostRef.current?.querySelectorAll<HTMLElement>('[data-testid="v3-track-preset-row"]') ?? [])]
+      .find((r) => r.dataset.file === file);
+    const del = rowEl?.querySelector<HTMLButtonElement>('[data-testid="v3-track-preset-delete"]');
+    const target = del && !del.disabled ? del : rowEl?.querySelector<HTMLButtonElement>('[data-testid="v3-track-preset-more"]');
+    (target ?? buttonRef.current)?.focus();
+  }, [confirmFile, busy]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   /** One command at a time; clears what the last one said. */
   const act = async (work: () => Promise<void>) => {
@@ -202,13 +234,20 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
   const remove = (p: TrackPresetEntry) => act(async () => {
     const r = await send("delete_track_preset", { file: p.file });
     if (!alive.current) return;
+    if (!r?.ok) {
+      refocusRow.current = p.file;   // the row is still there: back to its Delete…
+      setConfirmFile(null);
+      setError(r?.error ?? "Could not delete the preset");
+      return;
+    }
     setConfirmFile(null);
-    if (!r?.ok) { setError(r?.error ?? "Could not delete the preset"); return; }
     const cleared = ((r.data as { clearedDefaults?: unknown } | undefined)?.clearedDefaults ?? []) as string[];
     const roles = ROLES.filter((role) => cleared.includes(role)).map((role) => ROLE_LABEL[role]);
     setNote(`Deleted “${presetTitle(p)}”.${roles.length > 0 ? ` New songs go back to the Mosh default on ${roles.join(" and ")}.` : ""}`);
     setMoreFile(null);
     await reload();
+    // The row is gone and its buttons with it: the Preset button, not the top of the page.
+    if (alive.current && focusOursToPlace()) buttonRef.current?.focus();
   });
 
   const save = (overwrite: boolean) => { const hadFocus = focusInside(); return act(async () => {
@@ -290,10 +329,10 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
             {isUser(p) && confirming && (
               <div className="preset-confirm" data-testid="v3-track-preset-delete-ask">
                 <span className="set-hint">Delete “{title}”? This can't be undone.</span>
-                <button type="button" className="btn sm danger" data-testid="v3-track-preset-delete-confirm"
+                <button ref={confirmRef} type="button" className="btn sm danger" data-testid="v3-track-preset-delete-confirm"
                   disabled={busy} onClick={() => void remove(p)}>Delete</button>
                 <button type="button" className="btn ghost sm" data-testid="v3-track-preset-delete-cancel"
-                  onClick={() => setConfirmFile(null)}>Cancel</button>
+                  onClick={cancelConfirm}>Cancel</button>
               </div>
             )}
           </div>

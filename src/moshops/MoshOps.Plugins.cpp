@@ -2601,6 +2601,11 @@ juce::var MoshOps::cmdLoadPreset (const juce::var& args)
 //     a send sitting between two effects does not stop it (2026-12-03).
 //   • Any other tagged stages (this preset edited, partial or reordered, or ANOTHER
 //     preset's, whole or in part) → replaced, as above.
+//   • The visible chain is this preset's effects in this preset's order and nothing
+//     else (same count, same types), at least one of them preset-tagged, but the values
+//     differ → "this preset, edited": the WHOLE visible chain is replaced, untagged
+//     stages included, so an effect the producer added before saving is not doubled
+//     (2026-12-03).
 //   • Otherwise the user's own untagged plugins are left where they are, even ones of
 //     the same type, and the preset goes after them.
 //
@@ -2758,6 +2763,22 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
             emitSnapshotInvalidated();
             return okResult (cmd, resultFor (true, false, true));
         }
+    }
+
+    // THIS PRESET, EDITED. The rack holds the preset's effects in the preset's order and
+    // nothing else (same count, same types), it is not the preset's values any more (adopt
+    // returned above), and at least one of them came from a preset. That is the producer
+    // asking for the saved sound back, so the WHOLE visible chain is replaced, untagged
+    // stages included: leaving an untagged effect of the same type behind would double it
+    // (Clean Lead plus a clipper saved as "My Lead", a clipper knob moved, "My Lead"
+    // clicked). A rack with no tagged stage is the producer's own and is never taken.
+    if (! tagged.isEmpty() && chain.size() == numStages)
+    {
+        bool sameProcessors = true;
+        for (int i = 0; sameProcessors && i < numStages; ++i)
+            sameProcessors = chain[i]->getPluginType() == preset.stages[(size_t) i].processor->type;
+        if (sameProcessors)
+            tagged = chain;   // list order; every tagged stage is in the visible chain already
     }
 
     // Capacity, counted as it will be once every tagged stage is gone. The engine's

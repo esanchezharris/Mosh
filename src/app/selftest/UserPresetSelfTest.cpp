@@ -1183,7 +1183,8 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         // untagged effect stayed, so the rack ended with two of it.)
         const auto mixed = newTrack ("FF4 Mixed");
         const auto cleanForMixed = bundledFile ("mosh-clean-lead-v0");
-        const bool mixedBuilt = ok (apply (mixed, cleanForMixed)) && moveOffDefaults (mixed, load (mixed, "softclip"), 31);
+        auto* mixedClip = (ok (apply (mixed, cleanForMixed)) ? load (mixed, "softclip") : nullptr);
+        const bool mixedBuilt = mixedClip != nullptr && moveOffDefaults (mixed, mixedClip, 31);
         const auto savedMixed = save (mixed, "FF4 Mixed");
         const auto mixedFile = str (dataOf (savedMixed), "file");
         check (mixedBuilt && ok (savedMixed) && tagsOf (mixed) == "lowpass@mosh.clean-lead,compressor@mosh.clean-lead,softclip@",
@@ -1208,6 +1209,42 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         check (ok (backToClean) && ! flag (backToClean, "adopted", true)
                    && tagsOf (mixed) == "lowpass@mosh.clean-lead,compressor@mosh.clean-lead,softclip@",
                "Clean Lead itself is still a no-op there: the rack holds more than it (" + tagsOf (mixed) + ")");
+
+        // "This preset, edited": the same rack, one clipper knob moved, then the saved
+        // preset clicked to get the saved sound back. The rack is the preset's effects in
+        // the preset's order and two of them are tagged, so the WHOLE visible chain is
+        // replaced. (Replacing only the tagged stages left the untagged clipper behind and
+        // inserted a second one.)
+        const bool clipMoved = moveOffDefaults (mixed, mixedClip, 32);
+        const auto editedSong = trackJson (mixed);
+        const int editedSteps = undoSteps();
+        const auto mixedBack = apply (mixed, mixedFile);
+        const auto mixedAfterBack = visiblePlugins (eng, mixed);
+        check (clipMoved && editedSong != mixedSong && ok (mixedBack)
+                   && flag (mixedBack, "replaced", false) && ! flag (mixedBack, "adopted", true)
+                   && mixedAfterBack.size() == 3
+                   && tagsOf (mixed) == "lowpass@user.ff4-mixed,compressor@user.ff4-mixed,softclip@user.ff4-mixed",
+               "the saved preset clicked over its own edited chain replaces the whole rack: three effects, one clipper ("
+                   + tagsOf (mixed) + ")" + (ok (mixedBack) ? String() : " -- " + errorOf (mixedBack)));
+        check (undoSteps() == editedSteps + 1, "...in ONE undo step");
+        const int backSteps = undoSteps();
+        const auto mixedBackAgain = apply (mixed, mixedFile);
+        check (ok (mixedBackAgain) && ! flag (mixedBackAgain, "changed", true) && undoSteps() == backSteps,
+               "...and a second click is a no-op with no undo step");
+        check (ok (command (ops, "undo")) && trackJson (mixed) == editedSong
+                   && tagsOf (mixed) == "lowpass@mosh.clean-lead,compressor@mosh.clean-lead,softclip@",
+               "ONE undo brings the edited rack back, the moved clipper included (" + tagsOf (mixed) + ")");
+
+        // A rack of the same effects with NO preset tag is the producer's own: it is left
+        // alone and the preset goes after it, as before.
+        const auto ownRack = newTrack ("FF4 Own Rack");
+        const bool ownBuilt = moveOffDefaults (ownRack, load (ownRack, "lowpass"), 33)
+                           && moveOffDefaults (ownRack, load (ownRack, "compressor"), 34)
+                           && moveOffDefaults (ownRack, load (ownRack, "softclip"), 35);
+        const auto ownApplied = apply (ownRack, mixedFile);
+        check (ownBuilt && ok (ownApplied) && ! flag (ownApplied, "replaced", true) && ! flag (ownApplied, "adopted", true)
+                   && tagsOf (ownRack) == "lowpass@,compressor@,softclip@,lowpass@user.ff4-mixed,compressor@user.ff4-mixed,softclip@user.ff4-mixed",
+               "an untagged rack of the same effects is not taken: the preset goes after it (" + tagsOf (ownRack) + ")");
 
         // A send between two effects. save_track_preset leaves sends out, so the chain it
         // wrote is the two effects; adopting judges the same chain, and so does the

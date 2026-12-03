@@ -961,6 +961,55 @@ TEST_CASE ("resolveUserPresetRoot: a harness never resolves the owner's library,
     CHECK (resolveUserPresetRoot (ownerLibrary.getFullPathName(), true, session, home) == ownerLibrary);
 }
 
+TEST_CASE ("resolveUserPresetRoot: an override that is a link into the owner's library is ignored by a harness", "[track-preset][isolation]")
+{
+    // Everything lives in a temp directory: `home` is a made-up home there, so "the owner's
+    // library" below is <temp>/home/Library/Mosh/presets and the real one is never touched.
+    const auto root = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                          .getChildFile ("mosh-preset-root-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()));
+    struct Cleanup { juce::File dir; ~Cleanup() { dir.deleteRecursively(); } } cleanup { root };
+    const auto home = root.getChildFile ("home");
+    const auto ownerLibrary = home.getChildFile ("Library/Mosh/presets");
+    const auto elsewhere = root.getChildFile ("elsewhere");
+    const auto session = root.getChildFile ("session");
+    const auto sessionRoot = session.getChildFile ("presets-user");
+    REQUIRE (ownerLibrary.getChildFile ("track-chain").createDirectory().wasOk());
+    REQUIRE (elsewhere.createDirectory().wasOk());
+
+    const auto toLibrary = root.getChildFile ("link-to-library");          // -> the library itself
+    const auto toMoshDir = root.getChildFile ("link-to-mosh");             // -> its parent
+    const auto toLink = root.getChildFile ("link-to-link");                // -> the first link
+    const auto toElsewhere = root.getChildFile ("link-to-elsewhere");
+    REQUIRE (ownerLibrary.createSymbolicLink (toLibrary, true));
+    REQUIRE (ownerLibrary.getParentDirectory().createSymbolicLink (toMoshDir, true));
+    REQUIRE (toLibrary.createSymbolicLink (toLink, true));
+    REQUIRE (elsewhere.createSymbolicLink (toElsewhere, true));
+    REQUIRE (toLibrary.isSymbolicLink());
+
+    auto resolve = [&] (const juce::File& override, bool owner)
+    {
+        return resolveUserPresetRoot (override.getFullPathName(), owner, session, home);
+    };
+    // the link is the library; a path under the link is inside it
+    CHECK (resolve (toLibrary, false) == sessionRoot);
+    CHECK (resolve (toLibrary.getChildFile ("track-chain"), false) == sessionRoot);
+    // a PARENT of the override is the link
+    CHECK (resolve (toMoshDir.getChildFile ("presets"), false) == sessionRoot);
+    CHECK (resolve (toMoshDir.getChildFile ("presets/track-chain/not-there-yet"), false) == sessionRoot);
+    // a link to a link
+    CHECK (resolve (toLink, false) == sessionRoot);
+    // a link that leads somewhere else is an ordinary override, and so is a neighbour
+    // of the library reached through a link
+    CHECK (resolve (toElsewhere, false) == toElsewhere);
+    CHECK (resolve (toMoshDir.getChildFile ("presets-copy"), false) == toMoshDir.getChildFile ("presets-copy"));
+    // the owner's own session may use any of them
+    CHECK (resolve (toLibrary, true) == toLibrary);
+
+    // nothing was written anywhere by asking
+    CHECK (ownerLibrary.getNumberOfChildFiles (juce::File::findFilesAndDirectories) == 1);
+    CHECK_FALSE (session.exists());
+}
+
 TEST_CASE ("slugForName: lowercase a-z 0-9, runs of anything else become one dash", "[track-preset][schema2][slug]")
 {
     CHECK (slugForName ("My Vox") == "my-vox");

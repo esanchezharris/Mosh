@@ -585,6 +585,10 @@ const mockRestorableTxns = () => [
 // Agent batch grouping (mirrors the backend batch_begin/batch_end): while a batch
 // is open, per-command pushUndo() is suppressed so the whole batch is ONE undo step.
 let inBatch = false;
+/** What the legacy (id-less) batch_begin pushed, so a batch that changed nothing can be
+ *  taken back at batch_end. Natively that batch is lazy (JUCE opens the transaction with
+ *  the first action), so an empty one is no undo step and keeps the redo tail. */
+let mockLegacyBatch: { depth: number; before: string; future: Snapshot[]; txnIds: number[] } | null = null;
 // A panel drag's undo window, as MoshOps::joinGestureTxn keeps it: the gesture id that owns
 // the newest undo step, that step's txn id, and the time of the gesture's last call. See
 // gestureUndoStep().
@@ -4569,7 +4573,10 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const txnId = str(args.transactionId);
       if (!txnId) {
         if (inBatch) return err(command, "a batch is already open");
-        pushUndo(); inBatch = true; return ok(command);
+        const kept = { future: [...future], txnIds: [...mockTxnIds] };
+        pushUndo(); inBatch = true;
+        mockLegacyBatch = { depth: history.length, before: JSON.stringify(snapshot), ...kept };
+        return ok(command);
       }
 
       const name = str(args.name);
@@ -4626,7 +4633,18 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const txnId = str(args.transactionId);
       if (!txnId) {
         if (!inBatch) return err(command, "no batch is open");
-        inBatch = false; invalidate(); return ok(command);
+        inBatch = false;
+        // Nothing changed between begin and end: no undo step, as native (its batch is
+        // lazy), and the redo tail the begin dropped is put back.
+        const opened = mockLegacyBatch;
+        mockLegacyBatch = null;
+        if (opened && history.length === opened.depth && JSON.stringify(snapshot) === opened.before) {
+          history.pop();
+          mockTxnIds = opened.txnIds;
+          future.length = 0;
+          future.push(...opened.future);
+        }
+        invalidate(); return ok(command);
       }
       if (!mockTxn || mockTxn.id !== txnId)
         return err(command, `unknown_transaction: no transaction ${txnId}`);
@@ -6421,6 +6439,8 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       //     or a bundled chain plus an effect of the producer's own, saved under a new
       //     name): ADOPTED, the rows are tagged in place (one undo step, adopted:true),
       //     nothing is inserted. Checked ahead of the replace rule (2026-12-03);
+      //   - the rack is this preset's effects in order and nothing else, at least one row
+      //     tagged, values moved ("this preset, edited"): the WHOLE rack is replaced;
       //   - otherwise the user's own rows stay and the preset goes after them.
       const rack = t.plugins ?? [];
       const tagged = rack.filter((p) => !!p.preset);
@@ -6462,9 +6482,18 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         return result(true, false, true);
       }
 
+      // "This preset, edited" (native, 2026-12-03): the rack is the preset's effects in
+      // the preset's order and nothing else, at least one row preset-tagged, values moved.
+      // The WHOLE rack is replaced, untagged rows included, so an effect the producer
+      // added before saving is not doubled. An untagged rack is never taken.
+      const processorOf = (type: string) => (type === "highpass" ? "lowpass" : type);
+      const edited = !lostTuner && tagged.length > 0 && rack.length === fresh.length
+        && rack.every((p, i) => processorOf(p.type) === processorOf(fresh[i]!.type));
+      const going = edited ? rack : tagged;
+
       pushUndo();
-      const at = tagged.length > 0 ? rack.indexOf(tagged[0]!) : rack.length;
-      const kept = rack.filter((p) => !p.preset);
+      const at = going.length > 0 ? rack.indexOf(going[0]!) : rack.length;
+      const kept = rack.filter((p) => !going.includes(p));
       const insertAt = Math.min(at, kept.length);
       t.plugins = [...kept.slice(0, insertAt), ...fresh, ...kept.slice(insertAt)];
       t.plugins.forEach((p, i) => { p.index = i; });
@@ -7237,6 +7266,7 @@ export function __resetMockForTests(): void {
   mockTxnIds = [];            // CAP-PRJ-005 — the mirror follows the stacks it mirrors
   mockNextTxnId = 1;
   inBatch = false;
+  mockLegacyBatch = null;
   mockGesture = null;
   mockOpenedNoTxn = false;
   mockTxn = null;          // FS-B2a — a leaked transaction would refuse the next test's mutations

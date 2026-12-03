@@ -496,6 +496,39 @@ void runMoshOttSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTes
             check (peak < (double) moshfx::kOttSanityClamp * 0.5,
                    "the render's peak, " + String (toDb (peak), 1) + " dBFS, is far under the +12 dBFS fault guard (so nothing here was held)");
         }
+
+        // Automation reaches the DSP in a render (the twin of MOSH-GATE's Range check).
+        // Output is the last gain in the plugin, so against the render above (Output's
+        // knob at 0 dB) the difference IS the Output the audio thread read. A curve takes
+        // it from -18 dB at 2 s to +6 dB at 8 s. A read of the knob's stored value would
+        // render 0 dB of difference throughout.
+        auto point = [&] (double time, double value)
+        {
+            return ok (command (ops, "add_automation_point", object ({ { "trackId", rid }, { "pluginIndex", index }, { "paramIndex", 6 },
+                                                                        { "time", time }, { "value", value } })));
+        };
+        check (point (2.0, 0.0) && point (8.0, 1.0), "two automation points on Output: -18 dB at 2 s, +6 dB at 8 s");
+        const auto automated = render();
+        if (sameShape && automated.rate == wet.rate && automated.samples.size() == wet.samples.size())
+        {
+            // The last 0.3 s of a step, automated over un-automated, in dB.
+            auto outputAt = [&] (int s)
+            {
+                const double hz = steps[s].hz;
+                const int window = (int) std::llround (std::floor (0.3 * hz) * wet.rate / hz);
+                const int from = (int) ((s + 1) * wet.rate) - window - (int) (0.01 * wet.rate);
+                return toDb (componentAmp (automated.samples.data(), from, window, hz, wet.rate)
+                             / juce::jmax (componentAmp (wet.samples.data(), from, window, hz, wet.rate), 1.0e-12));
+            };
+            // Step 1 ends before the first point, step 8 starts at the last, and step 4's
+            // window is centred 4.84 s in: -18 + 24 * (4.84 - 2) / 6 = -6.64 dB.
+            const double early = outputAt (1), middle = outputAt (4), late = outputAt (8);
+            check (std::abs (early + 18.0) < 0.3, "before the first point the render is at the curve's -18 dB, not the knob's 0 (" + String (early, 2) + " dB)");
+            check (std::abs (middle + 6.64) < 1.0, "along the curve the render follows it: about -6.6 dB at 4.84 s (" + String (middle, 2) + " dB)");
+            check (std::abs (late - 6.0) < 0.3, "after the last point the render is at +6 dB (" + String (late, 2) + " dB)");
+        }
+        else
+            check (false, "automated-Output stem rendered at the un-automated stem's rate and length");
         file.deleteFile();
     }
 }

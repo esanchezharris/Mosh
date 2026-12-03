@@ -459,6 +459,36 @@ describe("bridge.mock — apply_track_preset replaces and adopts like the engine
     await run("undo");                                                 // ONE undo: the old tags are back
     expect(JSON.stringify(await rack(trackId))).toBe(JSON.stringify(before));
   });
+
+  it("the saved preset clicked over its own edited chain replaces the whole rack: no second copy of the added effect", async () => {
+    const trackId = await newAudioTrack("Lead");
+    await apply(trackId, FILE);
+    await run("load_builtin", { trackId, type: "moshGate" });
+    const file = ((await save(trackId, "My Lead")).data as { file: string }).file;
+    const saved = (await rack(trackId)).map((p) => p.params.map((q) => q.value));
+    await run("set_plugin_param", { trackId, index: 2, paramIndex: 0, value: 0.07 });   // a Gate knob moved
+    const edited = JSON.stringify(await rack(trackId));
+    expect(await tags(trackId)).toEqual(["highpass@mosh.clean-lead", "compressor@mosh.clean-lead", "moshGate@"]);
+
+    const back = await apply(trackId, file);
+    expect(back.data).toMatchObject({ presetId: "user.my-lead", changed: true, replaced: true, adopted: false });
+    expect(await tags(trackId)).toEqual(["highpass@user.my-lead", "compressor@user.my-lead", "moshGate@user.my-lead"]);   // one Gate, not two
+    expect((await rack(trackId)).map((p) => p.params.map((q) => q.value))).toEqual(saved);   // the saved sound
+    expect((await rack(trackId)).map((p) => p.index)).toEqual([0, 1, 2]);
+
+    expect((await apply(trackId, file)).data).toMatchObject({ changed: false });   // a no-op now
+    await run("undo");                                                 // ONE undo: the edited rack is back
+    expect(JSON.stringify(await rack(trackId))).toBe(edited);
+
+    // an untagged rack of the same effects is the producer's own: left alone, preset after it
+    const own = await newAudioTrack("Own");
+    await run("load_builtin", { trackId: own, type: "highpass" });
+    await run("load_builtin", { trackId: own, type: "compressor" });
+    await run("load_builtin", { trackId: own, type: "moshGate" });
+    expect((await apply(own, file)).data).toMatchObject({ replaced: false, adopted: false });
+    expect(await tags(own)).toEqual(["highpass@", "compressor@", "moshGate@",
+      "highpass@user.my-lead", "compressor@user.my-lead", "moshGate@user.my-lead"]);
+  });
 });
 
 // The checklist's "Fix it" for a Lead that carries the singer's own preset
@@ -496,6 +526,60 @@ describe("bridge.mock — Fix it for a custom preset is one undo step", () => {
 
     await run("undo");                                                 // ONE undo, not three
     expect(JSON.stringify(await rack(takes))).toBe(before);
+  });
+
+  // Natively the id-less batch is lazy: one that holds nothing is no undo step. The mock
+  // used to push its step at batch_begin, so a refused apply left a dead one behind.
+  it("a Fix it whose apply is refused leaves no undo step behind", async () => {
+    const lead = await newAudioTrack("Lead");
+    await run("load_builtin", { trackId: lead, type: "moshAutoTune" });
+    const file = ((await run("save_track_preset", { trackId: lead, name: "My Vox" })).data as { file: string }).file;
+    await run("apply_track_preset", { trackId: lead, file });
+    const takes = await newAudioTrack("Takes");
+    await run("rename_track", { trackId: takes, name: "Takes 2" });    // the step an undo must reach
+
+    let live = await snapshot();
+    const sent: string[] = [];
+    const io: VocalSetupIO = {
+      run: async (command, args) => {
+        sent.push(command);
+        if (command === "apply_track_preset") return { ok: false, command, error: "refused for the test" };
+        const r = await run(command, args ?? {}); live = await snapshot(); return r;
+      },
+      query: (command, args) => run(command, args ?? {}),
+      snapshot: () => live,
+      setMonitor: async () => true,
+    };
+    expect(await mirrorLeadChain(io, lead, takes, live, { replace: true })).toBe("Vocal chain not added to Takes 2: refused for the test");
+    expect(sent).toEqual(["batch_begin", "apply_track_preset", "batch_end"]);   // the batch really was opened, and nothing undone
+
+    await run("undo");                                                 // reaches the rename, not a dead step
+    expect((await snapshot()).tracks.find((t) => t.id === takes)!.name).toBe("Takes");
+  });
+
+  it("an empty batch is no undo step and keeps the redo tail; one that changed something is one step", async () => {
+    const trackId = await newAudioTrack("Vox");
+    await run("rename_track", { trackId, name: "A" });
+    await run("rename_track", { trackId, name: "B" });
+    await run("undo");                                                 // "B" is now redoable
+    const name = async () => (await snapshot()).tracks.find((t) => t.id === trackId)!.name;
+
+    expect((await run("batch_begin", { name: "Nothing" })).ok).toBe(true);
+    expect((await run("batch_end")).ok).toBe(true);
+    await run("redo");
+    expect(await name()).toBe("B");                                    // the redo tail survived the empty batch
+    await run("undo");
+    await run("undo");
+    expect(await name()).toBe("Vox");                                  // two undos reach the start: no dead step in between
+    await run("redo");
+    expect(await name()).toBe("A");
+
+    await run("batch_begin", { name: "Two renames" });
+    await run("rename_track", { trackId, name: "C" });
+    await run("rename_track", { trackId, name: "D" });
+    await run("batch_end");
+    await run("undo");                                                 // a batch that changed something is still ONE step
+    expect(await name()).toBe("A");
   });
 });
 

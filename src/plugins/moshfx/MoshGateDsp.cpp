@@ -6,9 +6,19 @@
 
 namespace mosh::moshfx
 {
+namespace
+{
+    // Range is a level, so a moved Range knob (or its automation) glides: a 20 ms one-pole
+    // on the floor in dB, the time Mosh OTT's level knobs use. Within kFloorSnapDb of the
+    // knob it lands on it exactly, so a settled gate holds the Range shown, to the bit.
+    constexpr double kFloorSmoothingMs = 20.0;
+    constexpr double kFloorSnapDb = 0.01;
+}
+
 void GateCore::prepare (double newSampleRate)
 {
     sampleRate = newSampleRate > 0.0 ? newSampleRate : 48000.0;
+    floorCoeff = 1.0 - std::exp (-1.0 / (kFloorSmoothingMs * 0.001 * sampleRate));
     reset();
 }
 
@@ -32,7 +42,8 @@ void GateCore::processBlock (float* const* channels, int numChannels, int numSam
     numChannels = std::min (numChannels, kMaxChannels);
 
     const auto thresholdDb = std::clamp (settings.thresholdDb, -80.0f, 0.0f);
-    const auto floorDb = std::clamp (settings.rangeDb, -80.0f, 0.0f);
+    // NaN fails both comparisons in std::clamp and would poison the smoother: read as closed-most.
+    const auto floorDb = std::isfinite (settings.rangeDb) ? std::clamp (settings.rangeDb, -80.0f, 0.0f) : -80.0f;
     const auto openLevel = dbToGain (thresholdDb);
     const auto closeLevel = dbToGain (thresholdDb - kGateHysteresisDb);
     const auto msToSamples = [this] (float ms) { return (double) ms * 0.001 * sampleRate; };
@@ -46,7 +57,9 @@ void GateCore::processBlock (float* const* channels, int numChannels, int numSam
     if (! primed)
     {
         // A gate starts closed: nothing is let through until something reaches Threshold.
+        // The floor starts ON the knob: there is no earlier Range to glide from.
         primed = true;
+        floorNow = floorDb;
         gainDb = floorDb;
         gainLin = dbToGain (gainDb);
     }
@@ -72,14 +85,27 @@ void GateCore::processBlock (float* const* channels, int numChannels, int numSam
                 open = false;
         }
 
+        // The floor glides to the Range knob. A settled floor is not touched, so a gate
+        // whose Range is not moving does exactly what it did before the glide existed.
+        if (floorNow != (double) floorDb)
+        {
+            floorNow += floorCoeff * ((double) floorDb - floorNow);
+            if (std::abs ((double) floorDb - floorNow) < kFloorSnapDb)
+                floorNow = floorDb;
+        }
+        const auto floorHere = (float) floorNow;
+
         // The gain never sits under the floor, open or closed: a Range raised brings the
-        // gain up with it at once (closed, it stays there; open, it carries on to 0 dB
+        // gain up with it (closed, it stays on the floor; open, it carries on to 0 dB
         // from there), and a Range lowered while closed is released down to. Without
         // this an opening gate whose Range was raised kept climbing from its old, lower
         // gain at the NEW Range's slower rate, and at Range 0 (rate 0) never arrived.
-        const float from = std::max (floorDb, gainDb);
+        // The floor it is held over is the gliding one, so raising Range under a gate that
+        // is part-way open lifts the gain over about 20 ms instead of in one sample (a
+        // 34 dB step, Range -80 to -6 at a gain of -40, is a click).
+        const float from = std::max (floorHere, gainDb);
         const float next = open ? std::min (0.0f, from + attackStep)
-                                : std::max (floorDb, from - releaseStep);
+                                : std::max (floorHere, from - releaseStep);
         if (next != gainDb)
         {
             gainDb = next;

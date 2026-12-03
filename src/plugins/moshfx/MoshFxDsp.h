@@ -156,6 +156,9 @@ private:
 //   Gain      moves in a straight line in dB between 0 dB (open) and Range (closed):
 //             Attack is the time to open all the way from Range, Release the time to
 //             close all the way to it. A gate that is fully open multiplies by exactly 1.
+//   Range     a moved Range glides (20 ms one-pole on the floor in dB, landing exactly
+//             on the knob), so turning it under a closed or part-open gate never steps
+//             the gain. The first block after prepare/reset starts on the knob.
 struct GateSettings
 {
     float thresholdDb = -45.0f;   // -80..0 dBFS
@@ -194,6 +197,8 @@ private:
     double sampleRate = 48000.0;
     bool open = false;
     bool primed = false;        // false until the first block sets the gain to its floor
+    double floorNow = -80.0;    // the Range the gain is held over: glides 20 ms to the knob
+    double floorCoeff = 0.0;
     float gainDb = 0.0f;
     float gainLin = 1.0f;
     int sinceAbove = 0;         // samples since the detector was last at or over the close level

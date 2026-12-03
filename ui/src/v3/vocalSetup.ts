@@ -204,7 +204,9 @@ export async function mirrorLeadChain(io: VocalSetupIO, leadId: string, takesId:
   };
   const leadKey = tunerKey(lead);
   // Already in step (the same one preset, as many stages, the same key): nothing to do,
-  // so no command and no batch (the mock's batch is an undo step even when empty).
+  // so no command and no batch. (A batch that ends up holding nothing, because the apply
+  // was refused or changed nothing, is no undo step: natively it is lazy, and the mock
+  // drops an empty one at batch_end.)
   const takesKeyNow = tunerKey(takes);
   if (opts.replace && presetOf(takes)?.id === preset.id
     && (takes.plugins ?? []).length === (lead.plugins ?? []).length

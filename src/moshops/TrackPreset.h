@@ -669,6 +669,39 @@ inline juce::String trackPresetToText (const TrackPreset& preset)
                                                             .withMaxDecimalPlaces (17));
 }
 
+/** `path` with every symbolic link in it followed: the path itself and each parent, a
+    link that points at another link included (at most 32 hops, so a loop ends). Parts
+    that do not exist yet are kept as written. Used only to ask "where would a write to
+    this path really land"; nothing is created. */
+inline juce::File followLinksInPath (juce::File path)
+{
+    for (int hops = 0; hops < 32; ++hops)
+    {
+        // Root-most link first, so a link's own target is examined on the next pass.
+        juce::Array<juce::File> parts;
+        for (auto f = path;; f = f.getParentDirectory())
+        {
+            parts.add (f);
+            if (f.isRoot() || f.getParentDirectory() == f)
+                break;
+        }
+        bool followed = false;
+        for (int i = parts.size(); --i >= 0 && ! followed;)
+            if (parts[i].isSymbolicLink())
+            {
+                const auto target = parts[i].getLinkedTarget();
+                if (target == parts[i])
+                    return path;   // unreadable link: nothing more to learn
+                const auto rest = path.getFullPathName().substring (parts[i].getFullPathName().length());
+                path = juce::File (target.getFullPathName() + rest);
+                followed = true;
+            }
+        if (! followed)
+            break;
+    }
+    return path;
+}
+
 /** Where the user's preset library lives (MoshOps::presetsUserRoot; MoshOps.h has the
     reasons). `envOverride` is MOSH_PRESETS_USER_DIR as read; `home` is the user's home.
       1. an absolute override wins,
@@ -676,7 +709,10 @@ inline juce::String trackPresetToText (const TrackPreset& preset)
       3. else <home>/Library/Mosh/presets.
     An override that IS the owner's library, or lies inside it, is ignored unless this is
     the owner's session: a harness launched from a shell that exports the variable must
-    not save, delete or rewrite defaults.json in the owner's real library (2026-12-03). */
+    not save, delete or rewrite defaults.json in the owner's real library (2026-12-03).
+    That is judged by where the override LEADS as well as by how it is spelled: an
+    override that is a symbolic link to the owner's library, or sits under a parent that
+    is one, is ignored the same way (both sides are compared with their links followed). */
 inline juce::File resolveUserPresetRoot (const juce::String& envOverride, bool isOwnerSession,
                                          const juce::File& sessionDir, const juce::File& home)
 {
@@ -685,7 +721,14 @@ inline juce::File resolveUserPresetRoot (const juce::String& envOverride, bool i
     if (env.isNotEmpty() && juce::File::isAbsolutePath (env))
     {
         const juce::File overridden (env);
-        if (isOwnerSession || ! (overridden == ownerLibrary || overridden.isAChildOf (ownerLibrary)))
+        auto atOrInside = [] (const juce::File& path, const juce::File& library)
+        {
+            return path == library || path.isAChildOf (library);
+        };
+        if (isOwnerSession)
+            return overridden;
+        if (! atOrInside (overridden, ownerLibrary)
+            && ! atOrInside (followLinksInPath (overridden), followLinksInPath (ownerLibrary)))
             return overridden;
     }
     if (! isOwnerSession)

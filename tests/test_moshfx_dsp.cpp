@@ -473,7 +473,10 @@ TEST_CASE ("Mosh Gate follows a range change while closed, and re-arms after res
 {
     GateSettings s;
     s.rangeDb = -80.0f;
-    std::vector<float> x ((size_t) ms (400.0), 0.0005f);
+    // Re-specified 2026-12-03: the floor glides to a moved Range (20 ms one-pole, landing
+    // exactly on the knob within about 180 ms of an 80 dB move), so the block after the
+    // raise is 200 ms, not 100, and the raise is not a one-sample step.
+    std::vector<float> x ((size_t) ms (500.0), 0.0005f);
     GateCore gate;
     gate.prepare (kSampleRate);
     float* channel = x.data();
@@ -481,11 +484,14 @@ TEST_CASE ("Mosh Gate follows a range change while closed, and re-arms after res
     CHECK (gate.lastBlockMeter().gainDb == Catch::Approx (-80.0f));
     s.rangeDb = -12.0f;                                      // floor raised: the gain comes up with it
     channel = x.data() + 4800;
-    gate.processBlock (&channel, 1, 4800, s);
-    CHECK (gate.lastBlockMeter().gainDb == Catch::Approx (-12.0f));
-    CHECK (x[9000] == Catch::Approx (0.0005f * dbGain (-12.0)).epsilon (1.0e-4));
+    gate.processBlock (&channel, 1, 9600, s);
+    CHECK (gate.lastBlockMeter().gainDb == -12.0f);          // exactly on the knob once settled
+    CHECK (x[14000] == Catch::Approx (0.0005f * dbGain (-12.0)).epsilon (1.0e-4));
+    CHECK (std::abs (x[4800]) < 0.0005f * dbGain (-79.0));   // ...and it got there gliding, not in one sample
+    for (size_t i = 4801; i < 14400; ++i)
+        REQUIRE (toDb (std::abs (x[i]) / std::abs (x[i - 1])) < 0.1);
     s.rangeDb = -80.0f;                                      // floor lowered: it releases down to it
-    channel = x.data() + 9600;
+    channel = x.data() + 14400;
     gate.processBlock (&channel, 1, 9600, s);                // 200 ms > the 150 ms release
     CHECK (gate.lastBlockMeter().gainDb == Catch::Approx (-80.0f));
 
@@ -517,35 +523,75 @@ TEST_CASE ("Mosh Gate: a range raised while the gate is opening does not leave t
         REQUIRE (gate.lastBlockMeter().gainDb == Catch::Approx (-40.0f).margin (0.1f));
     };
 
-    // Range to 0 ("the gate does nothing"): the vocal is at full level from the next sample,
-    // not held 40 dB down for as long as the gate stays open.
+    // Re-specified 2026-12-03. The gain used to jump to the new floor in ONE sample (34 dB
+    // for Range -6, 40 dB for Range 0: a click). The floor now glides to the knob over
+    // about 20 ms, so the gain comes up without a step and still arrives.
+    //
+    // The largest move between two samples: the floor's glide starts at 80 dB / 960
+    // samples (0.083 dB) and only slows, and the Attack ramp adds at most 6 dB / 4800.
+    auto largestStepDb = [] (const std::vector<float>& y, float before)
+    {
+        double worst = 0.0, last = before;
+        for (float v : y)
+        {
+            worst = std::max (worst, std::abs (toDb (std::abs ((double) v) / std::abs (last))));
+            last = v;
+        }
+        return worst;
+    };
+    const float halfOpenOut = 0.5f * dbGain (-40.0);
+
+    // Range to 0 ("the gate does nothing"): the vocal comes up to full level, not held
+    // 40 dB down for as long as the gate stays open.
     {
         GateCore gate;
         GateSettings s;
         halfOpen (gate, s);
         s.rangeDb = 0.0f;
-        std::vector<float> loud ((size_t) ms (20.0), 0.5f);
+        std::vector<float> loud ((size_t) ms (200.0), 0.5f);
         float* channel = loud.data();
         gate.processBlock (&channel, 1, (int) loud.size(), s);
         CHECK (gate.lastBlockMeter().open);
         CHECK (gate.lastBlockMeter().gainDb == 0.0f);
-        CHECK (loud.front() == 0.5f);
         CHECK (loud.back() == 0.5f);
+        CHECK (loud[(size_t) ms (60.0)] > 0.5f * dbGain (-6.0));   // most of the way within three time constants
+        CHECK (largestStepDb (loud, halfOpenOut) < 0.1);
     }
 
-    // Range to -6: the rest of the opening takes no longer than the Attack shown (it used
-    // to run from -40 dB at 6 dB per Attack: about 670 ms).
+    // Range to -6: the rest of the opening is bounded (it used to run from -40 dB at 6 dB
+    // per Attack: about 670 ms), and from the floor's arrival on the gain is over it.
     {
         GateCore gate;
         GateSettings s;
         halfOpen (gate, s);
         s.rangeDb = -6.0f;
-        std::vector<float> loud ((size_t) ms (110.0), 0.5f);
+        std::vector<float> loud ((size_t) ms (250.0), 0.5f);
         float* channel = loud.data();
         gate.processBlock (&channel, 1, (int) loud.size(), s);
-        CHECK (loud.front() >= 0.5f * dbGain (-6.0));        // never under the new floor
+        CHECK (loud[(size_t) ms (180.0)] >= 0.5f * dbGain (-6.0));   // over the new floor once the glide has landed
         CHECK (gate.lastBlockMeter().gainDb == 0.0f);
         CHECK (loud.back() == 0.5f);
+        CHECK (largestStepDb (loud, halfOpenOut) < 0.1);
+        for (size_t i = 1; i < loud.size(); ++i)
+            REQUIRE (loud[i] >= loud[i - 1]);                // only ever up
+    }
+
+    // A closed gate whose Range is raised: the same glide (this one stepped before, too).
+    {
+        GateCore gate;
+        GateSettings s;
+        s.rangeDb = -80.0f;
+        gate.prepare (kSampleRate);
+        std::vector<float> quiet ((size_t) ms (250.0), 0.0005f);
+        float* channel = quiet.data();
+        gate.processBlock (&channel, 1, 480, s);
+        const float closedOut = quiet[479];
+        s.rangeDb = -6.0f;
+        channel = quiet.data() + 480;
+        gate.processBlock (&channel, 1, (int) quiet.size() - 480, s);
+        CHECK_FALSE (gate.lastBlockMeter().open);
+        CHECK (gate.lastBlockMeter().gainDb == -6.0f);
+        CHECK (largestStepDb (std::vector<float> (quiet.begin() + 480, quiet.end()), closedOut) < 0.1);
     }
 }
 
