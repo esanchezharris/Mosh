@@ -1005,6 +1005,19 @@ TEST_CASE ("resolveUserPresetRoot: an override that is a link into the owner's l
     // the owner's own session may use any of them
     CHECK (resolve (toLibrary, true) == toLibrary);
 
+   #if ! JUCE_WINDOWS
+    // macOS's data-volume spelling of the library is the library (no link in the path);
+    // pure path arithmetic, so it is checked wherever paths are POSIX.
+    {
+        const juce::File plainHome ("/Users/nobody-mosh-test");
+        const juce::File aliased ("/System/Volumes/Data/Users/nobody-mosh-test/Library/Mosh/presets");
+        CHECK (resolveUserPresetRoot (aliased.getFullPathName(), false, session, plainHome) == sessionRoot);
+        CHECK (resolveUserPresetRoot (aliased.getChildFile ("track-chain").getFullPathName(), false, session, plainHome) == sessionRoot);
+        const juce::File aliasedNeighbour ("/System/Volumes/Data/Users/nobody-mosh-test/Library/Mosh/presets-copy");
+        CHECK (resolveUserPresetRoot (aliasedNeighbour.getFullPathName(), false, session, plainHome) == aliasedNeighbour);
+    }
+   #endif
+
     // nothing was written anywhere by asking
     CHECK (ownerLibrary.getNumberOfChildFiles (juce::File::findFilesAndDirectories) == 1);
     CHECK_FALSE (session.exists());

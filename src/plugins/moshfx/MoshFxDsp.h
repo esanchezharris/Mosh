@@ -198,7 +198,7 @@ private:
     bool open = false;
     bool primed = false;        // false until the first block sets the gain to its floor
     double floorNow = -80.0;    // the Range the gain is held over: glides 20 ms to the knob
-    double floorCoeff = 0.0;
+    double floorCoeff = 0.0010411;   // 20 ms at the 48 kHz default; prepare() sets the real one
     float gainDb = 0.0f;
     float gainLin = 1.0f;
     int sinceAbove = 0;         // samples since the detector was last at or over the close level

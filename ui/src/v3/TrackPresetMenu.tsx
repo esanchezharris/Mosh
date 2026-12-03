@@ -23,7 +23,7 @@ import type { CommandResult, Plugin } from "../types";
 // is inside it (Escape, applying a row, the button itself) hands focus back to the Preset
 // button, and leaving the name field hands it to the Save entry, so focus never falls to
 // the top of the window. Delete works the same way: "Delete…" is replaced by its question,
-// so focus moves to the question's Delete button; Cancel (or Escape) gives it back to the
+// so focus moves to the question's Cancel (a delete cannot be undone, so Enter must not confirm it); Cancel (or Escape) gives it back to the
 // row's "Delete…", and a delete that went through, which takes the row away, gives it to
 // the Preset button.
 //
@@ -182,7 +182,7 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
     else buttonRef.current?.focus();
   }, [naming, busy]);
 
-  // The delete question replaces "Delete…": focus follows it in, and comes back out to
+  // The delete question replaces "Delete…": focus follows it in (to Cancel), and comes back out to
   // the row it belongs to when the question is dismissed. The row's "Delete…" is disabled
   // while a command runs, so wait for it; its "⋯" stands in if "Delete…" is not there.
   useEffect(() => {
@@ -329,9 +329,9 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
             {isUser(p) && confirming && (
               <div className="preset-confirm" data-testid="v3-track-preset-delete-ask">
                 <span className="set-hint">Delete “{title}”? This can't be undone.</span>
-                <button ref={confirmRef} type="button" className="btn sm danger" data-testid="v3-track-preset-delete-confirm"
+                <button type="button" className="btn sm danger" data-testid="v3-track-preset-delete-confirm"
                   disabled={busy} onClick={() => void remove(p)}>Delete</button>
-                <button type="button" className="btn ghost sm" data-testid="v3-track-preset-delete-cancel"
+                <button ref={confirmRef} type="button" className="btn ghost sm" data-testid="v3-track-preset-delete-cancel"
                   onClick={cancelConfirm}>Cancel</button>
               </div>
             )}

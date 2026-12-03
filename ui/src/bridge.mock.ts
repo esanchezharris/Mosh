@@ -4573,7 +4573,8 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const txnId = str(args.transactionId);
       if (!txnId) {
         if (inBatch) return err(command, "a batch is already open");
-        const kept = { future: [...future], txnIds: [...mockTxnIds] };
+        // At the 100-step cap pushUndo drops the oldest step for good, and its id with it.
+        const kept = { future: [...future], txnIds: history.length >= 100 ? mockTxnIds.slice(1) : [...mockTxnIds] };
         pushUndo(); inBatch = true;
         mockLegacyBatch = { depth: history.length, before: JSON.stringify(snapshot), ...kept };
         return ok(command);

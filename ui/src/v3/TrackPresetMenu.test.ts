@@ -485,10 +485,10 @@ describe("TrackPresetMenu", () => {
     await click(trigger);
   };
 
-  it("asking to delete moves focus to the question's Delete button", async () => {
+  it("asking to delete moves focus to the question's Cancel, not its Delete", async () => {
     await mountScripted(USER_A);
     await askToDelete("B");
-    expect(document.activeElement).toBe(must("v3-track-preset-delete-confirm"));
+    expect(document.activeElement).toBe(must("v3-track-preset-delete-cancel"));
   });
 
   it("Cancel, and Escape, hand focus back to that row's Delete…", async () => {

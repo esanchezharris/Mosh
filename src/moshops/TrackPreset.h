@@ -721,9 +721,18 @@ inline juce::File resolveUserPresetRoot (const juce::String& envOverride, bool i
     if (env.isNotEmpty() && juce::File::isAbsolutePath (env))
     {
         const juce::File overridden (env);
-        auto atOrInside = [] (const juce::File& path, const juce::File& library)
+        // macOS reaches the same directory as /System/Volumes/Data/<path> with no link
+        // anywhere in it, so that spelling is folded onto the plain one on both sides.
+        auto plain = [] (const juce::File& path)
         {
-            return path == library || path.isAChildOf (library);
+            const juce::String alias ("/System/Volumes/Data/");
+            const auto full = path.getFullPathName();
+            return full.startsWith (alias) ? juce::File ("/" + full.substring (alias.length())) : path;
+        };
+        auto atOrInside = [plain] (const juce::File& path, const juce::File& library)
+        {
+            const auto p = plain (path), l = plain (library);
+            return p == l || p.isAChildOf (l);
         };
         if (isOwnerSession)
             return overridden;
