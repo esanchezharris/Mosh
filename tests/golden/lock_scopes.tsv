@@ -217,6 +217,7 @@ set_clip_reverse	Clip
 set_clip_warp	Clip
 set_count_in	SessionGlobal
 set_current_take	Track
+set_default_track_preset	Unguarded
 set_drum_lane	Track
 set_drum_pad	Track
 set_input_monitor	Track

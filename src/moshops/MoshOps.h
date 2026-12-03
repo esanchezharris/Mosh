@@ -515,6 +515,10 @@ private:
     // transaction, undoable:false. UI-only.
     juce::var cmdSaveTrackPreset   (const juce::var& args);
     juce::var cmdDeleteTrackPreset (const juce::var& args);
+    // This Mac's default chain for a new recording song's Lead vocal or Ad-libs
+    // (<presetsUserRoot>/defaults.json). A machine preference: no Edit state, no
+    // transaction, undoable:false. UI-only.
+    juce::var cmdSetDefaultTrackPreset (const juce::var& args);
     juce::var cmdAssignSample   (const juce::var& args);
     juce::var cmdSetDrumLane    (const juce::var& args);
     // Drum-rack pads: per-pad mixer/identity/choke, and the inverse of assign_sample.
@@ -1109,6 +1113,16 @@ private:
     // be saved, write) the owner's real library.
     juce::File           presetsBundledRoot() const;
     juce::File           presetsUserRoot() const;
+    // What defaults.json names for `role` ("lead" | "adlibs"). `stem` is empty when no
+    // default is set; `file` is empty when the stem names nothing in the user or bundled
+    // track-chain folder (user first); `valid` says the file parses as a track preset.
+    struct DefaultTrackChain
+    {
+        juce::String stem, title, source;   // source: "user" | "bundled"
+        juce::File file;
+        bool valid = false;
+    };
+    DefaultTrackChain    defaultTrackChain (const juce::String& role) const;
     int                  trackPresetFaultPoint_ = 0;          // selftest only; see setTrackPresetHooksForSelfTest
     bool                 trackPresetPretendRecording_ = false;
     // True when at least one bundled pad is resolvable — guard mutations that load

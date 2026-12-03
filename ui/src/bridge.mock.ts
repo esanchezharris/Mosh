@@ -794,7 +794,7 @@ function applyMockLoopArgs(next: Transport, args: Record<string, unknown>): void
   }
 }
 
-const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_recording", "set_input_monitor", "undo", "redo", "jump_to_history", "save", "reload", "new_project", "render_layer", "reset_render_layer", "open_plugin_editor", "export_audio", "mark_take", "import_training_source", "approve_training_source", "build_training_corpus", "submit_training_job", "cancel_training_job", "import_lora_adapter", "get_rhymes", "render_lora_take", "promote_lora_checkpoint", "save_track_preset", "delete_track_preset",
+const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_recording", "set_input_monitor", "undo", "redo", "jump_to_history", "save", "reload", "new_project", "render_layer", "reset_render_layer", "open_plugin_editor", "export_audio", "mark_take", "import_training_source", "approve_training_source", "build_training_corpus", "submit_training_job", "cancel_training_job", "import_lora_adapter", "get_rhymes", "render_lora_take", "promote_lora_checkpoint", "save_track_preset", "delete_track_preset", "set_default_track_preset",
   "complete_lyrics", "fill_lyric_gap", "suggest_next_line", "regenerate_lyric",
   "cancel_lyric_job", "reject_lyric_proposal", "analyze_lyrics", "get_lyric_corpus_stats",
   "agent_memory_write", "agent_memory_delete", "agent_memory_clear",
@@ -1499,6 +1499,29 @@ const MOCK_TRACK_PRESETS: readonly MockTrackPreset[] = [MOCK_CLEAN_PRESET, MOCK_
 type MockUserTrackPreset = MockTrackPreset & { rows: Plugin[] };
 const MOCK_USER_PRESET_DIR = "/presets-user/track-chain/";
 let mockUserTrackPresets: MockUserTrackPreset[] = [];
+// This Mac's default track chains (set_default_track_preset; the engine's defaults.json
+// in the user preset root): role -> the preset's FILE STEM, resolved among the user's
+// presets first and the bundled ones second. Machine state, never in an undo snapshot.
+type MockDefaultRole = "lead" | "adlibs";
+const MOCK_DEFAULT_ROLES: readonly MockDefaultRole[] = ["lead", "adlibs"];
+let mockTrackChainDefaults: Partial<Record<MockDefaultRole, string>> = {};
+/** The preset a role's default names, or undefined when none is set or it names nothing
+ *  (the engine's "file is gone" case; the mock holds no file that fails to parse). */
+function mockDefaultTrackChain(role: MockDefaultRole): { preset: MockTrackPreset; source: "user" | "bundled" } | undefined {
+  const stem = mockTrackChainDefaults[role];
+  if (!stem) return undefined;
+  const user = mockUserTrackPresets.find((p) => p.fileName === stem);
+  if (user) return { preset: user, source: "user" };
+  const bundled = MOCK_TRACK_PRESETS.find((p) => p.fileName === stem);
+  return bundled ? { preset: bundled, source: "bundled" } : undefined;
+}
+const mockDefaultForStem = (stem: string): MockDefaultRole[] =>
+  MOCK_DEFAULT_ROLES.filter((role) => mockTrackChainDefaults[role] === stem);
+/** Test-only: what a hand-edited defaults.json would hold, e.g. a stem whose file is gone. */
+export function __mockSetTrackChainDefaultForTests(role: MockDefaultRole, stem: string | null): void {
+  if (stem === null) delete mockTrackChainDefaults[role];
+  else mockTrackChainDefaults[role] = stem;
+}
 const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows" in p;
 /** The effect types a schema-2 preset holds (the engine's kProcessors; "highpass" is the
  *  low-pass in its other mode). Mosh OTT joins when its new parameter set lands. */
@@ -5289,21 +5312,34 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         const beatId = idOf(dispatch("create_track", { name: "Beat", type: "audio" }));
         const leadId = idOf(dispatch("create_track", { name: "Lead vocal", type: "audio" }));
         const adlibId = idOf(dispatch("create_track", { name: "Ad-libs", type: "audio" }));
-        const chain = (trackId: string, stem: string) => {
-          const file = MOCK_TRACK_PRESETS.find((p) => p.fileName === stem)?.file;
-          return !!trackId && !!file && dispatch("apply_track_preset", { trackId, file }).ok;
+        // Each role's chain: this Mac's default when one is set (set_default_track_preset),
+        // else the bundled one; a default that names nothing, or is refused, falls back to
+        // the bundled chain and says "bundled-fallback" (native applyRoleChain).
+        const applyFile = (trackId: string, file: string | undefined): string => {
+          if (!trackId || !file) return "";
+          const r = dispatch("apply_track_preset", { trackId, file });
+          return r.ok ? (r.data as { presetId: string }).presetId : "";
         };
-        const leadChain = chain(leadId, "mosh-tuned-lead-v0");
-        const adlibChain = chain(adlibId, "mosh-clean-lead-v0");
+        const roleChain = (trackId: string, role: MockDefaultRole, bundledStem: string) => {
+          const chosen = mockDefaultTrackChain(role);
+          const own = applyFile(trackId, chosen?.preset.file);
+          if (own) return { presetId: own, source: "user-default", file: chosen!.preset.file };
+          const file = MOCK_TRACK_PRESETS.find((p) => p.fileName === bundledStem)?.file;
+          const bundled = applyFile(trackId, file);
+          if (bundled) return { presetId: bundled, source: mockTrackChainDefaults[role] ? "bundled-fallback" : "bundled", file };
+          return { presetId: "", source: "", file: undefined };
+        };
+        const leadChain = roleChain(leadId, "lead", "mosh-tuned-lead-v0");
+        const adlibChain = roleChain(adlibId, "adlibs", "mosh-clean-lead-v0");
         // The Takes lane is part of the song from the start (owner decision 2026-11-20):
         // the same loop_setup the phone uses, then the Lead's chain mirrored onto it.
         let takesId = "";
-        let takesChain = false;
+        let takesChain = "";
         if (leadId) {
           dispatch("arm_track", { trackId: leadId, armed: true });
           const pair = dispatch("loop_setup", { trackId: leadId });
           takesId = (pair.data as { takesTrackId?: string } | undefined)?.takesTrackId ?? "";
-          takesChain = chain(takesId, "mosh-tuned-lead-v0");
+          takesChain = applyFile(takesId, leadChain.file);   // the very file that went on the Lead
           dispatch("set_input_monitor", { trackId: takesId || leadId, mode: "automatic" });
         }
         dispatch("set_count_in", { bars: 1 });
@@ -5317,8 +5353,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
           editFile: snapshot.session.editFile, template: "vocal",
           backingTrackId: beatId, vocalTrackId: leadId,
           beatTrackId: beatId, leadTrackId: leadId, adlibTrackId: adlibId,
-          takesTrackId: takesId, takesPreset: takesChain ? "mosh.tuned-lead" : "",
-          leadPreset: leadChain ? "mosh.tuned-lead" : "", adlibPreset: adlibChain ? "mosh.clean-lead" : "",
+          takesTrackId: takesId, takesPreset: takesChain,
+          leadPreset: leadChain.presetId, adlibPreset: adlibChain.presetId,
+          leadPresetSource: leadChain.source, adlibPresetSource: adlibChain.source,
           loopEnd,
         });
       }
@@ -6294,12 +6331,12 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         // (valid; error when not) and the roles it is this Mac's default for.
         ...MOCK_TRACK_PRESETS.map((p) => ({
           plugin: "track-chain", name: p.fileName, file: p.file, source: "bundled",
-          valid: true, id: p.id, title: p.name, defaultFor: [] as string[],
+          valid: true, id: p.id, title: p.name, defaultFor: mockDefaultForStem(p.fileName) as string[],
         })),
         // …and the ones saved on this Mac (save_track_preset)
         ...mockUserTrackPresets.map((p) => ({
           plugin: "track-chain", name: p.fileName, file: p.file, source: "user",
-          valid: true, id: p.id, title: p.name, defaultFor: [] as string[],
+          valid: true, id: p.id, title: p.name, defaultFor: mockDefaultForStem(p.fileName) as string[],
         })),
       ];
       // Mirrors native: bundled first, then user, and a user file drops the bundled entry
@@ -6352,10 +6389,15 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const preset = mockTrackPresetByFile(file);
       if (!preset) return err(command, "preset file not found: " + file);
 
-      // Native ownership rule (MoshOps.Plugins.cpp): re-applying the SAME preset id
-      // replaces that preset's own group on the track (never stacks); a different id is
-      // added alongside (the caller removes the other group first, as the Start page does).
+      // Native ownership rule (MoshOps.Plugins.cpp): a track carries at most ONE preset.
+      //   - its tagged rows are exactly this preset, untouched: a no-op, no undo step;
+      //   - any other tagged rows (this preset edited, or another preset's): every tagged
+      //     row goes and this preset lands where the first of them was, one undo step;
+      //   - no tagged row and the rack already IS this preset, row for row: ADOPTED, the
+      //     rows are tagged in place (one undo step, adopted:true), nothing is inserted;
+      //   - otherwise the user's own rows stay and the preset goes after them.
       const rack = t.plugins ?? [];
+      const tagged = rack.filter((p) => !!p.preset);
       const owned = rack.filter((p) => p.preset?.id === preset.id);
       const fresh = isMockUserPreset(preset) ? mockUserPresetRows(preset) : mockTrackPresetRows(preset);
       // ?mockFault=lost-autotune — a pre-#794 relaunch dropped the tuned chain's AutoTune.
@@ -6364,31 +6406,40 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         const at = fresh.findIndex((p) => p.type === "moshAutoTune");
         if (at >= 0) fresh.splice(at, 1);
       }
-      const sameAsPreset = !lostTuner && owned.length === fresh.length && owned.every((p, i) =>
-        p.preset?.stage === i && p.type === fresh[i]!.type && p.enabled === fresh[i]!.enabled
-        && (p.preset?.revision ?? 0) === preset.revision
+      // Does `p` hold what the preset's stage `i` says (native stageMismatch)? Type,
+      // enabled, every parameter, and its settings: a high-pass flipped to low-pass, or
+      // moved off the preset's slope, is not the preset any more.
+      const holdsStage = (p: Plugin, i: number) =>
+        p.type === fresh[i]!.type && p.enabled === fresh[i]!.enabled
         && p.params.length === fresh[i]!.params.length
-        && p.params.every((q, k) => Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9)
-        // …and its settings: a high-pass flipped to low-pass, or moved off 12 dB/oct, is
-        // not the preset any more (re-applying restores the slope, contract §1a).
-        && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value)
+        && p.params.every((q, k) => Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9 && (q.points?.length ?? 0) === 0)
+        && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value);
+      const sameAsPreset = !lostTuner && tagged.length === owned.length && owned.length === fresh.length && owned.every((p, i) =>
+        p.preset?.stage === i && (p.preset?.revision ?? 0) === preset.revision && holdsStage(p, i)
         && (i === 0 || p.index === owned[i - 1]!.index + 1));
-      const result = (changed: boolean, replaced: boolean) => ok(command, {
+      const result = (changed: boolean, replaced: boolean, adopted: boolean) => ok(command, {
         trackId, presetId: preset.id, revision: preset.revision,
-        name: preset.name, changed, replaced,
+        name: preset.name, changed, replaced, adopted,
         stages: (t.plugins ?? []).filter((p) => p.preset?.id === preset.id)
           .map((p) => ({ index: p.index, processor: p.type === "highpass" ? "lowpass" : p.type, enabled: p.enabled })),
       });
-      if (sameAsPreset) return result(false, false);   // native opens no transaction here either
+      if (sameAsPreset) return result(false, false, false);   // native opens no transaction here either
+
+      if (!lostTuner && tagged.length === 0 && rack.length === fresh.length && rack.every((p, i) => holdsStage(p, i))) {
+        pushUndo();
+        rack.forEach((p, i) => { p.preset = { id: preset.id, name: preset.name, revision: preset.revision, stage: i }; });
+        invalidate();
+        return result(true, false, true);
+      }
 
       pushUndo();
-      const at = owned.length > 0 ? rack.indexOf(owned[0]!) : rack.length;
-      const kept = rack.filter((p) => p.preset?.id !== preset.id);
+      const at = tagged.length > 0 ? rack.indexOf(tagged[0]!) : rack.length;
+      const kept = rack.filter((p) => !p.preset);
       const insertAt = Math.min(at, kept.length);
       t.plugins = [...kept.slice(0, insertAt), ...fresh, ...kept.slice(insertAt)];
       t.plugins.forEach((p, i) => { p.index = i; });
       invalidate();
-      return result(true, owned.length > 0);
+      return result(true, tagged.length > 0, false);
     }
     // The user's own track-chain presets. Mirrors native cmdSaveTrackPreset's CONTRACT:
     // the same refusals in the same order, nothing in the song changes (no undo step, no
@@ -6456,7 +6507,42 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const gone = mockUserTrackPresets.find((p) => p.file === file);
       if (!gone) return err(command, "preset file not found: " + file);
       mockUserTrackPresets = mockUserTrackPresets.filter((p) => p !== gone);
-      return ok(command, { file, name: gone.name, clearedDefaults: [] as string[] });
+      // Any role whose default names the deleted file is cleared (native
+      // clearTrackChainDefaultsNaming).
+      const clearedDefaults = mockDefaultForStem(gone.fileName);
+      for (const role of clearedDefaults) delete mockTrackChainDefaults[role];
+      return ok(command, { file, name: gone.name, clearedDefaults: clearedDefaults as string[] });
+    }
+    // This Mac's default chain for a new recording song's Lead vocal or Ad-libs. Mirrors
+    // native cmdSetDefaultTrackPreset: a machine preference, so no undo step; `file` is a
+    // listed track-chain preset (the user's or a bundled one), or null to clear the role.
+    case "set_default_track_preset": {
+      const role = args.role;
+      if (role !== "lead" && role !== "adlibs") return err(command, 'role must be "lead" or "adlibs"');
+      const fileArg = args.file;
+      const clearing = fileArg === null || fileArg === undefined;
+      const notAPath = "file must be a preset's path from list_presets, or null to go back to the Mosh default";
+      if (!clearing && typeof fileArg !== "string") return err(command, notAPath);
+      let changed = false;
+      if (clearing) {
+        changed = role in mockTrackChainDefaults;
+        delete mockTrackChainDefaults[role];
+      } else {
+        const file = fileArg as string;
+        if (!file.startsWith("/")) return err(command, notAPath);
+        const inLibrary = (dir: string) => file.startsWith(dir) && !file.slice(dir.length).includes("/");
+        if (!(inLibrary(MOCK_USER_PRESET_DIR) || inLibrary("/presets/track-chain/")) || !file.toLowerCase().endsWith(".json"))
+          return err(command, "not a track preset in the library: " + file);
+        const preset = MOCK_TRACK_PRESETS.find((p) => p.file === file) ?? mockUserTrackPresets.find((p) => p.file === file);
+        if (!preset) return err(command, "preset file not found: " + file);
+        changed = mockTrackChainDefaults[role] !== preset.fileName;
+        mockTrackChainDefaults[role] = preset.fileName;
+      }
+      const entry = (r: MockDefaultRole) => {
+        const chosen = mockDefaultTrackChain(r);
+        return chosen ? { name: chosen.preset.fileName, title: chosen.preset.name, file: chosen.preset.file, source: chosen.source, valid: true } : null;
+      };
+      return ok(command, { role, changed, defaults: { lead: entry("lead"), adlibs: entry("adlibs") } });
     }
     case "load_preset": {
       const t = findTrack(str(args.trackId));
@@ -7111,6 +7197,7 @@ export function __resetMockForTests(): void {
   landedLayers.clear();
   mockCorpusLines = 0;
   mockUserTrackPresets = [];
+  mockTrackChainDefaults = {};
   mockPluginBlocklist = [];
   mockAgentMemoryGlobal = { preference: [], drum_pattern: [], lyric_framework: [] };
   mockAgentMemoryProject = [];

@@ -2172,6 +2172,81 @@ namespace
     };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// This Mac's default track chains: <presetsUserRoot>/defaults.json,
+//   {"schema":1, "trackChain":{"lead":"<file stem>", "adlibs":"<file stem>"}}
+// A machine preference, not Edit state. It sits at the ROOT of the user library, where
+// list_presets (which only descends one folder per plugin key) never lists it. A role
+// names a FILE STEM, resolved in the user's track-chain folder first and the bundled one
+// second, the same "user wins" rule list_presets shows.
+// ─────────────────────────────────────────────────────────────────────────────
+namespace
+{
+    constexpr const char* kTrackChainDefaultRoles[] = { "lead", "adlibs" };
+
+    bool isTrackChainDefaultRole (const juce::String& role)
+    {
+        for (auto* r : kTrackChainDefaultRoles)
+            if (role == r) return true;
+        return false;
+    }
+
+    /** defaults.json as a document, or void when it is missing, too large, not JSON or
+        not an object. Read-only. */
+    juce::var readDefaultsDocument (const juce::File& userRoot)
+    {
+        const auto file = userRoot.getChildFile ("defaults.json");
+        if (! file.existsAsFile() || file.getSize() > 1024 * 1024)
+            return {};
+        juce::var doc;
+        if (juce::JSON::parse (file.loadFileAsString(), doc).failed() || doc.getDynamicObject() == nullptr)
+            return {};
+        return doc;
+    }
+
+    /** The file stem defaults.json names for `role`, or empty. Only a non-empty string
+        that is a plain file name counts: nothing with a path separator in it. */
+    juce::String trackChainDefaultStem (const juce::var& defaultsDoc, const juce::String& role)
+    {
+        const auto value = defaultsDoc.getProperty ("trackChain", juce::var()).getProperty (juce::Identifier (role), juce::var());
+        if (! value.isString())
+            return {};
+        const auto stem = value.toString();
+        if (stem.isEmpty() || stem.containsAnyOf ("/\\") || stem == "." || stem == "..")
+            return {};
+        return stem;
+    }
+
+    /** The plugins a producer sees in the track's rack, in order: everything except the
+        mixer elements the snapshot hides (meter, mute gate, fader) and the sends. */
+    juce::Array<te::Plugin*> visibleChain (te::AudioTrack& track)
+    {
+        juce::Array<te::Plugin*> chain;
+        for (auto* p : track.pluginList.getPlugins())
+        {
+            if (p == nullptr
+                || dynamic_cast<te::VolumeAndPanPlugin*> (p) != nullptr
+                || dynamic_cast<te::LevelMeterPlugin*> (p) != nullptr
+                || dynamic_cast<TrackMutePlugin*> (p) != nullptr
+                || dynamic_cast<te::AuxSendPlugin*> (p) != nullptr
+                || dynamic_cast<te::AuxReturnPlugin*> (p) != nullptr)
+                continue;
+            chain.add (p);
+        }
+        return chain;
+    }
+
+    /** Replace `target` with `text` in one rename, so a reader never sees half a file. */
+    bool writeTextAtomically (const juce::File& target, const juce::String& text)
+    {
+        if (! target.getParentDirectory().createDirectory().wasOk())
+            return false;
+        juce::TemporaryFile temp (target);
+        return temp.getFile().replaceWithText (text) && temp.overwriteTargetFileWithTemporary();
+    }
+
+}
+
 juce::var MoshOps::cmdListPresets (const juce::var& args)
 {
     const auto filter = args.getProperty ("plugin", var()).toString().toLowerCase();
@@ -2202,6 +2277,7 @@ juce::var MoshOps::cmdListPresets (const juce::var& args)
     for (const auto& f : user)
         userKeys.add (f.key + "/" + f.name);
 
+    const auto defaultsDoc = readDefaultsDocument (presetsUserRoot());
     juce::Array<var> out;
     auto emit = [&] (const Found& f, const char* source)
     {
@@ -2229,8 +2305,13 @@ juce::var MoshOps::cmdListPresets (const juce::var& args)
             {
                 o->setProperty ("error", parsed.error);
             }
-            // The roles this preset is this Mac's default for: "lead" and/or "adlibs".
-            o->setProperty ("defaultFor", var (juce::Array<var>()));
+            // The roles this Mac's defaults.json names this file for: "lead" and/or
+            // "adlibs". What the file says, whether or not the preset still parses.
+            juce::Array<var> roles;
+            for (auto* role : kTrackChainDefaultRoles)
+                if (trackChainDefaultStem (defaultsDoc, role) == f.name)
+                    roles.add (juce::String (role));
+            o->setProperty ("defaultFor", var (roles));
         }
         out.add (var (o));
     };
@@ -2489,16 +2570,26 @@ juce::var MoshOps::cmdLoadPreset (const juce::var& args)
 //   READBACK reports what the live plugins hold, converted to the preset's units. A
 //   value that did not land is a failure, never a success carrying the requested number.
 //
-// OWNERSHIP. Each inserted plugin is tagged (ids::moshPresetId …). Re-applying the same
-// preset finds that group: untouched → a no-op that opens no transaction; edited, partial
-// or reordered → only that group is replaced. A user's own plugin is never matched, even
-// one of the same type. Replacing the group takes any automation the user drew on it
-// along (one undo brings it back); nothing outside the group is touched.
+// OWNERSHIP. Each inserted plugin is tagged (ids::moshPresetId …). A track carries at
+// most ONE preset: applying never stacks (2026-12-02).
+//   • The track's tagged stages are exactly this preset, untouched → a no-op that opens
+//     no transaction.
+//   • Any other tagged stages (this preset edited, partial or reordered, or ANOTHER
+//     preset's, whole or in part) → every tagged stage is removed and this preset goes
+//     in where the first of them was, in the one transaction. Replacing takes any
+//     automation the user drew on those stages along (one undo brings it back).
+//   • No tagged stage, and the track's visible chain already IS this preset, stage for
+//     stage, next to each other → ADOPTED: the plugins that are there are tagged in
+//     place (one transaction, result adopted:true) and nothing is inserted. This is what
+//     keeps "save this chain, then click it in the menu" from doubling the chain.
+//   • Otherwise the user's own untagged plugins are left where they are, even ones of
+//     the same type, and the preset goes after them.
 //
-// POSITION. The chain goes after the user's existing inserts and ahead of the first send
-// and the fader, so the fader sets level rather than how hard the compressor is driven,
-// and a send carries the processed voice. On a fresh track (mute gate + meter only) that
-// is the end of the list, and the lazily created fader lands after it.
+// POSITION. A chain that replaces nothing goes after the user's existing inserts and
+// ahead of the first send and the fader, so the fader sets level rather than how hard the
+// compressor is driven, and a send carries the processed voice. On a fresh track (mute
+// gate + meter only) that is the end of the list, and the lazily created fader lands
+// after it.
 //
 // NOT DONE HERE, deliberately: the transport is not stopped, nothing is rendered into
 // the source audio, and no track gain, send, or other track is changed. Applying while
@@ -2549,11 +2640,17 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
             return errResult (cmd, "this build has no '" + juce::String (stage.processor->type) + "' effect");
 
     // ── preflight: what is already there ─────────────────────────────────────────────
+    // `tagged`: every stage any preset put here. `owned`: the ones that are this preset's.
     auto& list = track->pluginList;
-    juce::Array<te::Plugin*> owned;
+    juce::Array<te::Plugin*> tagged, owned;
     for (auto* p : list.getPlugins())
-        if (p != nullptr && isOwnedBy (*p, preset.id))
+    {
+        if (p == nullptr || p->state.getProperty (ids::moshPresetId).toString().isEmpty())
+            continue;
+        tagged.add (p);
+        if (isOwnedBy (*p, preset.id))
             owned.add (p);
+    }
 
     auto ownedGroupIsThePreset = [&]
     {
@@ -2570,7 +2667,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
         return true;
     };
 
-    auto resultFor = [&] (bool changed, bool replaced)
+    auto resultFor = [&] (bool changed, bool replaced, bool adopted)
     {
         juce::Array<var> stages;
         int i = 0;
@@ -2587,6 +2684,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
         data->setProperty ("name", preset.name);
         data->setProperty ("changed", changed);
         data->setProperty ("replaced", replaced);
+        data->setProperty ("adopted", adopted);
         data->setProperty ("stages", stages);
         return var (data);
     };
@@ -2594,18 +2692,48 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
     // Already applied and untouched: nothing to do, so do nothing — in particular do NOT
     // open a transaction. An empty one would be logged as an undo step that undoes the
     // producer's PREVIOUS edit instead.
-    if (ownedGroupIsThePreset())
-        return okResult (cmd, resultFor (false, false));
+    if (tagged.size() == owned.size() && ownedGroupIsThePreset())
+        return okResult (cmd, resultFor (false, false, false));
 
-    // Capacity, counted as it will be once the old group (if any) is gone. The engine's
+    // ADOPT. No preset has been here, and what the producer sees in the rack is already
+    // this preset: the same effects in the same order, next to each other, each holding
+    // the preset's values (stageMismatch, the same test a re-apply uses). Tag them where
+    // they stand. Nothing is created, removed or moved, so the sound does not change;
+    // the one undo step takes the tags off again.
+    if (tagged.isEmpty())
+    {
+        const auto chain = visibleChain (*track);
+        bool matches = chain.size() == numStages;
+        for (int i = 0; matches && i < numStages; ++i)
+            matches = (i == 0 || list.indexOf (chain[i]) == list.indexOf (chain[i - 1]) + 1)
+                   && stageMismatch (*chain[i], preset.stages[(size_t) i]).isEmpty();
+        if (matches)
+        {
+            beginTxn (cmd);
+            auto& um = undoManager();
+            for (int i = 0; i < numStages; ++i)
+            {
+                auto& state = chain[i]->state;
+                state.setProperty (ids::moshPresetId, preset.id, &um);
+                state.setProperty (ids::moshPresetRevision, preset.revision, &um);
+                state.setProperty (ids::moshPresetStage, i, &um);
+                state.setProperty (ids::moshPresetName, preset.name, &um);
+            }
+            logLine (cmd, args, true, {}, true);
+            emitSnapshotInvalidated();
+            return okResult (cmd, resultFor (true, false, true));
+        }
+    }
+
+    // Capacity, counted as it will be once every tagged stage is gone. The engine's
     // insertPlugin drops a plugin silently at the limit, hidden mixer elements included.
     const int limit = eng.engine().getEngineBehaviour().getEditLimits().maxPluginsOnTrack;
-    if (list.size() - owned.size() + numStages > limit)
+    if (list.size() - tagged.size() + numStages > limit)
         return errResult (cmd, "no room on this track for the preset's " + juce::String (numStages)
                                + " effects (a track holds at most " + juce::String (limit) + ")");
 
-    // Where the chain goes: in place of the group being replaced, else ahead of the
-    // first send and the fader, else at the end.
+    // Where the chain goes: where the first of the stages being replaced was, else ahead
+    // of the first send and the fader, else at the end.
     auto insertIndexNow = [&]
     {
         auto plugins = list.getPlugins();
@@ -2615,8 +2743,8 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
                 return i;
         return plugins.size();
     };
-    const bool replacing = ! owned.isEmpty();
-    const int replaceAt = replacing ? list.indexOf (owned.getFirst()) : -1;
+    const bool replacing = ! tagged.isEmpty();
+    const int replaceAt = replacing ? list.indexOf (tagged.getFirst()) : -1;
 
     // Finished PLUGIN trees, built with a null undo manager — still no engine contact.
     const bool remap = eng.engine().getEngineBehaviour().arePluginsRemappedWhenTempoChanges();
@@ -2675,16 +2803,16 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
 
     if (replacing)
     {
-        for (auto* p : owned)
+        for (auto* p : tagged)
         {
             removed.add ({ p->state, list.indexOf (p) });
             pluginHost.closeEditor (*p);
         }
-        for (int i = owned.size(); --i >= 0;)
-            owned[i]->deleteFromParent();
+        for (int i = tagged.size(); --i >= 0;)
+            tagged[i]->deleteFromParent();
     }
 
-    // Removing the old group cannot move anything ahead of its first member, so that
+    // Removing tagged stages cannot move anything ahead of the first of them, so that
     // position is still where the new group belongs.
     const int at = replacing ? replaceAt : insertIndexNow();
     for (int i = 0; i < numStages; ++i)
@@ -2707,7 +2835,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
     logLine (cmd, args, true, {}, true);
     emitSnapshotInvalidated();
     reactiveTouchTrack (trackId);   // the track's sound changed → re-bounce anything layered on it
-    return okResult (cmd, resultFor (true, replacing));
+    return okResult (cmd, resultFor (true, replacing, false));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2741,34 +2869,6 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
 namespace
 {
     constexpr const char* kCantSave = "Can't save: ";
-
-    /** The plugins a producer sees in the track's rack, in order: everything except the
-        mixer elements the snapshot hides (meter, mute gate, fader) and the sends. */
-    juce::Array<te::Plugin*> visibleChain (te::AudioTrack& track)
-    {
-        juce::Array<te::Plugin*> chain;
-        for (auto* p : track.pluginList.getPlugins())
-        {
-            if (p == nullptr
-                || dynamic_cast<te::VolumeAndPanPlugin*> (p) != nullptr
-                || dynamic_cast<te::LevelMeterPlugin*> (p) != nullptr
-                || dynamic_cast<TrackMutePlugin*> (p) != nullptr
-                || dynamic_cast<te::AuxSendPlugin*> (p) != nullptr
-                || dynamic_cast<te::AuxReturnPlugin*> (p) != nullptr)
-                continue;
-            chain.add (p);
-        }
-        return chain;
-    }
-
-    /** Replace `target` with `text` in one rename, so a reader never sees half a file. */
-    bool writeTextAtomically (const juce::File& target, const juce::String& text)
-    {
-        if (! target.getParentDirectory().createDirectory().wasOk())
-            return false;
-        juce::TemporaryFile temp (target);
-        return temp.getFile().replaceWithText (text) && temp.overwriteTargetFileWithTemporary();
-    }
 
     /** Drop every role in <userRoot>/defaults.json whose track-chain default is `stem`.
         Returns the roles cleared. A missing or unreadable defaults file is left alone. */
@@ -3002,6 +3102,139 @@ juce::var MoshOps::cmdDeleteTrackPreset (const juce::var& args)
     data->setProperty ("file", file.getFullPathName());
     data->setProperty ("name", title);
     data->setProperty ("clearedDefaults", cleared);
+    logLine (cmd, args, true, {}, false);
+    return okResult (cmd, var (data));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// set_default_track_preset {role: "lead"|"adlibs", file: string|null}
+//
+// Names the track chain a new recording song puts on the Lead vocal (and its Takes lane)
+// or on Ad-libs, on this Mac. `file` is a track-chain preset from list_presets, the
+// user's or a bundled one, and must parse; null puts the role back on the Mosh default.
+// It writes <presetsUserRoot>/defaults.json and nothing else: no Edit state, no
+// transaction, undoable:false. new_project {template:"vocal"} reads it
+// (MoshOps.ProjectIo.cpp); list_presets reports it as `defaultFor`.
+//
+// UI-only, like the other preset commands.
+// ─────────────────────────────────────────────────────────────────────────────
+MoshOps::DefaultTrackChain MoshOps::defaultTrackChain (const juce::String& role) const
+{
+    DefaultTrackChain out;
+    const auto userRoot = presetsUserRoot();
+    out.stem = trackChainDefaultStem (readDefaultsDocument (userRoot), role);
+    if (out.stem.isEmpty())
+        return out;
+    const auto leaf = out.stem + ".json";
+    const auto userFile = userRoot.getChildFile (trackpreset::kLibraryKey).getChildFile (leaf);
+    const auto bundledFile = presetsBundledRoot().getChildFile (trackpreset::kLibraryKey).getChildFile (leaf);
+    if (userFile.existsAsFile())         { out.file = userFile;    out.source = "user"; }
+    else if (bundledFile.existsAsFile()) { out.file = bundledFile; out.source = "bundled"; }
+    else return out;
+    if (out.file.getSize() <= 1024 * 1024)
+        if (const auto parsed = trackpreset::parseTrackPresetText (out.file.loadFileAsString()); parsed.ok)
+        {
+            out.valid = true;
+            out.title = parsed.preset.name;
+        }
+    return out;
+}
+
+juce::var MoshOps::cmdSetDefaultTrackPreset (const juce::var& args)
+{
+    using namespace trackpreset;
+    static const juce::String cmd ("set_default_track_preset");
+
+    const auto roleArg = args.getProperty ("role", var());
+    const auto role = roleArg.isString() ? roleArg.toString() : juce::String();
+    if (! isTrackChainDefaultRole (role))
+        return errResult (cmd, "role must be \"lead\" or \"adlibs\"");
+
+    // null (or no `file` at all) clears the role; anything else must be a path.
+    const auto fileArg = args.getProperty ("file", var());
+    const bool clearing = fileArg.isVoid() || fileArg.isUndefined();
+    if (! clearing && ! fileArg.isString())
+        return errResult (cmd, "file must be a preset's path from list_presets, or null to go back to the Mosh default");
+
+    const auto userRoot = presetsUserRoot();
+    juce::String stem;
+    if (! clearing)
+    {
+        const auto path = fileArg.toString();
+        if (path.isEmpty() || ! juce::File::isAbsolutePath (path))
+            return errResult (cmd, "file must be a preset's path from list_presets, or null to go back to the Mosh default");
+        const juce::File file (path);
+        const auto parent = file.getParentDirectory();
+        if ((parent != userRoot.getChildFile (kLibraryKey) && parent != presetsBundledRoot().getChildFile (kLibraryKey))
+            || file.getFileExtension().toLowerCase() != ".json")
+            return errResult (cmd, "not a track preset in the library: " + path);
+        if (! file.existsAsFile())
+            return errResult (cmd, "preset file not found: " + path);
+        if (file.getSize() > 1024 * 1024)
+            return errResult (cmd, "preset file too large");
+        if (const auto parsed = parseTrackPresetText (file.loadFileAsString()); ! parsed.ok)
+            return errResult (cmd, "this preset can't be a default: " + parsed.error);
+        stem = file.getFileNameWithoutExtension();
+    }
+
+    // Keep whatever else a readable defaults.json holds; replace one that is not readable.
+    const auto defaultsFile = userRoot.getChildFile ("defaults.json");
+    auto doc = readDefaultsDocument (userRoot);
+    const bool hadDocument = doc.getDynamicObject() != nullptr;
+    const bool unreadable = ! hadDocument && defaultsFile.exists();
+    if (! hadDocument)
+        doc = var (new DynamicObject());
+    auto* root = doc.getDynamicObject();
+    if (root->getProperty ("trackChain").getDynamicObject() == nullptr)
+        root->setProperty ("trackChain", var (new DynamicObject()));
+    auto* roles = root->getProperty ("trackChain").getDynamicObject();
+    const auto before = roles->getProperty (juce::Identifier (role));
+
+    bool write = unreadable;
+    if (clearing)
+    {
+        if (roles->hasProperty (juce::Identifier (role)))
+        {
+            roles->removeProperty (juce::Identifier (role));
+            write = true;
+        }
+    }
+    else if (! before.isString() || before.toString() != stem)
+    {
+        // removeProperty first: setProperty is a no-op on a loosely equal value.
+        roles->removeProperty (juce::Identifier (role));
+        roles->setProperty (juce::Identifier (role), stem);
+        write = true;
+    }
+    if (write)
+    {
+        root->removeProperty ("schema");
+        root->setProperty ("schema", 1);
+        if (! writeTextAtomically (defaultsFile, juce::JSON::toString (doc)))
+            return errResult (cmd, "could not write " + defaultsFile.getFullPathName());
+    }
+
+    auto* defaults = new DynamicObject();
+    for (auto* r : kTrackChainDefaultRoles)
+    {
+        const auto chain = defaultTrackChain (r);
+        if (chain.file == juce::File())
+        {
+            defaults->setProperty (r, var());   // not set, or the file it names is gone
+            continue;
+        }
+        auto* entry = new DynamicObject();
+        entry->setProperty ("name", chain.stem);
+        entry->setProperty ("title", chain.valid ? chain.title : chain.stem);
+        entry->setProperty ("file", chain.file.getFullPathName());
+        entry->setProperty ("source", chain.source);
+        entry->setProperty ("valid", chain.valid);
+        defaults->setProperty (r, var (entry));
+    }
+    auto* data = new DynamicObject();
+    data->setProperty ("role", role);
+    data->setProperty ("changed", write);
+    data->setProperty ("defaults", var (defaults));
     logLine (cmd, args, true, {}, false);
     return okResult (cmd, var (data));
 }

@@ -13785,6 +13785,9 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (np["data"].getProperty ("leadPreset", var()).toString() == "mosh.tuned-lead"
                    && np["data"].getProperty ("adlibPreset", var()).toString() == "mosh.clean-lead",
                "the result names the chain on each vocal track");
+        check (np["data"].getProperty ("leadPresetSource", var()).toString() == "bundled"
+                   && np["data"].getProperty ("adlibPresetSource", var()).toString() == "bundled",
+               "...and says both are the bundled chains (no default is set on this session)");
         if (auto* arr = tracks.getArray())
             for (auto& t : *arr)
                 if (t.getProperty ("id", var()).toString() == beatId)
@@ -19979,10 +19982,12 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
 
     // The user's preset library: where a harness engine keeps it, what list_presets says
-    // about it, and save_track_preset / delete_track_preset. Its files stay inside the
-    // session dir, and it leaves the library empty again before the template sections
-    // below read it. It adds tracks to the project the preset sections left open; every
-    // section after it opens its own project.
+    // about it, save_track_preset / delete_track_preset, apply_track_preset's replace and
+    // adopt rules, and set_default_track_preset with the template that reads it. Its files
+    // stay inside the session dir, and it leaves the library empty again before the
+    // template sections below read it. It adds tracks to the project the preset sections
+    // left open and then opens template projects of its own; every section after it opens
+    // its own project.
     runUserPresetSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },

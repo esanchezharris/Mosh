@@ -163,6 +163,31 @@ String chainDifference (const juce::Array<te::Plugin*>& a, const juce::Array<te:
     return {};
 }
 
+/** Numbers rounded to six places, so string equality of two snapshots means state
+    equality (the form VocalPresetSelfTest.cpp's undo checks compare). */
+void roundNumbers (var& v)
+{
+    if (v.isDouble())
+    {
+        double d = std::round ((double) v * 1e6) / 1e6;
+        if (d == 0.0) d = 0.0;
+        v = d;
+    }
+    else if (v.isArray())
+    {
+        for (auto& e : *v.getArray()) roundNumbers (e);
+    }
+    else if (auto* o = v.getDynamicObject())
+    {
+        for (auto& p : o->getProperties())
+        {
+            var e = p.value;
+            roundNumbers (e);
+            o->setProperty (p.name, e);
+        }
+    }
+}
+
 juce::StringArray filesUnder (const File& root)
 {
     juce::StringArray names;
@@ -739,7 +764,7 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
     }
 
     // ── PRESET-SAVE UNDO ─────────────────────────────────────────────────────────────
-    section ("PRESET-SAVE UNDO: save and delete open no transaction");
+    section ("PRESET-SAVE UNDO: save and delete open no transaction");   // set_default_track_preset: see PRESET-DEFAULT
     {
         auto lastLog = [&]
         {
@@ -897,6 +922,484 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         const auto goneBroken = remove (broken.getFullPathName());
         check (ok (goneBroken) && ! broken.exists() && str (dataOf (goneBroken), "name") == "ff4-delete-broken",
                "a broken preset file is deletable");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────────
+    // apply_track_preset: one preset per track (replace), and adopting a chain that is
+    // already the preset. Shared by the sections below. They start from an empty user
+    // library (PRESET-DELETE leaves presets and a defaults.json behind).
+    sessionRoot.deleteRecursively();
+    auto tagsOf = [&] (const String& trackId)
+    {
+        juce::StringArray out;
+        for (auto* p : visiblePlugins (eng, trackId))
+            out.add (p->getPluginType() + "@" + p->state.getProperty (ids::moshPresetId).toString());
+        return out.joinIntoString (",");
+    };
+    auto trackJson = [&] (const String& trackId)
+    {
+        const auto tracks = ops.snapshot().getProperty ("tracks", var());
+        if (auto* arr = tracks.getArray())
+            for (const auto& t : *arr)
+                if (t.getProperty ("id", var()).toString() == trackId)
+                {
+                    auto copy = t.clone();
+                    roundNumbers (copy);
+                    return juce::JSON::toString (copy);
+                }
+        return String();
+    };
+    auto undoSteps = [&] { return eng.edit().getUndoManager().getUndoDescriptions().size(); };
+    auto lastLogLine = [&]
+    {
+        const auto entries = dataOf (command (ops, "get_command_log", object ({ { "limit", 1 } }))).getProperty ("entries", var());
+        return entries.size() > 0 ? entries[0] : var();
+    };
+    auto bundledFile = [&] (const char* stem)
+    {
+        const auto found = named (listed (ops, chainKey), chainKey, stem);
+        return found.size() == 1 && str (found[0], "source") == "bundled" ? str (found[0], "file") : String();
+    };
+    auto flag = [] (const var& result, const char* key, bool fallback)
+    {
+        const auto v = result.getProperty ("data", var()).getProperty (key, var());
+        return v.isBool() ? (bool) v : fallback;
+    };
+    auto nameOf = [&] (const String& trackId)
+    {
+        auto* t = trackFor (eng, trackId);
+        return t != nullptr ? t->getName() : String();
+    };
+
+    // ── PRESET-APPLY REPLACE ─────────────────────────────────────────────────────────
+    section ("PRESET-APPLY REPLACE: another preset replaces the one on the track, one undo step");
+    {
+        const auto cleanFile = bundledFile ("mosh-clean-lead-v0");
+        const auto tunedFile = bundledFile ("mosh-tuned-lead-v0");
+        check (cleanFile.isNotEmpty() && tunedFile.isNotEmpty(), "the two bundled chains are listed");
+
+        // The user's preset: a soft clipper into a phaser, values off their defaults.
+        const auto source = newTrack ("FF4 Swap Source");
+        const bool built = moveOffDefaults (source, load (source, "softclip"), 11)
+                        && moveOffDefaults (source, load (source, "phaser"), 12);
+        const auto savedSwap = save (source, "FF4 Swap");
+        const auto swapFile = str (dataOf (savedSwap), "file");
+        check (built && ok (savedSwap) && File (swapFile).existsAsFile(), "a two-stage user preset is saved");
+
+        // The track under test: the producer's own EQ, then Clean Lead.
+        const auto track = newTrack ("FF4 Swap");
+        check (load (track, "4bandEq") != nullptr && ok (apply (track, cleanFile)), "the producer's EQ, then Clean Lead");
+        check (tagsOf (track) == "4bandEq@,lowpass@mosh.clean-lead,compressor@mosh.clean-lead",
+               "the rack is the EQ and the two Clean Lead stages (" + tagsOf (track) + ")");
+        check (ok (command (ops, "rename_track", object ({ { "trackId", track }, { "name", "FF4 Swap Renamed" } }))),
+               "a real edit (rename) is the newest undo step");
+
+        const auto withClean = trackJson (track);
+        const int steps = undoSteps();
+        const auto swapped = apply (track, swapFile);
+        check (ok (swapped) && flag (swapped, "changed", false) && flag (swapped, "replaced", false) && ! flag (swapped, "adopted", true)
+                   && str (dataOf (swapped), "presetId") == "user.ff4-swap",
+               "applying the user preset over Clean Lead: changed:true, replaced:true, adopted:false"
+                   + (ok (swapped) ? String() : " -- " + errorOf (swapped)));
+        check (tagsOf (track) == "4bandEq@,softclip@user.ff4-swap,phaser@user.ff4-swap",
+               "...Clean Lead's stages are gone, the user preset is where they were, and the EQ stayed ("
+                   + tagsOf (track) + ")");
+        check (dataOf (swapped).getProperty ("stages", var()).size() == 2, "...the result reads back the two new stages");
+        check (undoSteps() == steps + 1, "...as exactly one undo step (" + String (undoSteps() - steps) + ")");
+        const auto withSwap = trackJson (track);
+        check (ok (command (ops, "undo")) && trackJson (track) == withClean,
+               "ONE undo brings the EQ and Clean Lead back exactly");
+        check (ok (command (ops, "redo")) && trackJson (track) == withSwap, "redo puts the user preset back");
+
+        // A third preset, and a leftover of it: every tagged stage goes, whatever its id.
+        const auto tuned = apply (track, tunedFile);
+        check (ok (tuned) && flag (tuned, "replaced", false)
+                   && tagsOf (track) == "4bandEq@,moshAutoTune@mosh.tuned-lead,lowpass@mosh.tuned-lead,compressor@mosh.tuned-lead",
+               "Tuned Lead over the user preset replaces it too (" + tagsOf (track) + ")");
+        const auto tunedPlugins = visiblePlugins (eng, track);
+        check (tunedPlugins.size() == 4
+                   && ok (command (ops, "remove_plugin", object ({ { "trackId", track }, { "index", listIndexOf (eng, track, tunedPlugins[2]) } }))),
+               "the producer removes Tuned Lead's high-pass");
+        const int stepsBeforeClean = undoSteps();
+        const auto cleaned = apply (track, cleanFile);
+        check (ok (cleaned) && flag (cleaned, "replaced", false)
+                   && tagsOf (track) == "4bandEq@,lowpass@mosh.clean-lead,compressor@mosh.clean-lead"
+                   && undoSteps() == stepsBeforeClean + 1,
+               "Clean Lead over a partial Tuned Lead leaves no tuned stage behind, in one step (" + tagsOf (track) + ")");
+
+        // No empty transaction: a no-op re-apply leaves the step count alone, and the
+        // next undo is the Clean Lead apply itself.
+        const int stepsBeforeNoop = undoSteps();
+        const auto noop = apply (track, cleanFile);
+        check (ok (noop) && ! flag (noop, "changed", true) && ! flag (noop, "adopted", true) && undoSteps() == stepsBeforeNoop,
+               "re-applying the preset that is there is a no-op with no undo step");
+        check (ok (command (ops, "undo"))
+                   && tagsOf (track) == "4bandEq@,moshAutoTune@mosh.tuned-lead,compressor@mosh.tuned-lead",
+               "...and the next undo reverts the Clean Lead apply (" + tagsOf (track) + ")");
+    }
+
+    // ── PRESET-APPLY ADOPT ───────────────────────────────────────────────────────────
+    section ("PRESET-APPLY ADOPT: a chain that already is the preset is tagged in place, not doubled");
+    {
+        const auto track = newTrack ("FF4 Adopt");
+        const bool built = moveOffDefaults (track, load (track, "softclip"), 21)
+                        && moveOffDefaults (track, load (track, "phaser"), 22);
+        const auto saved = save (track, "FF4 Adopt");
+        const auto file = str (dataOf (saved), "file");
+        check (built && ok (saved) && File (file).existsAsFile(), "a two-stage chain is saved from the track");
+        check (ok (command (ops, "rename_track", object ({ { "trackId", track }, { "name", "FF4 Adopt Renamed" } }))),
+               "a real edit (rename) is the newest undo step");
+        check (tagsOf (track) == "softclip@,phaser@", "saving tagged nothing (" + tagsOf (track) + ")");
+
+        const auto before = visiblePlugins (eng, track);
+        const auto songBefore = trackJson (track);
+        const int steps = undoSteps();
+        const auto adopted = apply (track, file);
+        const auto after = visiblePlugins (eng, track);
+        check (ok (adopted) && flag (adopted, "adopted", false) && flag (adopted, "changed", false) && ! flag (adopted, "replaced", true)
+                   && str (dataOf (adopted), "presetId") == "user.ff4-adopt",
+               "clicking the preset just saved from this track: adopted:true, changed:true, replaced:false"
+                   + (ok (adopted) ? String() : " -- " + errorOf (adopted)));
+        check (after.size() == 2 && after == before,
+               "...the rack still holds the same two plugins: nothing inserted, removed or rebuilt ("
+                   + String (after.size()) + " effects)");
+        check (tagsOf (track) == "softclip@user.ff4-adopt,phaser@user.ff4-adopt",
+               "...and they now carry the preset's tag (" + tagsOf (track) + ")");
+        bool stagesTagged = after.size() == 2;
+        for (int i = 0; i < after.size(); ++i)
+            stagesTagged = stagesTagged && (int) after[i]->state.getProperty (ids::moshPresetStage, -1) == i
+                        && (int) after[i]->state.getProperty (ids::moshPresetRevision, -1) == 0
+                        && after[i]->state.getProperty (ids::moshPresetName).toString() == "FF4 Adopt";
+        check (stagesTagged, "...with stage, revision and name, as an applied stage has");
+        check (dataOf (adopted).getProperty ("stages", var()).size() == 2, "...the result reads back both stages");
+        check (undoSteps() == steps + 1 && eng.edit().getUndoManager().getNumActionsInCurrentTransaction() > 0,
+               "...as exactly one undo step, and not an empty one (" + String (undoSteps() - steps) + " steps)");
+        const auto logged = lastLogLine();
+        check (str (logged, "command") == "apply_track_preset" && (bool) logged.getProperty ("undoable", false),
+               "...logged as an undoable apply_track_preset");
+
+        const int stepsAfter = undoSteps();
+        const auto again = apply (track, file);
+        check (ok (again) && ! flag (again, "changed", true) && ! flag (again, "adopted", true) && undoSteps() == stepsAfter
+                   && visiblePlugins (eng, track).size() == 2,
+               "applying it again is a no-op: still two effects, no new undo step");
+
+        check (ok (command (ops, "undo")) && tagsOf (track) == "softclip@,phaser@" && trackJson (track) == songBefore
+                   && visiblePlugins (eng, track) == before,
+               "ONE undo takes the tags off again and leaves the chain as it was (" + tagsOf (track) + ")");
+        check (nameOf (track) == "FF4 Adopt Renamed" && ok (command (ops, "undo")) && nameOf (track) == "FF4 Adopt",
+               "the undo after that reverts the rename: adopting left exactly one step");
+        check (ok (command (ops, "redo")) && ok (command (ops, "redo")) && tagsOf (track) == "softclip@user.ff4-adopt,phaser@user.ff4-adopt",
+               "redo tags them again");
+
+        // Controls: the same two effect types with OTHER values are the producer's own,
+        // and so is the same chain with one more effect in front. Neither is adopted;
+        // the preset goes after them, as it always has.
+        const auto other = newTrack ("FF4 Not Adopted");
+        check (load (other, "softclip") != nullptr && load (other, "phaser") != nullptr, "the same effect types at their default values");
+        const auto stacked = apply (other, file);
+        check (ok (stacked) && ! flag (stacked, "adopted", true) && flag (stacked, "changed", false)
+                   && tagsOf (other) == "softclip@,phaser@,softclip@user.ff4-adopt,phaser@user.ff4-adopt",
+               "a chain of the same types with other values is not adopted: the preset goes after it (" + tagsOf (other) + ")");
+        check (ok (command (ops, "undo")) && tagsOf (other) == "softclip@,phaser@", "...and one undo removes just the preset");
+
+        const auto longer = newTrack ("FF4 Longer");
+        const bool longerBuilt = load (longer, "chorus") != nullptr
+                              && moveOffDefaults (longer, load (longer, "softclip"), 21)
+                              && moveOffDefaults (longer, load (longer, "phaser"), 22);
+        const auto longerPlugins = visiblePlugins (eng, longer);
+        const auto parsed = trackpreset::parseTrackPresetText (File (file).loadFileAsString());
+        check (longerBuilt && parsed.ok && longerPlugins.size() == 3
+                   && trackpreset::stageMismatch (*longerPlugins[1], parsed.preset.stages[0]).isEmpty()
+                   && trackpreset::stageMismatch (*longerPlugins[2], parsed.preset.stages[1]).isEmpty(),
+               "a chorus, then the very same two stages value for value");
+        const auto afterLonger = apply (longer, file);
+        check (ok (afterLonger) && ! flag (afterLonger, "adopted", true)
+                   && tagsOf (longer) == "chorus@,softclip@,phaser@,softclip@user.ff4-adopt,phaser@user.ff4-adopt",
+               "a rack that holds more than the preset is not adopted (" + tagsOf (longer) + ")");
+    }
+
+    // ── PRESET-DEFAULT ───────────────────────────────────────────────────────────────
+    // The chains a new recording song starts with. Everything is saved from tracks of the
+    // project the sections above left open; new_project then replaces it.
+    const auto defaultsFile = sessionRoot.getChildFile ("defaults.json");
+    auto setDefault = [&] (const var& role, const var& file)
+    {
+        auto* a = new juce::DynamicObject();
+        if (! role.isVoid()) a->setProperty ("role", role);
+        a->setProperty ("file", file);
+        return command (ops, "set_default_track_preset", var (a));
+    };
+    auto defaultsDoc = [&] { return juce::JSON::parse (defaultsFile.loadFileAsString()); };
+    auto defaultForOf = [&] (const String& stem)
+    {
+        juce::StringArray roles;
+        const auto entry = userEntry (stem);
+        if (auto* arr = entry.getProperty ("defaultFor", var()).getArray())
+            for (const auto& r : *arr) roles.add (r.toString());
+        return roles.joinIntoString (",");
+    };
+    auto newSong = [&] { return command (ops, "new_project", object ({ { "template", "vocal" } })); };
+    /** Does every visible plugin on `trackId` equal the preset in `file`, stage for stage? */
+    auto holdsPreset = [&] (const String& trackId, const File& file) -> String
+    {
+        const auto parsed = trackpreset::parseTrackPresetText (file.loadFileAsString());
+        if (! parsed.ok) return "the preset file does not parse: " + parsed.error;
+        const auto plugins = visiblePlugins (eng, trackId);
+        if (plugins.size() != (int) parsed.preset.stages.size())
+            return String (plugins.size()) + " effects, wanted " + String ((int) parsed.preset.stages.size());
+        for (int i = 0; i < plugins.size(); ++i)
+        {
+            if (! trackpreset::isOwnedBy (*plugins[i], parsed.preset.id))
+                return "stage " + String (i + 1) + " is not tagged " + parsed.preset.id;
+            if (auto why = trackpreset::stageMismatch (*plugins[i], parsed.preset.stages[(size_t) i]); why.isNotEmpty())
+                return why;
+        }
+        return {};
+    };
+
+    sessionRoot.deleteRecursively();   // only the two presets saved below, and no defaults.json
+    File leadFile, adlibFile;
+    section ("PRESET-DEFAULT: new_project template:vocal puts the saved default on Lead and Takes");
+    {
+        const auto leadSource = newTrack ("FF4 Lead Default Source");
+        const bool leadBuilt = moveOffDefaults (leadSource, load (leadSource, "highpass"), 31)
+                            && moveOffDefaults (leadSource, load (leadSource, "softclip"), 32);
+        const auto adlibSource = newTrack ("FF4 Adlib Default Source");
+        const bool adlibBuilt = moveOffDefaults (adlibSource, load (adlibSource, "phaser"), 33);
+        leadFile = File (str (dataOf (save (leadSource, "FF4 Lead Default")), "file"));
+        adlibFile = File (str (dataOf (save (adlibSource, "FF4 Adlib Default")), "file"));
+        check (leadBuilt && adlibBuilt && leadFile.existsAsFile() && adlibFile.existsAsFile(), "two user presets are saved");
+        const String leadStem = leadFile.getFileNameWithoutExtension(), adlibStem = adlibFile.getFileNameWithoutExtension();
+        check (leadStem == "user.ff4-lead-default" && adlibStem == "user.ff4-adlib-default", "...under their slugs");
+        const auto cleanFile = bundledFile ("mosh-clean-lead-v0");
+
+        // Refusals write nothing.
+        const auto broken = userChainDir.getChildFile ("ff4-default-broken.json");
+        broken.replaceWithText ("{ \"kind\": \"mosh.track-chain\", \"schema\": 2 }");
+        const auto outside = cb.tempPath ("ff4-default-outside.json");
+        outside.replaceWithText (leadFile.loadFileAsString());
+        const auto filesBefore = filesUnder (sessionRoot);
+        auto refused = [&] (const var& result, const String& expect, const String& label)
+        {
+            check (! ok (result) && errorOf (result).contains (expect), label + " is refused: '" + errorOf (result) + "'");
+            check (filesUnder (sessionRoot) == filesBefore && ! defaultsFile.exists(), label + ": nothing was written");
+        };
+        refused (setDefault (var(), leadFile.getFullPathName()), "role must be", "no role");
+        refused (setDefault ("takes", leadFile.getFullPathName()), "role must be", "a role that is not lead or adlibs");
+        refused (setDefault ("lead", 7), "file must be", "a file that is not text");
+        refused (setDefault ("lead", "user.ff4-lead-default.json"), "file must be", "a relative path");
+        refused (setDefault ("lead", outside.getFullPathName()), "not a track preset in the library", "a preset outside the library");
+        refused (setDefault ("lead", userChainDir.getChildFile ("user.ff4-never-saved.json").getFullPathName()), "preset file not found", "a preset that does not exist");
+        refused (setDefault ("lead", broken.getFullPathName()), "can't be a default", "a preset file that does not parse");
+        refused (setDefault ("lead", ownerRoot.getChildFile (chainKey).getChildFile ("ff4-selftest-never-exists.json").getFullPathName()),
+                 "not a track preset in the library", "a path in the owner's ~/Library/Mosh/presets");
+        {
+            const auto cleared = setDefault ("lead", var());
+            check (ok (cleared) && ! flag (cleared, "changed", true) && ! defaultsFile.exists()
+                       && dataOf (cleared).getProperty ("defaults", var()).getProperty ("lead", 1).isVoid(),
+                   "clearing a role that has no default is ok and writes no file");
+        }
+        outside.deleteFile();
+        broken.deleteFile();
+
+        // Setting it: a machine preference, never an undo step.
+        check (ok (command (ops, "rename_track", object ({ { "trackId", leadSource }, { "name", "FF4 Lead Default Renamed" } }))),
+               "a real edit (rename) is the newest undo step");
+        const auto renameTxn = lastLogLine().getProperty ("txn", var()).toString();
+        const int steps = undoSteps();
+        const int actions = eng.edit().getUndoManager().getNumActionsInCurrentTransaction();
+        const auto song = juce::JSON::toString (ops.snapshot().getProperty ("tracks", var()));
+
+        const auto setLead = setDefault ("lead", leadFile.getFullPathName());
+        const auto leadEntry = dataOf (setLead).getProperty ("defaults", var()).getProperty ("lead", var());
+        check (ok (setLead) && str (dataOf (setLead), "role") == "lead" && flag (setLead, "changed", false),
+               "set_default_track_preset {role:'lead'} ok" + (ok (setLead) ? String() : " -- " + errorOf (setLead)));
+        check (str (leadEntry, "name") == leadStem && str (leadEntry, "title") == "FF4 Lead Default"
+                   && File (str (leadEntry, "file")) == leadFile && str (leadEntry, "source") == "user"
+                   && dataOf (setLead).getProperty ("defaults", var()).hasProperty ("adlibs")
+                   && dataOf (setLead).getProperty ("defaults", var()).getProperty ("adlibs", 1).isVoid(),
+               "...the result names the Lead default {name, title, file, source:'user'} and adlibs:null");
+        check (defaultsFile.existsAsFile() && (int) defaultsDoc()["schema"] == 1
+                   && defaultsDoc()["trackChain"]["lead"].toString() == leadStem
+                   && ! defaultsDoc()["trackChain"].hasProperty ("adlibs"),
+               "...<session dir>/presets-user/defaults.json names the file stem for 'lead' only");
+        check (defaultsFile.isAChildOf (sessionRoot) && ! defaultsFile.isAChildOf (ownerRoot), "...and it is inside the session dir");
+        const auto setLine = lastLogLine();
+        check (str (setLine, "command") == "set_default_track_preset" && setLine.getProperty ("undoable", var()).isBool()
+                   && ! (bool) setLine.getProperty ("undoable", true) && setLine.getProperty ("txn", var()).toString() == renameTxn,
+               "...logged undoable:false at the same history point as the rename");
+        check (undoSteps() == steps && eng.edit().getUndoManager().getNumActionsInCurrentTransaction() == actions
+                   && juce::JSON::toString (ops.snapshot().getProperty ("tracks", var())) == song,
+               "...no undo step, no action, and the song is as it was");
+        check (defaultForOf (leadStem) == "lead" && defaultForOf (adlibStem).isEmpty(),
+               "list_presets: defaultFor is ['lead'] on that preset and empty on the other ('" + defaultForOf (leadStem) + "', '" + defaultForOf (adlibStem) + "')");
+        bool noOtherDefault = true;
+        for (const auto& p : listed (ops, chainKey))
+            if (str (p, "name") != leadStem)
+                noOtherDefault = noOtherDefault && p.getProperty ("defaultFor", var()).size() == 0;
+        check (noOtherDefault, "...and on no other entry, bundled ones included");
+        bool defaultsListed = false;
+        for (const auto& p : listed (ops))
+            defaultsListed = defaultsListed || str (p, "name") == "defaults" || File (str (p, "file")) == defaultsFile;
+        check (! defaultsListed && countFromSource (listed (ops, chainKey), "user") == 2,
+               "defaults.json is not itself listed as a preset");
+
+        // A bundled preset can be a default too; then the user's replaces it.
+        const auto setAdlibBundled = setDefault ("adlibs", cleanFile);
+        const auto bundledEntry = dataOf (setAdlibBundled).getProperty ("defaults", var()).getProperty ("adlibs", var());
+        check (ok (setAdlibBundled) && str (bundledEntry, "source") == "bundled" && str (bundledEntry, "name") == "mosh-clean-lead-v0"
+                   && defaultsDoc()["trackChain"]["adlibs"].toString() == "mosh-clean-lead-v0"
+                   && defaultsDoc()["trackChain"]["lead"].toString() == leadStem,
+               "a bundled preset can be the Ad-libs default, and the Lead default is untouched");
+        const auto setAdlib = setDefault ("adlibs", adlibFile.getFullPathName());
+        check (ok (setAdlib) && defaultsDoc()["trackChain"]["adlibs"].toString() == adlibStem && defaultForOf (adlibStem) == "adlibs",
+               "the user's preset replaces it as the Ad-libs default");
+        const auto textBefore = defaultsFile.loadFileAsString();
+        const auto same = setDefault ("adlibs", adlibFile.getFullPathName());
+        check (ok (same) && ! flag (same, "changed", true) && defaultsFile.loadFileAsString() == textBefore,
+               "setting the same default again changes nothing");
+        check (nameOf (leadSource) == "FF4 Lead Default Renamed" && ok (command (ops, "undo")) && nameOf (leadSource) == "FF4 Lead Default Source"
+                   && defaultsDoc()["trackChain"]["lead"].toString() == leadStem,
+               "the next undo reverts the rename, and does not touch the defaults");
+
+        // The template uses them.
+        const auto made = newSong();
+        const auto d = dataOf (made);
+        const auto lead = str (d, "leadTrackId"), takes = str (d, "takesTrackId"), adlib = str (d, "adlibTrackId"), beat = str (d, "beatTrackId");
+        check (ok (made) && lead.isNotEmpty() && takes.isNotEmpty() && adlib.isNotEmpty(), "new_project {template:'vocal'} ok");
+        check (str (d, "leadPreset") == "user.ff4-lead-default" && str (d, "takesPreset") == "user.ff4-lead-default"
+                   && str (d, "adlibPreset") == "user.ff4-adlib-default",
+               "the result names the user's presets on Lead, Takes and Ad-libs (" + str (d, "leadPreset") + ", "
+                   + str (d, "takesPreset") + ", " + str (d, "adlibPreset") + ")");
+        check (str (d, "leadPresetSource") == "user-default" && str (d, "adlibPresetSource") == "user-default",
+               "...as user-default (" + str (d, "leadPresetSource") + ", " + str (d, "adlibPresetSource") + ")");
+        check (! d.hasProperty ("presetFallback"), "...and there is no presetFallback key");
+        check (tagsOf (lead) == "lowpass@user.ff4-lead-default,softclip@user.ff4-lead-default" && tagsOf (takes) == tagsOf (lead),
+               "Lead vocal and its Takes lane carry the saved Lead default, and nothing else (" + tagsOf (lead) + " / " + tagsOf (takes) + ")");
+        check (holdsPreset (lead, leadFile).isEmpty() && holdsPreset (takes, leadFile).isEmpty(),
+               "...value for value" + (holdsPreset (lead, leadFile).isEmpty() ? String() : " -- " + holdsPreset (lead, leadFile)));
+        check (tagsOf (adlib) == "phaser@user.ff4-adlib-default" && holdsPreset (adlib, adlibFile).isEmpty(),
+               "Ad-libs carries the saved Ad-libs default (" + tagsOf (adlib) + ")");
+        check (visiblePlugins (eng, beat).isEmpty(), "the Beat track has no effects");
+        check (defaultsDoc()["trackChain"]["lead"].toString() == leadStem, "a new song does not change the defaults");
+
+        // Clearing one role puts just that role back on the Mosh chain.
+        const auto clearedLead = setDefault ("lead", var());
+        check (ok (clearedLead) && flag (clearedLead, "changed", false)
+                   && dataOf (clearedLead).getProperty ("defaults", var()).getProperty ("lead", 1).isVoid()
+                   && str (dataOf (clearedLead).getProperty ("defaults", var()).getProperty ("adlibs", var()), "name") == adlibStem
+                   && ! defaultsDoc()["trackChain"].hasProperty ("lead") && defaultsDoc()["trackChain"]["adlibs"].toString() == adlibStem
+                   && defaultForOf (leadStem).isEmpty(),
+               "file:null clears the Lead default and leaves the Ad-libs one");
+        const auto back = dataOf (newSong());
+        check (str (back, "leadPreset") == "mosh.tuned-lead" && str (back, "takesPreset") == "mosh.tuned-lead"
+                   && str (back, "leadPresetSource") == "bundled"
+                   && str (back, "adlibPreset") == "user.ff4-adlib-default" && str (back, "adlibPresetSource") == "user-default",
+               "the next new song: Tuned Lead on the Lead as 'bundled', the user's chain still on Ad-libs ("
+                   + str (back, "leadPreset") + "/" + str (back, "leadPresetSource") + ", " + str (back, "adlibPreset") + "/" + str (back, "adlibPresetSource") + ")");
+        check (tagsOf (str (back, "leadTrackId")) == "moshAutoTune@mosh.tuned-lead,lowpass@mosh.tuned-lead,compressor@mosh.tuned-lead"
+                   && tagsOf (str (back, "takesTrackId")) == tagsOf (str (back, "leadTrackId")),
+               "...and the Lead and Takes racks are the three Tuned Lead stages");
+    }
+
+    // ── PRESET-DEFAULT FALLBACK ──────────────────────────────────────────────────────
+    section ("PRESET-DEFAULT FALLBACK: a missing or invalid default gives the bundled chain and says so");
+    {
+        const String tunedTags ("moshAutoTune@mosh.tuned-lead,lowpass@mosh.tuned-lead,compressor@mosh.tuned-lead");
+        const String cleanTags ("lowpass@mosh.clean-lead,compressor@mosh.clean-lead");
+        const String leadStem = leadFile.getFileNameWithoutExtension();
+        const auto leadText = leadFile.loadFileAsString();
+        check (ok (setDefault ("lead", leadFile.getFullPathName())) && ok (setDefault ("adlibs", adlibFile.getFullPathName())),
+               "both roles have a user default");
+        auto songIs = [&] (const var& d, const String& leadId, const String& leadSource, const String& leadTags,
+                           const String& adlibId, const String& adlibSource, const String& adlibTags)
+        {
+            return str (d, "leadPreset") == leadId && str (d, "takesPreset") == leadId && str (d, "leadPresetSource") == leadSource
+                && str (d, "adlibPreset") == adlibId && str (d, "adlibPresetSource") == adlibSource
+                && tagsOf (str (d, "leadTrackId")) == leadTags && tagsOf (str (d, "takesTrackId")) == leadTags
+                && tagsOf (str (d, "adlibTrackId")) == adlibTags;
+        };
+        auto said = [&] (const var& d)
+        {
+            return str (d, "leadPreset") + "/" + str (d, "leadPresetSource") + " [" + tagsOf (str (d, "leadTrackId")) + "], "
+                 + str (d, "adlibPreset") + "/" + str (d, "adlibPresetSource") + " [" + tagsOf (str (d, "adlibTrackId")) + "]";
+        };
+
+        // Control: with both files in place the user's chains are what a song gets.
+        const auto healthy = dataOf (newSong());
+        check (songIs (healthy, "user.ff4-lead-default", "user-default", "lowpass@user.ff4-lead-default,softclip@user.ff4-lead-default",
+                       "user.ff4-adlib-default", "user-default", "phaser@user.ff4-adlib-default"),
+               "control: both defaults present -> both user chains (" + said (healthy) + ")");
+
+        // The Lead default's file is removed behind Mosh's back (not delete_track_preset,
+        // which would clear the default): defaults.json still names it.
+        check (leadFile.deleteFile() && defaultsDoc()["trackChain"]["lead"].toString() == leadStem,
+               "the Lead default's file is gone from disk; defaults.json still names it");
+        const auto missing = dataOf (newSong());
+        check (songIs (missing, "mosh.tuned-lead", "bundled-fallback", tunedTags,
+                       "user.ff4-adlib-default", "user-default", "phaser@user.ff4-adlib-default"),
+               "a missing Lead default -> Tuned Lead on Lead and Takes as 'bundled-fallback'; Ad-libs keeps its own ("
+                   + said (missing) + ")");
+        const auto afterMissing = setDefault ("adlibs", adlibFile.getFullPathName());
+        check (ok (afterMissing) && dataOf (afterMissing).getProperty ("defaults", var()).getProperty ("lead", 1).isVoid(),
+               "set_default_track_preset reports the missing Lead default as null");
+
+        // The file is back but does not parse.
+        check (leadFile.replaceWithText ("{ \"kind\": \"mosh.track-chain\", \"schema\": 2, \"id\": \"user.ff4-lead-default\" }"),
+               "the Lead default's file is now one that does not parse");
+        const auto listedBroken = userEntry (leadStem);
+        check (! (bool) listedBroken.getProperty ("valid", true) && defaultForOf (leadStem) == "lead",
+               "list_presets shows it valid:false and still defaultFor ['lead']");
+        const auto invalid = dataOf (newSong());
+        check (songIs (invalid, "mosh.tuned-lead", "bundled-fallback", tunedTags,
+                       "user.ff4-adlib-default", "user-default", "phaser@user.ff4-adlib-default"),
+               "an invalid Lead default -> the same bundled fallback (" + said (invalid) + ")");
+
+        // The Ad-libs default breaks too.
+        check (adlibFile.deleteFile(), "the Ad-libs default's file is gone as well");
+        const auto bothGone = dataOf (newSong());
+        check (songIs (bothGone, "mosh.tuned-lead", "bundled-fallback", tunedTags, "mosh.clean-lead", "bundled-fallback", cleanTags),
+               "both defaults unusable -> both bundled chains, both 'bundled-fallback' (" + said (bothGone) + ")");
+
+        // Repaired, the default is used again: the fallback did not rewrite defaults.json.
+        check (leadFile.replaceWithText (leadText) && defaultsDoc()["trackChain"]["lead"].toString() == leadStem,
+               "the Lead default's file is restored; defaults.json was never rewritten by a fallback");
+        const auto repaired = dataOf (newSong());
+        check (str (repaired, "leadPreset") == "user.ff4-lead-default" && str (repaired, "leadPresetSource") == "user-default"
+                   && holdsPreset (str (repaired, "leadTrackId"), leadFile).isEmpty(),
+               "with the file back the user's Lead default applies again (" + said (repaired) + ")");
+
+        // No default at all, and a broken user file that shares the bundled chain's stem:
+        // the bundled chain is read from the bundled root, so it still goes on, as 'bundled'.
+        check (ok (setDefault ("lead", var())) && ok (setDefault ("adlibs", var())), "both defaults cleared");
+        const auto shadow = userChainDir.getChildFile ("mosh-tuned-lead-v0.json");
+        check (shadow.replaceWithText ("{ not json"), "a broken user file named like the bundled Tuned Lead");
+        const auto shadowed = named (listed (ops, chainKey), chainKey, "mosh-tuned-lead-v0");
+        check (shadowed.size() == 1 && str (shadowed[0], "source") == "user" && ! (bool) shadowed[0].getProperty ("valid", true),
+               "...which list_presets shows in place of the bundled one");
+        const auto plain = dataOf (newSong());
+        check (songIs (plain, "mosh.tuned-lead", "bundled", tunedTags, "mosh.clean-lead", "bundled", cleanTags),
+               "no default set -> the bundled chains as 'bundled', unshadowed (" + said (plain) + ")");
+        shadow.deleteFile();
+
+        // A defaults.json nobody can read is no default; setting one replaces it.
+        check (defaultsFile.replaceWithText ("{ not json"), "defaults.json is unreadable");
+        const auto unreadable = dataOf (newSong());
+        check (songIs (unreadable, "mosh.tuned-lead", "bundled", tunedTags, "mosh.clean-lead", "bundled", cleanTags),
+               "an unreadable defaults.json -> the bundled chains as 'bundled' (" + said (unreadable) + ")");
+        check (ok (setDefault ("lead", leadFile.getFullPathName())) && (int) defaultsDoc()["schema"] == 1
+                   && defaultsDoc()["trackChain"]["lead"].toString() == leadStem,
+               "...and setting a default replaces it with a readable one");
+
+        // delete_track_preset on the default clears it (the reader this was written for).
+        const auto gone = remove (leadFile.getFullPathName());
+        const auto cleared = dataOf (gone).getProperty ("clearedDefaults", var());
+        check (ok (gone) && cleared.size() == 1 && cleared[0].toString() == "lead" && ! defaultsDoc()["trackChain"].hasProperty ("lead"),
+               "deleting the default preset through the command clears the role");
+        const auto afterDelete = dataOf (newSong());
+        check (str (afterDelete, "leadPreset") == "mosh.tuned-lead" && str (afterDelete, "leadPresetSource") == "bundled",
+               "...so the next song is plain 'bundled', not a fallback (" + said (afterDelete) + ")");
     }
 
     // Leave the library empty for the template sections that follow.

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { __resetMockForTests, mockExecute, mockSnapshot } from "./bridge.mock";
+import { __mockSetTrackChainDefaultForTests, __resetMockForTests, mockExecute, mockSnapshot } from "./bridge.mock";
 import type { CommandResult, Plugin, Snapshot } from "./types";
 
 // The mock's apply_track_preset mirrors native cmdApplyTrackPreset's CONTRACT (the same
@@ -314,5 +314,245 @@ describe("bridge.mock — save_track_preset and delete_track_preset mirror the e
     // gone means gone: it cannot be applied or deleted again
     expect((await run("apply_track_preset", { trackId, file })).error).toMatch(/preset file not found/);
     expect((await run("delete_track_preset", { file })).error).toMatch(/preset file not found/);
+  });
+});
+
+// apply_track_preset never stacks (2026-12-02): another preset replaces the one on the
+// track, and a rack that already IS the preset is adopted (tagged in place). The native
+// half is PRESET-APPLY REPLACE / PRESET-APPLY ADOPT in UserPresetSelfTest.cpp.
+describe("bridge.mock — apply_track_preset replaces and adopts like the engine", () => {
+  beforeEach(() => __resetMockForTests());
+
+  const save = (trackId: string, name: string) => run("save_track_preset", { trackId, name });
+  const apply = (trackId: string, file: string) => run("apply_track_preset", { trackId, file });
+  const TUNED = "/presets/track-chain/mosh-tuned-lead-v0.json";
+  const tags = async (trackId: string) => (await rack(trackId)).map((p) => `${p.type}@${p.preset?.id ?? ""}`);
+  async function trackWithChain(name = "Vox"): Promise<string> {
+    const trackId = await newAudioTrack(name);
+    await run("load_builtin", { trackId, type: "compressor" });
+    await run("load_builtin", { trackId, type: "delay" });
+    await run("set_plugin_param", { trackId, index: 0, paramIndex: 2, value: 0.9 });
+    return trackId;
+  }
+
+  it("another preset replaces every preset stage on the track and keeps the user's own plugin", async () => {
+    const source = await trackWithChain("Source");
+    const mine = ((await save(source, "Mine")).data as { file: string }).file;
+    const trackId = await newAudioTrack();
+    await run("load_builtin", { trackId, type: "4bandEq" });
+    await apply(trackId, FILE);
+    expect(await tags(trackId)).toEqual(["4bandEq@", "highpass@mosh.clean-lead", "compressor@mosh.clean-lead"]);
+    const withClean = JSON.stringify(await rack(trackId));
+
+    const swapped = await apply(trackId, mine);
+    expect(swapped.data).toMatchObject({ presetId: "user.mine", changed: true, replaced: true, adopted: false });
+    expect(await tags(trackId)).toEqual(["4bandEq@", "compressor@user.mine", "delay@user.mine"]);
+    expect((await rack(trackId)).map((p) => p.index)).toEqual([0, 1, 2]);
+
+    await run("undo");                                                 // ONE undo: Clean Lead is back exactly
+    expect(JSON.stringify(await rack(trackId))).toBe(withClean);
+    await run("redo");
+
+    // a leftover of another preset goes too
+    await apply(trackId, TUNED);
+    expect(await tags(trackId)).toEqual(["4bandEq@", "moshAutoTune@mosh.tuned-lead", "highpass@mosh.tuned-lead", "compressor@mosh.tuned-lead"]);
+    await run("remove_plugin", { trackId, index: 2 });
+    await apply(trackId, FILE);
+    expect(await tags(trackId)).toEqual(["4bandEq@", "highpass@mosh.clean-lead", "compressor@mosh.clean-lead"]);
+  });
+
+  it("clicking the preset just saved from this track adopts the chain instead of doubling it", async () => {
+    const trackId = await trackWithChain();
+    const file = ((await save(trackId, "Night Lead")).data as { file: string }).file;
+    await run("rename_track", { trackId, name: "Renamed" });
+    const before = await rack(trackId);
+    const ids = before.map((p) => p.itemId);
+
+    const adopted = await apply(trackId, file);
+    expect(adopted.data).toMatchObject({ presetId: "user.night-lead", changed: true, replaced: false, adopted: true });
+    const after = await rack(trackId);
+    expect(after).toHaveLength(2);                                     // not four
+    expect(after.map((p) => p.itemId)).toEqual(ids);                   // the same plugins, tagged where they stand
+    expect(after.map((p) => p.preset)).toEqual([
+      { id: "user.night-lead", name: "Night Lead", revision: 0, stage: 0 },
+      { id: "user.night-lead", name: "Night Lead", revision: 0, stage: 1 },
+    ]);
+
+    const again = await apply(trackId, file);                          // now it is simply the preset: a no-op
+    expect(again.data).toMatchObject({ changed: false, replaced: false, adopted: false });
+
+    // exactly one undo step for the adopt, none for the no-op:
+    await run("undo");                                                 // one undo takes the tags off…
+    expect(JSON.stringify(await rack(trackId))).toBe(JSON.stringify(before));
+    await run("undo");                                                 // …and the next reaches the rename
+    expect((await snapshot()).tracks.find((t) => t.id === trackId)!.name).toBe("Vox");
+  });
+
+  it("does not adopt a chain with other values, or a rack that holds more than the preset", async () => {
+    const source = await trackWithChain("Source");
+    const file = ((await save(source, "Night Lead")).data as { file: string }).file;
+
+    const other = await newAudioTrack("Other");                        // same effect types, default values
+    await run("load_builtin", { trackId: other, type: "compressor" });
+    await run("load_builtin", { trackId: other, type: "delay" });
+    expect((await apply(other, file)).data).toMatchObject({ changed: true, replaced: false, adopted: false });
+    expect(await tags(other)).toEqual(["compressor@", "delay@", "compressor@user.night-lead", "delay@user.night-lead"]);
+    await run("undo");
+    expect(await tags(other)).toEqual(["compressor@", "delay@"]);
+
+    const longer = await newAudioTrack("Longer");                      // the very same chain behind one more effect
+    await run("load_builtin", { trackId: longer, type: "chorus" });
+    await run("load_builtin", { trackId: longer, type: "compressor" });
+    await run("load_builtin", { trackId: longer, type: "delay" });
+    await run("set_plugin_param", { trackId: longer, index: 1, paramIndex: 2, value: 0.9 });
+    expect((await apply(longer, file)).data).toMatchObject({ adopted: false });
+    expect(await tags(longer)).toEqual(["chorus@", "compressor@", "delay@", "compressor@user.night-lead", "delay@user.night-lead"]);
+
+    // a hand-built Clean Lead IS adopted: bundled presets follow the same rule
+    const clean = await newAudioTrack("Clean");
+    await apply(clean, FILE);
+    const copy = ((await save(clean, "Clean Copy")).data as { file: string }).file;
+    const fresh = await newAudioTrack("Fresh");
+    await apply(fresh, copy);
+    expect(await tags(fresh)).toEqual(["highpass@user.clean-copy", "compressor@user.clean-copy"]);
+    // …but a track that already carries a preset is replaced, never adopted
+    expect((await apply(fresh, FILE)).data).toMatchObject({ replaced: true, adopted: false });
+    expect(await tags(fresh)).toEqual(["highpass@mosh.clean-lead", "compressor@mosh.clean-lead"]);
+  });
+});
+
+// set_default_track_preset, list_presets' defaultFor and the template that reads them
+// mirror native cmdSetDefaultTrackPreset / cmdNewProject (PRESET-DEFAULT and
+// PRESET-DEFAULT FALLBACK in UserPresetSelfTest.cpp).
+describe("bridge.mock — set_default_track_preset and the vocal template mirror the engine", () => {
+  beforeEach(() => __resetMockForTests());
+
+  type Listed = { name: string; file: string; source: string; defaultFor: string[] };
+  type Song = { leadTrackId: string; takesTrackId: string; adlibTrackId: string; leadPreset: string; takesPreset: string;
+    adlibPreset: string; leadPresetSource: string; adlibPresetSource: string };
+  const chains = async () => ((await run("list_presets", { plugin: "track-chain" })).data as { presets: Listed[] }).presets;
+  const defaultFor = async () => Object.fromEntries((await chains()).map((p) => [p.name, p.defaultFor]));
+  const setDefault = (role: unknown, file: unknown) => run("set_default_track_preset", { role, file });
+  const tags = async (trackId: string) => (await rack(trackId)).map((p) => `${p.type}@${p.preset?.id ?? ""}`);
+  const newSong = async () => (await run("new_project", { template: "vocal" })).data as Song;
+  const TUNED_TAGS = ["moshAutoTune@mosh.tuned-lead", "highpass@mosh.tuned-lead", "compressor@mosh.tuned-lead"];
+  const CLEAN_TAGS = ["highpass@mosh.clean-lead", "compressor@mosh.clean-lead"];
+  /** Two user presets: "Lead Mine" (compressor, delay) and "Adlib Mine" (chorus). */
+  async function twoPresets(): Promise<{ lead: string; adlib: string }> {
+    const a = await newAudioTrack("A");
+    await run("load_builtin", { trackId: a, type: "compressor" });
+    await run("load_builtin", { trackId: a, type: "delay" });
+    await run("set_plugin_param", { trackId: a, index: 0, paramIndex: 2, value: 0.9 });
+    const b = await newAudioTrack("B");
+    await run("load_builtin", { trackId: b, type: "chorus" });
+    return {
+      lead: ((await run("save_track_preset", { trackId: a, name: "Lead Mine" })).data as { file: string }).file,
+      adlib: ((await run("save_track_preset", { trackId: b, name: "Adlib Mine" })).data as { file: string }).file,
+    };
+  }
+
+  it("sets, reports and clears a default without an undo step", async () => {
+    const { lead, adlib } = await twoPresets();
+    const trackId = await newAudioTrack("Probe");
+    await run("rename_track", { trackId, name: "Probe Renamed" });
+    const song = JSON.stringify((await snapshot()).tracks);
+
+    const set = await setDefault("lead", lead);
+    expect(set.ok).toBe(true);
+    expect(set.data).toEqual({
+      role: "lead", changed: true,
+      defaults: { lead: { name: "user.lead-mine", title: "Lead Mine", file: lead, source: "user", valid: true }, adlibs: null },
+    });
+    const log = ((await run("get_command_log", { limit: 1 })).data as { entries: { command: string; undoable: boolean }[] }).entries;
+    expect(log[0]).toMatchObject({ command: "set_default_track_preset", undoable: false });
+    expect(JSON.stringify((await snapshot()).tracks)).toBe(song);
+    expect(await defaultFor()).toEqual({ "mosh-clean-lead-v0": [], "mosh-tuned-lead-v0": [], "user.lead-mine": ["lead"], "user.adlib-mine": [] });
+
+    // a bundled preset can be a default; one preset can hold both roles
+    expect((await setDefault("adlibs", FILE)).data).toMatchObject({ defaults: { adlibs: { name: "mosh-clean-lead-v0", source: "bundled" } } });
+    expect((await setDefault("adlibs", lead)).ok).toBe(true);
+    expect((await defaultFor())["user.lead-mine"]).toEqual(["lead", "adlibs"]);
+    expect((await setDefault("adlibs", lead)).data).toMatchObject({ changed: false });
+    expect((await setDefault("adlibs", adlib)).ok).toBe(true);
+
+    await run("undo");                                                 // the rename: no default command left a step
+    expect((await snapshot()).tracks.find((t) => t.id === trackId)!.name).toBe("Probe");
+    expect((await defaultFor())["user.lead-mine"]).toEqual(["lead"]);   // …and undo does not touch the defaults
+
+    const cleared = await setDefault("lead", null);
+    expect(cleared.data).toMatchObject({ role: "lead", changed: true, defaults: { lead: null, adlibs: { name: "user.adlib-mine" } } });
+    expect((await setDefault("lead", null)).data).toMatchObject({ changed: false });
+    expect(await defaultFor()).toMatchObject({ "user.lead-mine": [], "user.adlib-mine": ["adlibs"] });
+  });
+
+  it("refuses a role or a file it cannot use, and sets nothing", async () => {
+    const { lead } = await twoPresets();
+    const refusals: [unknown, unknown, RegExp][] = [
+      [undefined, lead, /role must be/],
+      ["takes", lead, /role must be/],
+      ["lead", 7, /file must be/],
+      ["lead", "user.lead-mine.json", /file must be/],
+      ["lead", "/somewhere/else/user.lead-mine.json", /not a track preset in the library/],
+      ["lead", "/presets/4osc/mosh-bass.json", /not a track preset in the library/],
+      ["lead", "/presets-user/track-chain/deeper/user.lead-mine.json", /not a track preset in the library/],
+      ["lead", "/presets-user/track-chain/user.never-saved.json", /preset file not found/],
+    ];
+    for (const [role, file, why] of refusals) {
+      const r = await setDefault(role, file);
+      expect(r.ok, `${String(role)} ${String(file)}`).toBe(false);
+      expect(r.error).toMatch(why);
+    }
+    expect(Object.values(await defaultFor()).every((roles) => roles.length === 0)).toBe(true);
+  });
+
+  it("a new recording song starts with the defaults, on Lead, Takes and Ad-libs", async () => {
+    const { lead, adlib } = await twoPresets();
+    await setDefault("lead", lead);
+    await setDefault("adlibs", adlib);
+
+    const d = await newSong();
+    expect([d.leadPreset, d.takesPreset, d.adlibPreset]).toEqual(["user.lead-mine", "user.lead-mine", "user.adlib-mine"]);
+    expect([d.leadPresetSource, d.adlibPresetSource]).toEqual(["user-default", "user-default"]);
+    expect(await tags(d.leadTrackId)).toEqual(["compressor@user.lead-mine", "delay@user.lead-mine"]);
+    expect(await tags(d.takesTrackId)).toEqual(await tags(d.leadTrackId));
+    expect((await rack(d.leadTrackId))[0]!.params[2]!.value).toBeCloseTo(0.9);   // the saved value, not the default
+    expect(await tags(d.adlibTrackId)).toEqual(["chorus@user.adlib-mine"]);
+    expect((await defaultFor())["user.lead-mine"]).toEqual(["lead"]);   // a new song changes no default
+
+    await setDefault("lead", null);
+    const back = await newSong();
+    expect([back.leadPreset, back.takesPreset, back.leadPresetSource]).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "bundled"]);
+    expect([back.adlibPreset, back.adlibPresetSource]).toEqual(["user.adlib-mine", "user-default"]);
+    expect(await tags(back.leadTrackId)).toEqual(TUNED_TAGS);
+  });
+
+  it("a default that names nothing falls back to the bundled chain and says so", async () => {
+    const { adlib } = await twoPresets();
+    await setDefault("adlibs", adlib);
+    __mockSetTrackChainDefaultForTests("lead", "user.gone");           // what a stale defaults.json holds
+
+    const d = await newSong();
+    expect([d.leadPreset, d.takesPreset, d.leadPresetSource]).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "bundled-fallback"]);
+    expect([d.adlibPreset, d.adlibPresetSource]).toEqual(["user.adlib-mine", "user-default"]);
+    expect(await tags(d.leadTrackId)).toEqual(TUNED_TAGS);
+    expect(await tags(d.takesTrackId)).toEqual(TUNED_TAGS);
+    // set_default reports the dangling role as null
+    expect((await setDefault("adlibs", adlib)).data).toMatchObject({ defaults: { lead: null } });
+
+    __mockSetTrackChainDefaultForTests("adlibs", "user.also-gone");
+    const both = await newSong();
+    expect([both.leadPresetSource, both.adlibPresetSource]).toEqual(["bundled-fallback", "bundled-fallback"]);
+    expect(await tags(both.adlibTrackId)).toEqual(CLEAN_TAGS);
+  });
+
+  it("deleting the default preset clears the role, so the next song is plain bundled", async () => {
+    const { lead, adlib } = await twoPresets();
+    await setDefault("lead", lead);
+    await setDefault("adlibs", lead);
+    expect((await run("delete_track_preset", { file: adlib })).data).toMatchObject({ clearedDefaults: [] });
+    const gone = await run("delete_track_preset", { file: lead });
+    expect(gone.data).toMatchObject({ clearedDefaults: ["lead", "adlibs"] });
+    const d = await newSong();
+    expect([d.leadPreset, d.leadPresetSource, d.adlibPreset, d.adlibPresetSource]).toEqual(["mosh.tuned-lead", "bundled", "mosh.clean-lead", "bundled"]);
   });
 });

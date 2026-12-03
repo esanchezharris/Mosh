@@ -1044,6 +1044,7 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "apply_track_preset") return cmdApplyTrackPreset (args);
     if (name == "save_track_preset") return cmdSaveTrackPreset (args);
     if (name == "delete_track_preset") return cmdDeleteTrackPreset (args);
+    if (name == "set_default_track_preset") return cmdSetDefaultTrackPreset (args);
     if (name == "assign_sample")     return cmdAssignSample (args);
     if (name == "set_drum_lane")     return cmdSetDrumLane (args);
     if (name == "set_drum_pad")      return cmdSetDrumPad (args);
