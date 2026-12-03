@@ -15,7 +15,7 @@ import { aiToolsOf } from "../aiTools";
 import { AddSampleFolderButton, SamplePlaces } from "./SampleBrowserPlaces";
 import { SampleThumb } from "./SampleThumb";
 import { importedClip, importTargetForSelection } from "../v3/fileDrop";
-import { notifyAudioImported } from "../v3/beatSuggestStore";
+import { notifyAudioImported, offerToBeatStep } from "../v3/beatSuggestStore";
 
 const baseName = (p: string) => p.split("/").pop() ?? p;
 
@@ -60,7 +60,13 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
   // Stop any preview when the browser closes (unmounts).
   useEffect(() => () => { void exec("stop_audition"); }, [exec]);
 
-  const onImport = async (file: string) => {
+  const onImport = async (file: string, offerAsBeat = true) => {
+    // While the checklist's Beat step is open, the file is the song's beat: it goes on the
+    // Beat track and the step proposes its tempo and key (no pop-up beside it).
+    if (offerAsBeat && await offerToBeatStep(file, baseName(file))) {
+      setRecents(addRecentSample(file));
+      return;
+    }
     // The selected track when it can take audio, else a new audio track: never a MIDI or
     // instrument track, and never "whichever audio track is first" (the workspace's drop
     // rule, v3/fileDrop.ts).
@@ -83,7 +89,8 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
       title: "Choose audio files",
     });
     if (!picked.ok) return;
-    for (const file of picked.files) await onImport(file);
+    // Of several files only the first can be the checklist's beat; the rest are ordinary imports.
+    for (const [i, file] of picked.files.entries()) await onImport(file, i === 0);
   };
 
   const toggleAudition = (path: string) => async () => {

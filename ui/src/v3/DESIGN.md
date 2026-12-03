@@ -79,7 +79,17 @@ Verification: `ui/e2e/v3-quick-record.spec.ts`, `v3-mix.spec.ts` (In hint), `Qui
 
 Owner: "auto-detect the key and tempo of the beat when a beat is dragged in ... and give a pop up window that asks if we want to accept the suggestions." First beat only.
 
-**When it asks** (`beatSuggestStore.ts notifyAudioImported`, `beatSuggest.ts isFirstBeat`). Every way audio gets into the workspace reports its import: a file dropped from the desktop on a lane, a header or the empty space (of several files, the first that landed), a row dragged out of the Browser, and the Browser's Import / "Choose files…". The pop-up comes up when the song held no audio clip before that import, or the clip landed on the Beat track and the Beat track was empty; never over an open pop-up, never while a take is recorded, and never for a later beat. With the checklist's Beat item open the checklist owns the drop and shows the form inline instead. A project change, or an undo of the import, closes it.
+**When it asks** (`beatSuggestStore.ts notifyAudioImported`, `beatSuggest.ts isFirstBeat`). Every way audio gets into the workspace reports its import: a file dropped from the desktop on a lane, a header or the empty space (of several files, the first that landed), a row dragged out of the Browser, and the Browser's Import / "Choose files…". The pop-up comes up when the song held no beat before that import, or the clip landed on the Beat track and the Beat track was empty; never over an open pop-up, never while a take is recorded, and never for a later beat. Three narrowings since the review of 2026-12-02 (they depart from the first written rule, "no audio clip before"; the owner has not ruled on them):
+
+- *Once a song.* After the pop-up has come up for a beat, no later import raises it while that beat is still in the song, not even one dropped on the still-empty Beat lane. If that beat is taken back out (⌘Z, delete), the next first beat asks again. This is remembered for the session only, not saved with the project.
+- *A take is not a beat.* Audio on Lead vocal and its Takes lane does not count as "a beat before": after a scratch take, the beat still asks, on a new track too.
+- *A one-shot is not a beat.* A clip shorter than 2 s (`MIN_BEAT_SECONDS`, a guess) raises nothing and does not count as a beat before.
+
+Still as first written: a long vocal sample brought in before any beat is asked about as if it were the beat.
+
+With the checklist's Beat item open the checklist owns the first beat, whichever way it comes in, and shows the form inline: a desktop drop through the drop intercept, the Browser's Import (of several chosen files, the first) and a dragged Browser row through `offerToBeatStep`; all three land on the Beat track at bar 1 and replace the beat that was there. A project change, or an undo of the import, closes the pop-up.
+
+Listening (`detect_clip_analysis`) is sent straight over the bridge, not through the store's `exec`, so it never writes to or clears the error bar: a note about a file skipped in the same drop is still there when the answer comes. A refusal of Accept shows in the pop-up and is taken back out of the error bar.
 
 **The pop-up** (`BeatSuggestModal.tsx`, `v3-beat-suggest`). A modal, in Settings' chrome unchanged (`.modal-root`, `.scrim`, `.modal.glass`, `.modal-hd`, focus trap, Esc), 440 px wide; the only new rules are layout (`.beat-suggest`, `.beat-form` in `shell.css`), no new colour, radius or motion. Title "Your beat", the file's name on one ellipsised line, then the form. Focus starts on "Keep current", the choice that changes nothing. While the engine listens the line reads "Listening to your beat…" and the fields are disabled; Keep current still works.
 
@@ -94,7 +104,7 @@ Owner: "auto-detect the key and tempo of the beat when a beat is dragged in ... 
 
 **Hand-off to the checklist**, only for a beat on the Beat track: Accept ticks the Beat item; Keep current hands it what was heard, so opening the Beat item later shows the same suggestion without listening again.
 
-Verification: `ui/e2e/v3-beat-suggest.spec.ts` (each way in, Keep / Esc / scrim, undo, a name with no tempo in it, `key-fail`, `analysis-slow`), `v3-checklist.spec.ts`, one screenshot in `v3-acceptance-screens.spec.ts`; `BeatSuggestModal.test.ts`, `BeatSuggestForm.test.ts`, `beatSuggest.test.ts`. All on the mock, whose "key" is read off the file name. Whether the suggested key is right on real beats is unproven and is the owner's: `docs/VERIFICATION.md` START-key, START-beat-drop.
+Verification: `ui/e2e/v3-beat-suggest.spec.ts` (a drop on a lane, on a header and on the empty space, several files, the Browser's Import, a dragged Browser row, the last two again with the Beat item open; Keep / Esc / scrim, undo, once a song, a take first, a skipped file's note, a name with no tempo in it, `key-fail`, `analysis-slow`), `v3-checklist.spec.ts`, one screenshot in `v3-acceptance-screens.spec.ts`; `BeatSuggestModal.test.ts`, `BeatSuggestForm.test.ts`, `beatSuggest.test.ts`, `fileDrop.test.ts`, and `ui/SampleBrowser.firstBeat.test.ts` for "Choose files…" (the system file dialog is not driven by any e2e). All on the mock, whose "key" is read off the file name. Whether the suggested key is right on real beats is unproven and is the owner's: `docs/VERIFICATION.md` START-key, START-beat-drop.
 
 ## Moshi in the dock
 

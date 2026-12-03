@@ -197,27 +197,44 @@ export function sessionVoiceKey(key: SessionKey | null | undefined): { keyLabel:
 
 type BeforeTrack = Pick<Track, "id" | "name" | "clips">;
 
+/** Anything shorter is a one-shot (a kick, a snare, a vocal chop), not a beat: it has no
+ *  tempo or key worth proposing, and it must not use up the song's one suggestion. One bar
+ *  at 120 BPM is 2 s. A guess, like the "sure" thresholds above. */
+export const MIN_BEAT_SECONDS = 2;
+
 export interface FirstBeatInput {
   /** The song as it was BEFORE this import (the snapshot the importer held). */
   before: { tracks: readonly BeforeTrack[] } | null | undefined;
   /** The track the clip landed on (the import's own answer). */
   landedTrackId: string | null | undefined;
+  /** How long the clip that landed is, in seconds, when known. */
+  landedSeconds?: number | null;
   /** The checklist's Beat track, when it knows one (resolveIds().backingTrackId). */
   beatTrackId?: string | null;
+  /** The vocal lanes (the Lead and its Takes lane): what sits on them is singing. */
+  vocalTrackIds?: readonly (string | null | undefined)[];
+  /** This song has already had its suggestion, for a beat that is still in it. */
+  asked?: boolean;
   /** A suggestion is already on screen. */
   promptOpen?: boolean;
   /** A take is being recorded. */
   recording?: boolean;
 }
 
-/** Whether an import should raise the tempo-and-key suggestion (owner rule, 2026-12-02):
- *  the song held no audio clip on any track before it, OR it landed on the Beat track and
- *  the Beat track was empty before. Every later beat is silent. Never over an open
- *  suggestion, never while recording. */
+/** Whether an import should raise the tempo-and-key suggestion (owner rule, 2026-12-02:
+ *  the first beat only). It does when the song held no beat before it, OR it landed on the
+ *  Beat track and the Beat track was empty before. "A beat" is an audio clip of
+ *  MIN_BEAT_SECONDS or more that is not on a vocal lane: a scratch take recorded first, or
+ *  a one-shot dragged in first, does not make the real beat a "later" one.
+ *  Never for a one-shot, never twice in one song (`asked`), never over an open suggestion,
+ *  never while recording. */
 export function isFirstBeat(input: FirstBeatInput): boolean {
-  if (input.promptOpen || input.recording) return false;
+  if (input.promptOpen || input.recording || input.asked) return false;
+  if (typeof input.landedSeconds === "number" && input.landedSeconds < MIN_BEAT_SECONDS) return false;
   const tracks = input.before?.tracks ?? [];
-  if (!tracks.some((t) => t.clips.some((c) => c.type === "wave"))) return true;
+  const vocal = new Set(input.vocalTrackIds ?? []);
+  const isBeat = (c: BeforeTrack["clips"][number]) => c.type === "wave" && !(c.length < MIN_BEAT_SECONDS);
+  if (!tracks.some((t) => !vocal.has(t.id) && t.clips.some(isBeat))) return true;
   const landed = input.landedTrackId ? tracks.find((t) => t.id === input.landedTrackId) : undefined;
   if (!landed) return false;   // a track this drop made: not the Beat track
   const isBeatTrack = landed.id === input.beatTrackId || isBeatTrackName(landed.name);

@@ -394,3 +394,96 @@ test("with the checklist's Beat step open the drop is the checklist's: its inlin
   await expect(page.locator(".scrim")).toHaveCount(0);
   expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 0 });
 });
+
+test("with the Beat step open the sample browser's Import is the checklist's beat too: on the Beat track, its inline card, no pop-up", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  await expect(page.getByTestId("v3-checklist")).toHaveAttribute("data-current", "beat");
+  // Another track is selected: an ordinary Import would land there.
+  await (await row(page, "Ad-libs")).getByRole("button", { name: "Select track Ad-libs", exact: true }).click();
+  await page.getByTestId("v3-import-audio").click();
+  const browser = page.getByTestId("v3-browser");
+  await browser.getByTestId("sample-row").filter({ hasText: "kick.wav" }).getByRole("button", { name: "Import" }).click();
+  await expect(page.getByTestId("v3-check-tempo-line")).toHaveText("Suggested: 120 BPM, F minor.");
+  await expect(modal(page)).toHaveCount(0);
+  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 0 });
+  // The step's own Use settles it: the checklist does not keep asking for a beat.
+  await page.getByTestId("v3-check-bpm-confirm").click();
+  await expect(page.getByTestId("v3-check-item-beat")).toHaveAttribute("data-state", "done");
+  await expect(modal(page)).toHaveCount(0);
+  const s = await snap(page);
+  expect(s.session.key).toMatchObject({ tonic: "F", mode: "minor", explicit: true });
+  expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
+});
+
+test("with the Beat step open a row dragged out of the sample browser is the checklist's beat, wherever it is let go", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  await expect(page.getByTestId("v3-checklist")).toHaveAttribute("data-current", "beat");
+  await page.getByTestId("v3-import-audio").click();
+  const sampleRow = page.getByTestId("v3-browser").getByTestId("sample-row").filter({ hasText: "kick.wav" });
+  await expect(sampleRow).toBeVisible();
+  const at = await lanePoint(page, "Ad-libs", 120);
+  await sampleRow.dispatchEvent("dragstart", { dataTransfer: await page.evaluateHandle(() => new DataTransfer()) });
+  await page.evaluate(({ x, y }) => {
+    const el = document.elementFromPoint(x, y) ?? document.body;
+    for (const type of ["dragover", "drop"]) el.dispatchEvent(new DragEvent(type, { dataTransfer: new DataTransfer(), bubbles: true, cancelable: true, clientX: x, clientY: y }));
+  }, at);
+  await sampleRow.dispatchEvent("dragend");
+  await expect(page.getByTestId("v3-check-tempo-line")).toHaveText("Suggested: 120 BPM, F minor.");
+  await expect(modal(page)).toHaveCount(0);
+  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 0 });
+});
+
+test("a first beat dropped on a track header asks too", async ({ page }) => {
+  await bootClosed(page);
+  const header = (await (await row(page, "Beat")).locator(".hd").boundingBox())!;
+  await dropAt(page, header.x + 12, header.y + header.height / 2, ["night 88bpm.wav"]);
+  await expect.poll(async () => named(await snap(page), "Beat").clips.length).toBe(1);
+  await expect(modal(page)).toHaveCount(1);
+  await expect(line(page)).toHaveText("Suggested: 88 BPM, F minor.");
+});
+
+test("a song is asked once: after the first beat (on a track of its own), a loop on the still-empty Beat lane is silent", async ({ page }) => {
+  await bootClosed(page);
+  const at = await lanePoint(page, "Beat");
+  const last = (await page.getByTestId("v3-track").last().boundingBox())!;
+  await dropAt(page, at.x, last.y + last.height + 30, ["night 88bpm.wav"]);
+  await expect(line(page)).toHaveText("Suggested: 88 BPM, F minor.");
+  await accept(page).click();
+  await expect(modal(page)).toHaveCount(0);
+  expect(named(await snap(page), "Beat").clips).toHaveLength(0);
+  await dropOnLane(page, "Beat", ["loop 140bpm Gmin.wav"]);
+  await expect.poll(async () => named(await snap(page), "Beat").clips.length).toBe(1);
+  await expect(modal(page)).toHaveCount(0);
+  const s = await snap(page);
+  expect(s.session).toMatchObject({ tempo: 88, key: { tonic: "F", mode: "minor", explicit: true } });   // what was accepted stands
+});
+
+test("a take already on the Takes lane does not silence the first beat dropped on a track of its own", async ({ page }) => {
+  const before = await bootClosed(page);
+  // A scratch take, as recording leaves it: a wave clip on the Takes lane.
+  expect(await run(page, "import_clip", { file: "/Users/you/take 1.wav", trackId: named(before, "Lead vocal · Takes").id, startSeconds: 0 })).toBe(true);
+  expect(named(await snap(page), "Lead vocal · Takes").clips).toHaveLength(1);
+  const at = await lanePoint(page, "Beat");
+  const last = (await page.getByTestId("v3-track").last().boundingBox())!;
+  await dropAt(page, at.x, last.y + last.height + 30, ["night 88bpm.wav"]);
+  await expect(page.getByTestId("v3-track")).toHaveCount(5);
+  await expect(line(page)).toHaveText("Suggested: 88 BPM, F minor.");
+});
+
+test("a beat dropped together with a file that is skipped: the note about the skipped file is still there once the beat has been heard", async ({ page }) => {
+  await bootClosed(page);
+  const at = await lanePoint(page, "Beat");
+  await page.evaluate(({ x, y }) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0])], "night 88bpm.wav", { type: "audio/wav" }));
+    dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], "cover.png", { type: "image/png" }));
+    const el = document.elementFromPoint(x, y) ?? document.body;
+    for (const type of ["dragenter", "dragover", "drop"]) {
+      el.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true, clientX: x, clientY: y }));
+    }
+  }, at);
+  await expect(line(page)).toHaveText("Suggested: 88 BPM, F minor.");     // the listening has answered
+  await expect(errbar(page)).toContainText("cover.png");
+  await keep(page).click();
+  await expect(errbar(page)).toContainText("cover.png");
+});

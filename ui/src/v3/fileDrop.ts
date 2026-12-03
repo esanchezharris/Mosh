@@ -5,7 +5,7 @@ import { isTrackLockedByOther } from "../multiplayer/sync";
 import { activeSampleDrag, addRecentSample, endSampleDrag, importedFilePath } from "../ui/sampleBrowserUtil";
 import type { CommandResult, Track } from "../types";
 import { agentTaskLive } from "./agentTask";
-import { notifyAudioImported } from "./beatSuggestStore";
+import { notifyAudioImported, offerToBeatStep } from "./beatSuggestStore";
 import { DROP_CAP_BYTES, looksLikeAudioName } from "./beatImport";
 import { useV3 } from "./shellState";
 import { secondsAtLaneX } from "./timeline";
@@ -255,6 +255,9 @@ export async function routeSampleDrop(path: string, point: FileDropPoint): Promi
     ...dropContext(),
   });
   if (!plan.ok) { say(plan.reason); return; }
+  // While the checklist's Beat step is open the row is the song's beat, wherever on the
+  // arrangement it was let go (as for a file dropped from the desktop).
+  if (await offerToBeatStep(path, name)) { addRecentSample(path); return; }
   const p = plan.imports[0];
   const before = store.snapshot;
   const result = await store.exec("import_clip", { file: path, ...importTargetArgs(p), startSeconds: p.start });

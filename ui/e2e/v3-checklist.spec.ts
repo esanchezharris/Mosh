@@ -34,7 +34,7 @@ const tunerKey = (t: Snap["tracks"][number] | undefined) => {
   const at = (index: number, count: number) => Math.round((tuner?.params.find((p) => p.index === index)?.value ?? -1) * (count - 1));
   return tuner ? { key: at(0, 12), scale: at(1, 3) } : null;
 };
-const F = 5, MINOR = 2;
+const F = 5, G_SHARP = 8, MINOR = 2, MAJOR = 1;
 
 test("a fresh install opens into the workspace with the recording song and the checklist, never the Booth", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
@@ -122,24 +122,38 @@ test("beat: chosen, tempo and key detected and confirmed, on the Beat track at b
   expect(named(await snap(page), "Beat")!.clips).toHaveLength(0);
 });
 
-test("beat: an edited key is what Use writes, and No key leaves the song's key and the tuner alone", async ({ page }) => {
+test("beat: an edited key is what Use writes to the song and to the tuner on Lead and Takes", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
-  const tunerBefore = tunerKey(named(await snap(page), "Lead vocal"));
+  await page.getByTestId("v3-check-choose").click();
+  await expect(page.getByTestId("v3-check-beat-key")).toHaveValue("F");       // heard: F minor
+  await page.getByTestId("v3-check-beat-scale").selectOption("Major");
+  await page.getByTestId("v3-check-beat-key").selectOption("G#/Ab");
+  await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, G#/Ab major");
+  await page.getByTestId("v3-check-bpm-confirm").click();
+  await expect(item(page, "beat")).toHaveAttribute("data-state", "done");
+  const s = await snap(page);
+  expect(s.session.tempo).toBe(88);
+  // The key in the menus, not the one that was heard.
+  expect(s.session.key).toMatchObject({ tonic: "G#", mode: "major", explicit: true });
+  expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: G_SHARP, scale: MAJOR });
+  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: G_SHARP, scale: MAJOR });
+});
+
+test("beat: No key writes the tempo alone and leaves the song's key and the tuner as they were", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  const before = await snap(page);
   await page.getByTestId("v3-check-choose").click();
   await expect(page.getByTestId("v3-check-beat-key")).toHaveValue("F");
   await page.getByTestId("v3-check-beat-scale").selectOption("none");
   await expect(page.getByTestId("v3-check-beat-key")).toBeDisabled();
   await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM");
-  await page.getByTestId("v3-check-beat-scale").selectOption("Major");
-  await page.getByTestId("v3-check-beat-key").selectOption("G#/Ab");
-  await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, G#/Ab major");
-  await page.getByTestId("v3-check-beat-scale").selectOption("none");
   await page.getByTestId("v3-check-bpm-confirm").click();
   await expect(item(page, "beat")).toHaveAttribute("data-state", "done");
   const s = await snap(page);
   expect(s.session.tempo).toBe(88);
   expect(s.session.key.explicit).toBe(false);
-  expect(tunerKey(named(s, "Lead vocal"))).toEqual(tunerBefore);
+  expect(tunerKey(named(s, "Lead vocal"))).toEqual(tunerKey(named(before, "Lead vocal")));
+  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual(tunerKey(named(before, "Lead vocal · Takes")));
 });
 
 test("beat: a second beat replaces the first, and ÷2 and ×2 nudge the proposed tempo", async ({ page }) => {

@@ -8,7 +8,9 @@ import {
 } from "./fileDrop";
 import { activeSampleDrag, beginSampleDrag, endSampleDrag } from "../ui/sampleBrowserUtil";
 import { useV3 } from "./shellState";
-import { __resetBeatSuggestForTests, keepBeatSuggest, mountBeatSuggestHost, useBeatSuggest } from "./beatSuggestStore";
+import {
+  __resetBeatSuggestForTests, __setBeatListenForTests, keepBeatSuggest, mountBeatSuggestHost, setBeatIntake, useBeatSuggest,
+} from "./beatSuggestStore";
 import { __resetStartMemoryForTests } from "./startMemory";
 import { DROP_CAP_BYTES } from "./beatImport";
 import { useStore } from "../store";
@@ -423,7 +425,7 @@ describe("routeFileDrop / routeSampleDrop announce what landed (beatSuggestStore
   let unmountHost: () => void;
   const file = (name: string) => new File([new Uint8Array([82, 73, 70, 70])], name, { type: "audio/wav" });
   const prompt = () => useBeatSuggest.getState().prompt;
-  const settle = () => new Promise((r) => setTimeout(r, 0));
+  const settle = async () => { for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0)); };
 
   beforeEach(() => {
     buildArrangement();
@@ -436,7 +438,7 @@ describe("routeFileDrop / routeSampleDrop announce what landed (beatSuggestStore
     // answers with the clip and the track, as native does.
     let tracks: Track[] = [track("vox", { name: "Lead vocal" }), track("keys", { plugins: [{ isInstrument: true } as never] })];
     const publish = () => useStore.setState({ snapshot: { tracks, session: { tempo: 120 }, transport: {} } as never });
-    const exec = vi.fn(async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
+    const engine = async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
       calls.push({ command, args });
       if (command === "import_clip_data" || command === "import_clip") {
         const name = command === "import_clip" ? String(args.file).split("/").pop()! : String(args.name);
@@ -449,10 +451,19 @@ describe("routeFileDrop / routeSampleDrop announce what landed (beatSuggestStore
         return { ok: true, command, data: { clipId: clip.id, trackId, file: `/imports/${name}` } };
       }
       if (command === "detect_clip_analysis") {
+        await new Promise((r) => setTimeout(r, 0));   // it answers after the drop has finished, as the worker does
         return { ok: true, command, data: { clipId: args.clipId, bpm: 140, bpmConfidence: 0.8, key: { tonic: "F", mode: "minor", confidence: 0.8, margin: 0.2 } } };
       }
       return { ok: true, command };
+    };
+    // Edits go through the store's exec, which (like the real one) clears the error bar on
+    // a success; the listening read goes straight to the engine, as it does over the bridge.
+    const exec = vi.fn(async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
+      const result = await engine(command, args);
+      if (result.ok) useStore.setState({ lastError: null });
+      return result;
     });
+    __setBeatListenForTests(engine);
     useStore.setState({
       exec: exec as never, refresh: vi.fn(async () => { publish(); }) as never,
       selectedTrackId: "keys", pxPerSec: 100, snap: false, lastError: null, agentBusy: false,
@@ -487,6 +498,44 @@ describe("routeFileDrop / routeSampleDrop announce what landed (beatSuggestStore
     await settle();
     expect(prompt()).toMatchObject({ clipId: "clip1", fileName: "b.wav" });
     expect(useStore.getState().lastError).toContain("a.wav wasn't added");
+  });
+
+  it("a first beat dropped on a track HEADER is asked about too (it lands at the playhead)", async () => {
+    await routeFileDrop([file("drill.wav")], { x: 40, y: 10, target: el("vox-hd") });
+    await settle();
+    expect(calls.map((c) => c.command)).toEqual(["import_clip_data", "detect_clip_analysis"]);
+    expect(calls[0].args).toMatchObject({ trackId: "vox", start: 6 });
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: "clip1", fileName: "drill.wav" });
+  });
+
+  it("the drop's own notes are still in the error bar after the beat has been listened to", async () => {
+    // A beat and a cover image in one drop: the image is skipped with a note, and the
+    // analysis answers a moment later. Its success must not wipe the note.
+    const cover = new File([new Uint8Array([1, 2, 3])], "cover.png", { type: "image/png" });
+    await routeFileDrop([file("beat.wav"), cover], { x: 460, y: 10, target: el("vox-lane") });
+    const note = useStore.getState().lastError;
+    expect(note).toContain("cover.png");
+    expect(prompt()?.phase).toBe("listening");
+    await settle();
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: "clip1" });
+    expect(useStore.getState().lastError).toBe(note);
+  });
+
+  it("with the checklist's Beat step open a dragged browser row is handed to the step, not imported here", async () => {
+    const taken: string[] = [];
+    const close = setBeatIntake((path, name) => { taken.push(`${path} as ${name}`); });
+    await routeSampleDrop("/samples/dark loop.wav", { x: 460, y: 10, target: el("vox-lane") });
+    await settle();
+    expect(taken).toEqual(["/samples/dark loop.wav as dark loop.wav"]);
+    expect(calls).toEqual([]);
+    expect(prompt()).toBeNull();
+    // A drop on a dialog is still refused before anything is offered.
+    await routeSampleDrop("/samples/dark loop.wav", { x: 10, y: 10, target: el("dialog-btn") });
+    expect(taken).toHaveLength(1);
+    close();
+    await routeSampleDrop("/samples/dark loop.wav", { x: 460, y: 10, target: el("vox-lane") });
+    await settle();
+    expect(calls.map((c) => c.command)).toEqual(["import_clip", "detect_clip_analysis"]);
   });
 
   it("an import that did not land announces nothing", async () => {

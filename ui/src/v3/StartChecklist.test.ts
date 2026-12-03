@@ -19,6 +19,7 @@ import { useV3 } from "./shellState";
 import { StartChecklist } from "./StartChecklist";
 import { RecordingSetup, __resetLaunchForTests } from "./RecordingSetup";
 import { PROGRESS_KEY, __resetStartMemoryForTests, useStartMemory } from "./startMemory";
+import { __resetBeatSuggestForTests, __setBeatListenForTests, offerToBeatStep } from "./beatSuggestStore";
 import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests } from "./speakerGuard";
 import { toggleHearTrack } from "./Arrangement";
 
@@ -331,6 +332,8 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
 
   async function boot(opts: EngineOpts = {}) {
     engine = makeEngine(opts);
+    // The listening read goes straight over the bridge in the app; here, to the fake engine.
+    __setBeatListenForTests((command, args) => engine.exec(command, args ?? {}));
     useStore.setState({
       snapshot: engine.snapshot(),
       exec: engine.exec as unknown as typeof initialStore.exec,
@@ -364,6 +367,7 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     vi.mocked(pickFiles).mockReset().mockResolvedValue({ ok: false, files: [] });
     window.localStorage.removeItem(PROGRESS_KEY);
     __resetStartMemoryForTests();
+    __resetBeatSuggestForTests();
     __resetLaunchForTests();
     __resetSpeakerGuardForTests();
     useSettings.getState().reset();
@@ -564,6 +568,31 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     expect(commands(from)).not.toContain("set_tempo");
     expect(argsOf("set_key", from)).toEqual([{ tonic: "F", mode: "minor" }]);
     expect(stateOf("beat")).toBe("done");
+  });
+
+  it("Beat: with the step open, the sample browser's Import and a dragged row are the beat too", async () => {
+    await boot();
+    expect(must("v3-checklist").dataset.current).toBe("beat");
+    const from = engine.calls.length;
+    let taken = false;
+    await act(async () => { taken = await offerToBeatStep("/samples/dark loop.wav", "dark loop.wav"); });
+    await settle();
+    expect(taken).toBe(true);
+    // On the Beat track at bar 1, whatever was selected, and listened to once: the inline form.
+    expect(argsOf("import_clip", from)).toEqual([{ file: "/samples/dark loop.wav", trackId: song().beat.id, startSeconds: 0 }]);
+    expect(song().beat.clips).toHaveLength(1);
+    expect(argsOf("detect_clip_analysis", from)).toEqual([{ clipId: song().beat.clips[0]!.id }]);
+    expect(must("v3-check-tempo-line").textContent).toBe("Suggested: 88 BPM, F minor.");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM, F minor");
+    // Use settles the step, so the checklist never keeps asking for a beat that is in the song.
+    await click("v3-check-bpm-confirm");
+    expect(useStartMemory.getState().progress.beat).toBe("done");
+    expect(engine.state.tempo).toBe(88);
+    // The step is closed now: the next file is nobody's beat, it is an ordinary import.
+    expect(must("v3-checklist").dataset.current).not.toBe("beat");
+    await act(async () => { taken = await offerToBeatStep("/samples/other.wav", "other.wav"); });
+    expect(taken).toBe(false);
+    expect(song().beat.clips).toHaveLength(1);
   });
 
   it("Beat: a second beat replaces the first instead of stacking on it", async () => {

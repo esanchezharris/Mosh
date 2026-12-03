@@ -1,7 +1,8 @@
 import { create } from "zustand";
+import { executeCommand } from "../bridge";
 import { useStore } from "../store";
 import type { CommandResult, Snapshot } from "../types";
-import { formatBpm } from "./beatImport";
+import { formatBpm, type Exec } from "./beatImport";
 import {
   acceptSuggestion, analyseBeat, isFirstBeat, proposeBeat, type BeatProposal, type FirstBeatInput,
 } from "./beatSuggest";
@@ -17,11 +18,15 @@ import { useStartMemory } from "./startMemory";
 // landed: a file dropped from the desktop (v3/fileDrop.ts routeFileDrop: lane, header or
 // empty space; of several files, the first), a row dragged out of the sample browser
 // (routeSampleDrop), and the browser's Import button / "Choose files…"
-// (ui/SampleBrowser.tsx). The checklist's open Beat step takes the drop for itself
-// (hooks/useFileDrop's intercept) and shows the same form inline, so it never gets here.
+// (ui/SampleBrowser.tsx). While the checklist's Beat step is open the first beat is the
+// checklist's, whichever way it comes in, and nothing is raised here: a desktop drop is
+// taken by hooks/useFileDrop's intercept, and the browser's Import and a dragged browser
+// row are offered to the Beat step first (offerToBeatStep below). It shows the same form
+// inline.
 //
-// React-free. Listening is detect_clip_analysis (a read). Keep, the scrim and Esc run no
-// command at all. Accept is acceptSuggestion (beatSuggest.ts): one undo step.
+// React-free. Listening is detect_clip_analysis (a read, sent straight over the bridge so
+// it leaves the app's error bar alone). Keep, the scrim and Esc run no command at all.
+// Accept is acceptSuggestion (beatSuggest.ts): one undo step.
 
 export interface AudioImported {
   /** The new clip (the import's own answer). */
@@ -66,7 +71,53 @@ export function mountBeatSuggestHost(): () => void {
   };
 }
 
+// ── listening ────────────────────────────────────────────────────────────────────────────
+
+const overBridge: Exec = (command, args) => executeCommand<CommandResult>({ command, args: args ?? {} });
+let listen: Exec = overBridge;
+
+/** detect_clip_analysis for the pop-up and for the checklist's Beat step. A read, so it
+ *  does not go through the store's exec: that one writes every refusal to the app's error
+ *  bar and clears the bar on every success, and a read that answers 0.2 s after a drop
+ *  would wipe the drop's own notes ("cover.png isn't an audio file") before anyone could
+ *  read them. What it hears, or why it could not, is shown where it was asked for. */
+export const listenToBeat: Exec = (command, args) => listen(command, args);
+
+/** Test hook: route the read through a fake engine (null puts the bridge back). */
+export function __setBeatListenForTests(fn: Exec | null): void {
+  listen = fn ?? overBridge;
+}
+
+// ── the checklist's open Beat step ───────────────────────────────────────────────────────
+
+/** Takes a file by path as the song's beat (the checklist's addBeat). */
+export type BeatIntake = (file: string, fileName: string) => void | Promise<void>;
+let beatIntake: BeatIntake | null = null;
+
+/** Called by the checklist while its Beat step is open; returns the undo. */
+export function setBeatIntake(intake: BeatIntake): () => void {
+  beatIntake = intake;
+  return () => { if (beatIntake === intake) beatIntake = null; };
+}
+
+/** The sample browser's Import and a dragged browser row ask here first. With the Beat
+ *  step open the file is the beat: it goes on the Beat track and the step proposes its
+ *  tempo and key inline, exactly as for a file dropped from the desktop. True when taken. */
+export async function offerToBeatStep(file: string, fileName: string): Promise<boolean> {
+  const intake = beatIntake;
+  if (!intake) return false;
+  try { await intake(file, fileName); } catch { /* the Beat step says what went wrong */ }
+  return true;
+}
+
+// ── the prompt ───────────────────────────────────────────────────────────────────────────
+
 let nextToken = 1;
+// The beat this song's one suggestion was raised for. While that clip is still in the song
+// no later import asks again; once it is gone (the import undone, the clip deleted) the
+// next first beat may. Not saved with the project: after a relaunch a song that already
+// has a beat is covered by isFirstBeat's own rule.
+let askedFor: { epoch: number; clipId: string } | null = null;
 const current = () => useBeatSuggest.getState().prompt;
 const patchPrompt = (token: number, patch: Partial<BeatPrompt>) => {
   const prompt = current();
@@ -108,11 +159,17 @@ function handKept(p: Pick<BeatPrompt, "clipId" | "fileName" | "proposal" | "form
 /** An import landed. Raises the suggestion when it is the song's first beat (isFirstBeat),
  *  listens to it, and fills the form with what was heard. Never throws. */
 export async function notifyAudioImported(imported: AudioImported): Promise<void> {
-  if (hosts === 0 || !imported.clipId) return;
+  // The checklist's open Beat step owns the first beat (it has its own inline form).
+  if (hosts === 0 || !imported.clipId || beatIntake !== null) return;
   const store = useStore.getState();
-  const beatTrackId = resolveIds(imported.before as Snapshot | null | undefined, useStartMemory.getState().ids).backingTrackId;
+  const ids = resolveIds(imported.before as Snapshot | null | undefined, useStartMemory.getState().ids);
+  const landedClip = store.snapshot?.tracks.flatMap((t) => t.clips).find((c) => c.id === imported.clipId);
   const first = isFirstBeat({
-    before: imported.before, landedTrackId: imported.trackId, beatTrackId,
+    before: imported.before, landedTrackId: imported.trackId, beatTrackId: ids.backingTrackId,
+    landedSeconds: landedClip?.length,
+    vocalTrackIds: [ids.leadTrackId, ids.takesTrackId],
+    asked: askedFor !== null && askedFor.epoch === store.projectEpoch
+      && clipExists(imported.before as Snapshot | null | undefined, askedFor.clipId),
     promptOpen: current() !== null,
     recording: store.transport.recording || !!store.snapshot?.transport?.recording,
   });
@@ -121,11 +178,12 @@ export async function notifyAudioImported(imported: AudioImported): Promise<void
   const token = nextToken++;
   const epoch = store.projectEpoch;
   const { clipId, fileName } = imported;
+  askedFor = { epoch, clipId };
   useBeatSuggest.setState({
     prompt: { token, epoch, clipId, fileName, phase: "listening", proposal: null, form: EMPTY_FORM, error: null, busy: false },
   });
 
-  const heard = await analyseBeat((command, args) => useStore.getState().exec(command, args ?? {}), clipId);
+  const heard = await analyseBeat(listenToBeat, clipId);
   const now = useStore.getState();
   // The project changed, or the import was undone, while the beat was being listened to.
   if (now.projectEpoch !== epoch || !clipExists(now.snapshot, clipId)) { closePrompt(token); return; }
@@ -162,11 +220,16 @@ export function closeStaleBeatSuggest(snapshot: Snapshot | null | undefined, pro
   if (projectEpoch !== prompt.epoch || !clipExists(snapshot, prompt.clipId)) useBeatSuggest.setState({ prompt: null });
 }
 
-/** One edit, the engine's own result; the snapshot is fresh before the next step reads it. */
+/** One edit, the engine's own result; the snapshot is fresh before the next step reads it.
+ *  A refusal is shown in the pop-up, so it is taken back out of the app's error bar (the
+ *  store's exec puts every refusal there): otherwise "Keep current", which runs nothing,
+ *  would leave the bar showing an error for a change that was declined. */
 async function run(command: string, args: Record<string, unknown> = {}): Promise<CommandResult | null> {
   try {
+    const barBefore = useStore.getState().lastError;
     const result = await useStore.getState().exec(command, args);
     if (result.ok) await useStore.getState().refresh();
+    else if (useStore.getState().lastError === (result.error ?? `${command} failed`)) useStore.getState().setLastError(barBefore);
     return result;
   } catch {
     return null;
@@ -207,5 +270,8 @@ export async function acceptBeatSuggest(): Promise<void> {
 export function __resetBeatSuggestForTests(): void {
   hosts = 0;
   nextToken = 1;
+  askedFor = null;
+  beatIntake = null;
+  listen = overBridge;
   useBeatSuggest.setState({ prompt: null });
 }

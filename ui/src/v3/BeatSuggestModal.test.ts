@@ -7,14 +7,16 @@ import { useStore } from "../store";
 import type { CommandResult, Snapshot } from "../types";
 import { BeatSuggestModal } from "./BeatSuggestModal";
 import {
-  __resetBeatSuggestForTests, acceptBeatSuggest, closeStaleBeatSuggest, editBeatSuggest, keepBeatSuggest,
-  mountBeatSuggestHost, notifyAudioImported, useBeatSuggest,
+  __resetBeatSuggestForTests, __setBeatListenForTests, acceptBeatSuggest, closeStaleBeatSuggest, editBeatSuggest, keepBeatSuggest,
+  mountBeatSuggestHost, notifyAudioImported, offerToBeatStep, setBeatIntake, useBeatSuggest,
 } from "./beatSuggestStore";
 import { __resetStartMemoryForTests, useStartMemory } from "./startMemory";
 
 // The first-beat pop-up against the in-memory mock engine (real batches, real undo): when
 // an import raises it, what it runs, and what it hands to the checklist. Every command the
-// app sends goes through the logged exec below.
+// app sends goes through the logged engine below: edits by way of the store's exec, which
+// (like the real one) writes a refusal to the app's error bar and clears the bar on a
+// success; the listening read straight to the engine, as it goes straight over the bridge.
 
 type Call = { command: string; args: Record<string, unknown> };
 const BEAT = "/mock/beats/night-drive.wav";   // 88 BPM, F minor; neither is in the name
@@ -22,6 +24,8 @@ const BEAT = "/mock/beats/night-drive.wav";   // 88 BPM, F minor; neither is in 
 let calls: Call[];
 let refuse: ((call: Call) => string | null) | null;
 let hold: { command: string; gate: Promise<void> } | null;
+/** The commands that went through the store's exec (the ones that touch the error bar). */
+let viaStoreExec: string[];
 const commands = () => calls.map((c) => c.command);
 const mutations = () => commands().filter((c) => c !== "detect_clip_analysis");
 
@@ -66,13 +70,21 @@ beforeEach(async () => {
   calls = [];
   refuse = null;
   hold = null;
+  const engine = async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
+    const call = { command, args };
+    calls.push(call);
+    if (hold?.command === command) await hold.gate;
+    const refused = refuse?.(call);
+    return refused ? { ok: false, command, error: refused } : mockExecute<CommandResult>({ command, args });
+  };
+  viaStoreExec = [];
+  __setBeatListenForTests(engine);
   useStore.setState({
     exec: (async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
-      const call = { command, args };
-      calls.push(call);
-      if (hold?.command === command) await hold.gate;
-      const refused = refuse?.(call);
-      return refused ? { ok: false, command, error: refused } : mockExecute<CommandResult>({ command, args });
+      viaStoreExec.push(command);
+      const result = await engine(command, args);
+      useStore.setState({ lastError: result.ok ? null : (result.error ?? `${command} failed`) });   // as store.exec does
+      return result;
     }) as never,
     refresh: sync as never,
     projectEpoch: 7,
@@ -139,6 +151,114 @@ describe("notifyAudioImported: which import raises the suggestion", () => {
     const beat = await importFile(BEAT, { trackId: named("Beat").id });
     await beat.done;
     expect(prompt()).toMatchObject({ phase: "ready", clipId: beat.clipId });
+  });
+
+  it("a song is asked once: a beat on a new track, then another on the still-empty Beat track", async () => {
+    mountBeatSuggestHost();
+    const first = await importFile(BEAT, { newTrack: true });
+    await first.done;
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: first.clipId });
+    await acceptBeatSuggest();
+    expect(prompt()).toBeNull();
+    expect(snap().session.tempo).toBe(88);
+    expect(named("Beat").clips).toHaveLength(0);
+    calls = [];
+    await (await importFile("/Users/you/loop 140bpm Gmin.wav", { trackId: named("Beat").id })).done;
+    expect(prompt()).toBeNull();
+    expect(commands()).toEqual(["import_clip"]);     // not listened to, nothing offered
+    expect(snap().session.tempo).toBe(88);
+  });
+
+  it("the beat that was asked about is undone: the next first beat asks again", async () => {
+    mountBeatSuggestHost();
+    const first = await importFile(BEAT, { newTrack: true });
+    await first.done;
+    keepBeatSuggest();
+    await mockExecute({ command: "undo", args: {} });   // the wrong file: take it back out
+    await sync();
+    const second = await importFile(BEAT, { trackId: named("Beat").id });
+    await second.done;
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: second.clipId });
+  });
+
+  it("a take recorded first does not make the beat a later one, on a track of its own", async () => {
+    mountBeatSuggestHost();
+    // A scratch take on the Takes lane (a wave clip there), not announced: it was recorded.
+    const takes = snap().tracks.find((t) => t.name.includes("Takes"))!;
+    await importFile("/Users/you/take 1.wav", { trackId: takes.id }, false);
+    expect(snap().tracks.find((t) => t.id === takes.id)!.clips).toHaveLength(1);
+    const beat = await importFile(BEAT, { newTrack: true });
+    await beat.done;
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: beat.clipId, form: { bpmText: "88" } });
+  });
+
+  it("a one-shot raises nothing and does not use up the song's suggestion", async () => {
+    mountBeatSuggestHost();
+    // A kick, 0.4 s long (the mock imports everything at 4 s, so shorten it as the engine would report it).
+    const before = snap();
+    const result = await useStore.getState().exec("import_clip", { file: "/Users/you/kick.wav", newTrack: true, startSeconds: 0 });
+    await sync();
+    const kick = result.data as { clipId: string; trackId: string };
+    useStore.setState({
+      snapshot: { ...snap(), tracks: snap().tracks.map((t) => ({ ...t, clips: t.clips.map((c) => (c.id === kick.clipId ? { ...c, length: 0.4 } : c)) })) },
+    });
+    const shortSong = snap();
+    await notifyAudioImported({ ...kick, fileName: "kick.wav", before });
+    expect(prompt()).toBeNull();
+    expect(commands()).toEqual(["import_clip"]);
+
+    // The beat, on a new track, with the kick already in the song.
+    const beatResult = await useStore.getState().exec("import_clip", { file: BEAT, newTrack: true, startSeconds: 0 });
+    const beat = beatResult.data as { clipId: string; trackId: string };
+    await sync();
+    await notifyAudioImported({ ...beat, fileName: "night-drive.wav", before: shortSong });
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: beat.clipId });
+  });
+
+  it("with the checklist's Beat step open nothing is raised: the step owns the first beat", async () => {
+    mountBeatSuggestHost();
+    const taken: string[] = [];
+    const close = setBeatIntake((file, fileName) => { taken.push(`${file} as ${fileName}`); });
+    // The browser's Import and a dragged row offer the file to the step first...
+    expect(await offerToBeatStep("/samples/dark loop.wav", "dark loop.wav")).toBe(true);
+    expect(taken).toEqual(["/samples/dark loop.wav as dark loop.wav"]);
+    // ...and an import that lands anyway (a second chosen file) is not asked about.
+    await (await importFile(BEAT, { newTrack: true })).done;
+    expect(prompt()).toBeNull();
+    expect(commands()).toEqual(["import_clip"]);
+    close();
+    // The step closed: nothing takes the file, and the first beat asks.
+    expect(await offerToBeatStep("/samples/dark loop.wav", "dark loop.wav")).toBe(false);
+    expect(taken).toHaveLength(1);
+    await mockExecute({ command: "undo", args: {} });
+    await sync();
+    const beat = await importFile(BEAT, { newTrack: true });
+    await beat.done;
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: beat.clipId });
+  });
+
+  it("listening leaves the app's error bar alone: the drop's own note is still there when the answer comes", async () => {
+    mountBeatSuggestHost();
+    const answer = gateOn("detect_clip_analysis");
+    const beat = await importFile(BEAT, { trackId: named("Beat").id });
+    // What routeFileDrop does right after starting the announcement.
+    useStore.getState().setLastError("cover.png isn't an audio file.");
+    answer();
+    await beat.done;
+    expect(prompt()).toMatchObject({ phase: "ready", form: { bpmText: "88" } });
+    expect(useStore.getState().lastError).toBe("cover.png isn't an audio file.");
+    expect(viaStoreExec).toEqual(["import_clip"]);              // the read did not go through the store's exec
+    expect(commands()).toEqual(["import_clip", "detect_clip_analysis"]);
+  });
+
+  it("a beat that could not be listened to says so in the pop-up only, not in the error bar", async () => {
+    mountBeatSuggestHost();
+    refuse = (c) => (c.command === "detect_clip_analysis" ? "cannot read the audio file" : null);
+    await (await importFile(BEAT, { trackId: named("Beat").id })).done;
+    expect(prompt()).toMatchObject({ phase: "ready", error: "cannot read the audio file" });
+    expect(useStore.getState().lastError).toBeNull();
+    keepBeatSuggest();
+    expect(useStore.getState().lastError).toBeNull();
   });
 
   it("never over an open suggestion, and never while a take is being recorded", async () => {
@@ -339,6 +459,30 @@ describe("Accept", () => {
     await acceptBeatSuggest();
     expect(prompt()).toBeNull();
     expect(snap().session.tempo).toBe(88);
+  });
+
+  it("a refusal shown in the pop-up does not stay in the app's error bar after Keep current", async () => {
+    mountBeatSuggestHost();
+    await (await importFile(BEAT, { trackId: named("Beat").id })).done;
+    // Refused at the first step, so no later success would clear the bar by itself.
+    refuse = (c) => (c.command === "batch_begin" ? "a render is running" : null);
+    await acceptBeatSuggest();
+    expect(prompt()).toMatchObject({ phase: "ready", busy: false, error: "a render is running" });
+    expect(useStore.getState().lastError).toBeNull();
+    keepBeatSuggest();
+    expect(prompt()).toBeNull();
+    expect(useStore.getState().lastError).toBeNull();
+
+    // Refused at the LAST step (set_key, after the batch landed): the same.
+    await mockExecute({ command: "new_project", args: { template: "vocal" } });
+    await sync();
+    refuse = null;
+    await (await importFile(BEAT, { trackId: named("Beat").id })).done;
+    expect(prompt()?.phase).toBe("ready");
+    refuse = (c) => (c.command === "set_key" ? "the key is locked by a peer" : null);
+    await acceptBeatSuggest();
+    expect(prompt()).toMatchObject({ error: "the key is locked by a peer" });
+    expect(useStore.getState().lastError).toBeNull();
   });
 
   it("does nothing while a take is being recorded, while listening, or with no tempo typed", async () => {

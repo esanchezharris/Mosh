@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { __resetMockForTests, mockExecute, mockSnapshot } from "../bridge.mock";
 import type { CommandResult, Snapshot, Track } from "../types";
 import {
-  BEAT_BATCH_NAME, KEY_SURE, KEY_SURE_MARGIN, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
+  BEAT_BATCH_NAME, KEY_SURE, KEY_SURE_MARGIN, MIN_BEAT_SECONDS, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
   keyFromName, keyLabelOf, keyOfChoice, proposeBeat, proposeKey, relativeKey, sessionVoiceKey, suggestionLine,
   tunedTrackHolding, tunerLanes,
   type AcceptIO, type BeatKey, type BeatProposal, type DetectedKey,
@@ -258,6 +258,44 @@ describe("isFirstBeat", () => {
     expect(isFirstBeat(first)).toBe(true);
     expect(isFirstBeat({ ...first, promptOpen: true })).toBe(false);
     expect(isFirstBeat({ ...first, recording: true })).toBe(false);
+  });
+
+  it("a song is asked once: after its suggestion, not even the empty Beat track asks again", () => {
+    // The first beat went on a track of its own; "Beat" is still empty.
+    const tracks = [...template(), t("N", "drill.wav", [wave])];
+    const onBeat = { before: { tracks }, landedTrackId: "B", beatTrackId: "B" };
+    expect(isFirstBeat(onBeat)).toBe(true);                       // the rule alone would ask again
+    expect(isFirstBeat({ ...onBeat, asked: true })).toBe(false);
+    expect(isFirstBeat({ before: { tracks: template() }, landedTrackId: "new-1", asked: true })).toBe(false);
+  });
+
+  it("a take on the vocal lanes is not a beat: the first beat still asks on a track of its own", () => {
+    const tracks = template();
+    tracks[2] = t("T", "Lead vocal · Takes", [wave]);
+    const dropped = { before: { tracks }, landedTrackId: "new-1", beatTrackId: "B" };
+    expect(isFirstBeat(dropped)).toBe(false);                                  // told nothing about the lanes
+    expect(isFirstBeat({ ...dropped, vocalTrackIds: ["L", "T"] })).toBe(true);
+    expect(isFirstBeat({ ...dropped, vocalTrackIds: ["L", null, undefined] })).toBe(false);   // the take is on T
+    // Audio on any other track is still a beat that came first.
+    tracks[3] = t("A", "Ad-libs", [wave]);
+    expect(isFirstBeat({ ...dropped, vocalTrackIds: ["L", "T"] })).toBe(false);
+  });
+
+  it("a one-shot is not a beat: it raises nothing, and it does not make the real beat a later one", () => {
+    const shot = { ...wave, id: "k", length: 0.4 } as Track["clips"][number];
+    const atTheLine = { ...wave, id: "b", length: MIN_BEAT_SECONDS } as Track["clips"][number];
+    const empty = { before: { tracks: template() }, landedTrackId: "new-1", beatTrackId: "B" };
+    expect(isFirstBeat({ ...empty, landedSeconds: 0.4 })).toBe(false);
+    expect(isFirstBeat({ ...empty, landedSeconds: MIN_BEAT_SECONDS - 0.01 })).toBe(false);
+    expect(isFirstBeat({ ...empty, landedSeconds: MIN_BEAT_SECONDS })).toBe(true);
+    expect(isFirstBeat({ ...empty, landedSeconds: null })).toBe(true);        // length unknown: ask
+    // Also on the empty Beat track.
+    expect(isFirstBeat({ before: { tracks: template() }, landedTrackId: "B", beatTrackId: "B", landedSeconds: 0.4 })).toBe(false);
+    // A kick dragged in first, then the beat on a new track.
+    const withShot = [...template(), t("N", "kick.wav", [shot])];
+    expect(isFirstBeat({ before: { tracks: withShot }, landedTrackId: "new-2", beatTrackId: "B", landedSeconds: 180 })).toBe(true);
+    const withLoop = [...template(), t("N", "loop.wav", [atTheLine])];
+    expect(isFirstBeat({ before: { tracks: withLoop }, landedTrackId: "new-2", beatTrackId: "B", landedSeconds: 180 })).toBe(false);
   });
 });
 
