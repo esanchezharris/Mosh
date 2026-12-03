@@ -1096,7 +1096,12 @@ private:
     juce::File           drumKitDir (const juce::String& kitId) const;
     // Preset library roots (P1 preset seam). Bundled mirrors drumKitsRoot's resolution
     // (env MOSH_PRESETS_DIR → app bundle Resources/presets → exe-sibling presets);
-    // user is ~/Library/Mosh/presets/<pluginKey>/ and wins on name collisions.
+    // user is <user root>/<pluginKey>/ and wins on name collisions (list_presets drops
+    // the bundled entry of the same plugin and file stem). The user root resolves:
+    // env MOSH_PRESETS_USER_DIR (absolute) → <session dir>/presets-user for every engine
+    // that is not the owner's GUI session → ~/Library/Mosh/presets. JUCE ignores $HOME,
+    // so without the middle rule a selftest or script would read (and, once presets can
+    // be saved, write) the owner's real library.
     juce::File           presetsBundledRoot() const;
     juce::File           presetsUserRoot() const;
     int                  trackPresetFaultPoint_ = 0;          // selftest only; see setTrackPresetHooksForSelfTest

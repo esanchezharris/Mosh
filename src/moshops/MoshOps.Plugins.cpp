@@ -2093,8 +2093,14 @@ juce::File MoshOps::presetsBundledRoot() const
     return bundled;   // best-effort; callers guard on isDirectory()
 }
 
+// See MoshOps.h. Only the owner's GUI session reaches the real ~/Library.
 juce::File MoshOps::presetsUserRoot() const
 {
+    const auto env = juce::SystemStats::getEnvironmentVariable ("MOSH_PRESETS_USER_DIR", {}).trim();
+    if (env.isNotEmpty() && juce::File::isAbsolutePath (env))
+        return juce::File (env);
+    if (! eng.isOwnerSession())
+        return eng.sessionDir().getChildFile ("presets-user");
     return juce::File::getSpecialLocation (juce::File::userHomeDirectory)
         .getChildFile ("Library/Mosh/presets");
 }
@@ -2169,10 +2175,12 @@ namespace
 juce::var MoshOps::cmdListPresets (const juce::var& args)
 {
     const auto filter = args.getProperty ("plugin", var()).toString().toLowerCase();
-    juce::Array<var> out;
-    auto scanRoot = [&] (const juce::File& root, const char* source)
+
+    struct Found { juce::String key, name; juce::File file; };
+    auto scanRoot = [&] (const juce::File& root)
     {
-        if (! root.isDirectory()) return;
+        std::vector<Found> found;
+        if (! root.isDirectory()) return found;
         for (const auto& pluginDir : root.findChildFiles (juce::File::findDirectories, false))
         {
             const auto key = pluginDir.getFileName().toLowerCase();
@@ -2181,17 +2189,57 @@ juce::var MoshOps::cmdListPresets (const juce::var& args)
             {
                 const auto ext = f.getFileExtension().toLowerCase();
                 if (ext != ".vital" && ext != ".json") continue;
-                auto* o = new DynamicObject();
-                o->setProperty ("plugin", key);
-                o->setProperty ("name", f.getFileNameWithoutExtension());
-                o->setProperty ("file", f.getFullPathName());
-                o->setProperty ("source", source);
-                out.add (var (o));
+                found.push_back ({ key, f.getFileNameWithoutExtension(), f });
             }
         }
+        return found;
     };
-    scanRoot (presetsBundledRoot(), "bundled");
-    scanRoot (presetsUserRoot(), "user");
+
+    // The user's file wins: a bundled entry of the same plugin and file stem is dropped.
+    // Order stays bundled, then user.
+    const auto user = scanRoot (presetsUserRoot());
+    juce::StringArray userKeys;
+    for (const auto& f : user)
+        userKeys.add (f.key + "/" + f.name);
+
+    juce::Array<var> out;
+    auto emit = [&] (const Found& f, const char* source)
+    {
+        auto* o = new DynamicObject();
+        o->setProperty ("plugin", f.key);
+        o->setProperty ("name", f.name);
+        o->setProperty ("file", f.file.getFullPathName());
+        o->setProperty ("source", source);
+        // A track-chain entry also says what it is and whether apply_track_preset would
+        // take it. A broken file stays listed (valid:false, error) so it can be removed.
+        if (f.key == trackpreset::kLibraryKey)
+        {
+            trackpreset::ParseResult parsed;
+            if (f.file.getSize() > 1024 * 1024)
+                parsed.error = "preset file too large";
+            else
+                parsed = trackpreset::parseTrackPresetText (f.file.loadFileAsString());
+            o->setProperty ("valid", parsed.ok);
+            if (parsed.ok)
+            {
+                o->setProperty ("id", parsed.preset.id);
+                o->setProperty ("title", parsed.preset.name);
+            }
+            else
+            {
+                o->setProperty ("error", parsed.error);
+            }
+            // The roles this preset is this Mac's default for: "lead" and/or "adlibs".
+            o->setProperty ("defaultFor", var (juce::Array<var>()));
+        }
+        out.add (var (o));
+    };
+    for (const auto& f : scanRoot (presetsBundledRoot()))
+        if (! userKeys.contains (f.key + "/" + f.name))
+            emit (f, "bundled");
+    for (const auto& f : user)
+        emit (f, "user");
+
     auto* data = new DynamicObject();
     data->setProperty ("presets", var (out));
     return okResult ("list_presets", var (data));

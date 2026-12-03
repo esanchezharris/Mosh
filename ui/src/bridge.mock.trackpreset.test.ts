@@ -29,9 +29,18 @@ describe("bridge.mock — apply_track_preset mirrors the engine", () => {
     expect(listed.ok).toBe(true);
     const presets = (listed.data as { presets: { plugin: string; name: string; file: string }[] }).presets;
     expect(presets).toEqual([
-      { plugin: "track-chain", name: "mosh-clean-lead-v0", file: FILE, source: "bundled" },
-      { plugin: "track-chain", name: "mosh-tuned-lead-v0", file: "/presets/track-chain/mosh-tuned-lead-v0.json", source: "bundled" },
+      { plugin: "track-chain", name: "mosh-clean-lead-v0", file: FILE, source: "bundled",
+        valid: true, id: "mosh.clean-lead", title: "Mosh Clean Lead v0", defaultFor: [] },
+      { plugin: "track-chain", name: "mosh-tuned-lead-v0", file: "/presets/track-chain/mosh-tuned-lead-v0.json", source: "bundled",
+        valid: true, id: "mosh.tuned-lead", title: "Mosh Tuned Lead v0", defaultFor: [] },
     ]);
+    // an instrument patch entry keeps its four fields: the extras are track-chain only
+    const all = (await run("list_presets")).data as { presets: Record<string, unknown>[] };
+    const patch = all.presets.find((p) => p.plugin === "4osc")!;
+    expect(Object.keys(patch).sort()).toEqual(["file", "name", "plugin", "source"]);
+    // bundled first, then the user's
+    const sources = all.presets.map((p) => p.source);
+    expect(sources.indexOf("user")).toBeGreaterThan(sources.lastIndexOf("bundled"));
     // …and the instrument pickers, which filter by their own key, never see it
     const fosc = (await run("list_presets", { plugin: "4osc" })).data as { presets: { plugin: string }[] };
     expect(fosc.presets.every((p) => p.plugin === "4osc")).toBe(true);

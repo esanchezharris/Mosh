@@ -304,7 +304,8 @@ describe("the Start page's commands (default seed)", () => {
 
   it("lists both bundled track-chain presets", async () => {
     const listed = (await run("list_presets", { plugin: "track-chain" })).data as { presets: { name: string; file: string; plugin: string; source: string }[] };
-    expect(listed.presets).toEqual([
+    // the four fields every entry has; the track-chain extras are pinned in bridge.mock.trackpreset.test.ts
+    expect(listed.presets.map(({ plugin, name, file, source }) => ({ plugin, name, file, source }))).toEqual([
       { plugin: "track-chain", name: "mosh-clean-lead-v0", file: CLEAN, source: "bundled" },
       { plugin: "track-chain", name: "mosh-tuned-lead-v0", file: TUNED, source: "bundled" },
     ]);

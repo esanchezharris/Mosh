@@ -6264,10 +6264,22 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         { plugin: "vital", name: "user-patch", file: "/presets/vital/user-patch.vital", source: "user" },
         // the bundled track-chain presets (resources/presets/track-chain/*.json) — applied
         // with apply_track_preset, never load_preset
-        ...MOCK_TRACK_PRESETS.map((p) => ({ plugin: "track-chain", name: p.fileName, file: p.file, source: "bundled" })),
+        // A track-chain entry also carries the preset's id and title, whether it parses
+        // (valid; error when not) and the roles it is this Mac's default for.
+        ...MOCK_TRACK_PRESETS.map((p) => ({
+          plugin: "track-chain", name: p.fileName, file: p.file, source: "bundled",
+          valid: true, id: p.id, title: p.name, defaultFor: [] as string[],
+        })),
+      ];
+      // Mirrors native: bundled first, then user, and a user file drops the bundled entry
+      // of the same plugin and file stem.
+      const userKeys = new Set(lib.filter((p) => p.source === "user").map((p) => `${p.plugin}/${p.name}`));
+      const deduped = [
+        ...lib.filter((p) => p.source === "bundled" && !userKeys.has(`${p.plugin}/${p.name}`)),
+        ...lib.filter((p) => p.source === "user"),
       ];
       const filter = str(args.plugin, "").toLowerCase();
-      return ok(command, { presets: filter ? lib.filter((p) => p.plugin === filter) : lib });
+      return ok(command, { presets: filter ? deduped.filter((p) => p.plugin === filter) : deduped });
     }
     // W2.2 (produce lane) — mirrors native cmdListPalette's CONTRACT: a fixed 12-item
     // fixture standing in for a measured palette-v2 manifest scan. Only the two bass
