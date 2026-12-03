@@ -510,6 +510,11 @@ private:
     // A track-chain preset ("Mosh Clean Lead v0"): an ordered group of built-in effects
     // applied to ONE explicitly named audio track as ONE undo step. UI-only by design.
     juce::var cmdApplyTrackPreset (const juce::var& args);
+    // The user's own track-chain presets: write the track's visible effect chain to the
+    // user library, and remove a file from it. File I/O only: no Edit state, no
+    // transaction, undoable:false. UI-only.
+    juce::var cmdSaveTrackPreset   (const juce::var& args);
+    juce::var cmdDeleteTrackPreset (const juce::var& args);
     juce::var cmdAssignSample   (const juce::var& args);
     juce::var cmdSetDrumLane    (const juce::var& args);
     // Drum-rack pads: per-pad mixer/identity/choke, and the inverse of assign_sample.

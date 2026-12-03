@@ -2710,6 +2710,302 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
     return okResult (cmd, resultFor (true, replacing));
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// The user's own track-chain presets — save_track_preset {trackId, name, overwrite?}
+// and delete_track_preset {file}.
+//
+// SAVE writes the track's visible effect chain as a schema-2 preset file in the user
+// library (<presetsUserRoot>/track-chain/user.<slug>.json). It is file I/O only: nothing
+// in the Edit is read through the UndoManager or written at all, no plugin is re-tagged,
+// no transaction is opened, and the log line is undoable:false. It is allowed while
+// recording for the same reason.
+//
+// What is saved is what the DSP reads right now (TrackPresetEngine.h::captureStage), and
+// a file is written only after it has been PROVED: the text is put back through
+// parseTrackPreset, and every parsed stage through stageMismatch against the live plugin
+// it came from. A chain that cannot be held exactly is refused with a sentence the
+// producer can act on, and nothing is written:
+//   • no effects, or more than a preset holds;
+//   • a third-party plugin, a RAVE insert, or a Mosh effect the table does not have;
+//   • a parameter with automation (there is no single value to save);
+//   • a compressor at its maximum ratio (infinity to 1 is not a number a file holds).
+// A name whose slug is already taken is refused with data {exists:true, existingTitle,
+// file} so the UI can offer Replace; `overwrite:true` replaces it and raises `revision`.
+//
+// DELETE removes one file from the user library and nothing else: the path must be a
+// plain .json directly inside <presetsUserRoot>/track-chain, a bundled preset is refused
+// by name, and a symbolic link is refused rather than followed. Permanent. Any role in
+// <presetsUserRoot>/defaults.json that names the deleted file is cleared.
+//
+// UI-only, like apply_track_preset: not in the agent catalog and not transaction-safe.
+namespace
+{
+    constexpr const char* kCantSave = "Can't save: ";
+
+    /** The plugins a producer sees in the track's rack, in order: everything except the
+        mixer elements the snapshot hides (meter, mute gate, fader) and the sends. */
+    juce::Array<te::Plugin*> visibleChain (te::AudioTrack& track)
+    {
+        juce::Array<te::Plugin*> chain;
+        for (auto* p : track.pluginList.getPlugins())
+        {
+            if (p == nullptr
+                || dynamic_cast<te::VolumeAndPanPlugin*> (p) != nullptr
+                || dynamic_cast<te::LevelMeterPlugin*> (p) != nullptr
+                || dynamic_cast<TrackMutePlugin*> (p) != nullptr
+                || dynamic_cast<te::AuxSendPlugin*> (p) != nullptr
+                || dynamic_cast<te::AuxReturnPlugin*> (p) != nullptr)
+                continue;
+            chain.add (p);
+        }
+        return chain;
+    }
+
+    /** Replace `target` with `text` in one rename, so a reader never sees half a file. */
+    bool writeTextAtomically (const juce::File& target, const juce::String& text)
+    {
+        if (! target.getParentDirectory().createDirectory().wasOk())
+            return false;
+        juce::TemporaryFile temp (target);
+        return temp.getFile().replaceWithText (text) && temp.overwriteTargetFileWithTemporary();
+    }
+
+    /** Drop every role in <userRoot>/defaults.json whose track-chain default is `stem`.
+        Returns the roles cleared. A missing or unreadable defaults file is left alone. */
+    juce::StringArray clearTrackChainDefaultsNaming (const juce::File& userRoot, const juce::String& stem)
+    {
+        juce::StringArray cleared;
+        const auto file = userRoot.getChildFile ("defaults.json");
+        if (! file.existsAsFile() || file.getSize() > 1024 * 1024)
+            return cleared;
+        juce::var doc;
+        if (juce::JSON::parse (file.loadFileAsString(), doc).failed())
+            return cleared;
+        auto* roles = doc.getProperty ("trackChain", var()).getDynamicObject();
+        if (roles == nullptr)
+            return cleared;
+        for (const auto& role : roles->getProperties())
+            if (role.value.isString() && role.value.toString() == stem)
+                cleared.add (role.name.toString());
+        if (cleared.isEmpty())
+            return cleared;
+        for (const auto& role : cleared)
+            roles->removeProperty (juce::Identifier (role));
+        if (! writeTextAtomically (file, juce::JSON::toString (doc)))
+            cleared.clear();
+        return cleared;
+    }
+}
+
+juce::var MoshOps::cmdSaveTrackPreset (const juce::var& args)
+{
+    using namespace trackpreset;
+    static const juce::String cmd ("save_track_preset");
+
+    // ── preflight: the track ─────────────────────────────────────────────────────────
+    const auto trackId = args.getProperty ("trackId", var()).toString();
+    if (trackId.isEmpty())
+        return errResult (cmd, "trackId is required -- a preset is saved from one named track");
+    auto* track = findTrack (trackId);
+    if (track == nullptr)
+        return errResult (cmd, "no track: " + trackId);
+    const auto trackType = track->state.getProperty (ids::trackType, "audio").toString();
+    if (trackType != "audio")
+        return errResult (cmd, "a preset is saved from an audio track; this is a " + trackType + " track");
+    if (trackHasInstrument (*track))
+        return errResult (cmd, "this track hosts an instrument; a preset is saved from an audio track");
+    if (firstAuxReturnOn (*track) != nullptr)
+        return errResult (cmd, "this is a return track; save the preset from the vocal track that feeds it");
+
+    // ── preflight: the name ──────────────────────────────────────────────────────────
+    const auto nameArg = args.getProperty ("name", var());
+    const auto name = nameArg.isString() ? nameArg.toString().trim() : juce::String();
+    if (name.isEmpty())
+        return errResult (cmd, "give the preset a name");
+    if (name.length() > 64)
+        return errResult (cmd, "a preset name is at most 64 characters");
+    const auto slug = slugForName (name);
+    if (slug.isEmpty())
+        return errResult (cmd, "give the preset a name");
+    const juce::String id = "user." + slug;
+    const bool overwrite = (bool) args.getProperty ("overwrite", false);
+
+    // ── preflight: the chain ─────────────────────────────────────────────────────────
+    const auto chain = visibleChain (*track);
+    if (chain.isEmpty())
+        return errResult (cmd, juce::String (kCantSave) + "this track has no effects yet.");
+    if (chain.size() > kMaxStages)
+        return errResult (cmd, juce::String (kCantSave) + "this track has " + juce::String (chain.size())
+                               + " effects and a preset holds at most " + juce::String (kMaxStages) + ".");
+
+    TrackPreset preset;
+    preset.schema = kSchema;
+    preset.id = id;
+    preset.name = name;
+    preset.targetTrackType = "audio";
+
+    for (auto* p : chain)
+    {
+        const auto shown = effectiveBuiltinName (*p);
+        if (dynamic_cast<te::ExternalPlugin*> (p) != nullptr)
+            return errResult (cmd, juce::String (kCantSave) + shown + " is a third-party plugin. "
+                                   "Presets hold Mosh's built-in effects only.");
+        // Mosh OTT's parameter set is about to change; a file pinned to today's would
+        // stop loading the day it does. Its row arrives with the new OTT.
+        if (p->getPluginType() == "moshOTT")
+            return errResult (cmd, juce::String (kCantSave) + shown + " can't be saved in a preset yet. "
+                                   "Take it off the track, save, and add it back.");
+        const auto* processor = findProcessor (p->getPluginType(), kSchema);
+        if (processor == nullptr)
+            return errResult (cmd, juce::String (kCantSave) + shown + " can't be saved in a preset. "
+                                   "Presets hold Mosh's built-in effects only.");
+
+        auto captured = captureStage (*p, *processor);
+        switch (captured.refusal)
+        {
+            case Capture::Refusal::none:
+                break;
+            case Capture::Refusal::automated:
+                return errResult (cmd, juce::String (kCantSave) + captured.what + " on " + shown + " is automated");
+            case Capture::Refusal::notFinite:
+                if (captured.param != nullptr && captured.param->encoding == Encoding::ratioToSlope)
+                    return errResult (cmd, juce::String (kCantSave) + "the " + shown + "'s ratio is at its maximum "
+                                           "(infinity to 1), which a preset can't hold. Turn the ratio down a little and save again.");
+                return errResult (cmd, juce::String (kCantSave) + captured.what + " on " + shown + " has no value a preset can hold");
+            case Capture::Refusal::missingParameter:
+            case Capture::Refusal::unreadableState:
+                return errResult (cmd, juce::String (kCantSave) + shown + " did not report its '" + captured.what + "' setting");
+        }
+        preset.stages.push_back (std::move (captured.stage));
+    }
+
+    // ── preflight: the file ──────────────────────────────────────────────────────────
+    const auto dir = presetsUserRoot().getChildFile (kLibraryKey);
+    const auto file = dir.getChildFile (id + ".json");
+    const bool existed = file.exists() || file.isSymbolicLink();
+    int revision = 0;
+    if (existed)
+    {
+        if (file.isSymbolicLink() || ! file.existsAsFile())
+            return errResult (cmd, juce::String (kCantSave) + file.getFileName() + " in your preset folder is not a plain file");
+        ParseResult old;
+        if (file.getSize() <= 1024 * 1024)
+            old = parseTrackPresetText (file.loadFileAsString());
+        if (! overwrite)
+        {
+            const auto existingTitle = old.ok ? old.preset.name : file.getFileNameWithoutExtension();
+            auto refused = errResult (cmd, "preset exists: " + existingTitle);
+            auto* data = new DynamicObject();
+            data->setProperty ("exists", true);
+            data->setProperty ("existingTitle", existingTitle);
+            data->setProperty ("id", id);
+            data->setProperty ("file", file.getFullPathName());
+            refused.getDynamicObject()->setProperty ("data", var (data));
+            return refused;
+        }
+        if (old.ok)
+            revision = juce::jmin (old.preset.revision + 1, 1000000);
+    }
+    preset.revision = revision;
+
+    {
+        auto* provenance = new DynamicObject();
+        provenance->setProperty ("source", "user");
+        provenance->setProperty ("savedAt", juce::Time::getCurrentTime().toISO8601 (true));
+       #if defined (MOSH_VERSION_STRING)
+        provenance->setProperty ("appVersion", juce::String (MOSH_VERSION_STRING));
+       #else
+        provenance->setProperty ("appVersion", "unknown");
+       #endif
+        provenance->setProperty ("fromTrack", track->getName());
+        preset.provenance = var (provenance);
+        auto* validation = new DynamicObject();
+        validation->setProperty ("listening", "not reviewed");
+        preset.validation = var (validation);
+    }
+
+    // ── proof: the text reads back as this chain ─────────────────────────────────────
+    const auto text = trackPresetToText (preset);
+    const auto proved = parseTrackPresetText (text);
+    if (! proved.ok)
+        return errResult (cmd, juce::String (kCantSave) + proved.error);
+    if ((int) proved.preset.stages.size() != chain.size())
+        return errResult (cmd, juce::String (kCantSave) + "the preset did not read back as written");
+    for (int i = 0; i < chain.size(); ++i)
+        if (auto why = stageMismatch (*chain[i], proved.preset.stages[(size_t) i]); why.isNotEmpty())
+            return errResult (cmd, juce::String (kCantSave) + effectiveBuiltinName (*chain[i])
+                                   + " did not read back as written: " + why);
+
+    // ── write ────────────────────────────────────────────────────────────────────────
+    if (! writeTextAtomically (file, text))
+        return errResult (cmd, "could not write the preset file: " + file.getFullPathName());
+
+    juce::Array<var> stages;
+    for (const auto& stage : proved.preset.stages)
+    {
+        auto* so = new DynamicObject();
+        so->setProperty ("processor", juce::String (stage.processor->type));
+        so->setProperty ("bypassed", stage.bypassed);
+        stages.add (var (so));
+    }
+    auto* data = new DynamicObject();
+    data->setProperty ("id", id);
+    data->setProperty ("name", name);
+    data->setProperty ("file", file.getFullPathName());
+    data->setProperty ("revision", revision);
+    data->setProperty ("overwritten", existed);
+    data->setProperty ("stages", stages);
+    logLine (cmd, args, true, {}, false);
+    return okResult (cmd, var (data));
+}
+
+juce::var MoshOps::cmdDeleteTrackPreset (const juce::var& args)
+{
+    using namespace trackpreset;
+    static const juce::String cmd ("delete_track_preset");
+
+    const auto fileArg = args.getProperty ("file", var()).toString();
+    if (fileArg.isEmpty() || ! juce::File::isAbsolutePath (fileArg))
+        return errResult (cmd, "file is required -- the preset's path from list_presets");
+    const juce::File file (fileArg);
+
+    // Bundled first, so the refusal says why rather than "not in your library".
+    const auto bundledRoot = presetsBundledRoot();
+    if (file == bundledRoot || file.isAChildOf (bundledRoot))
+        return errResult (cmd, "Built-in presets can't be deleted.");
+
+    // Exactly <user root>/track-chain/<name>.json: compared as paths, never resolved, so
+    // nothing reached through a link or a deeper folder qualifies.
+    const auto userRoot = presetsUserRoot();
+    if (file.getParentDirectory() != userRoot.getChildFile (kLibraryKey)
+        || file.getFileExtension().toLowerCase() != ".json")
+        return errResult (cmd, "not a preset in your library: " + fileArg);
+    if (file.isSymbolicLink() || file.getParentDirectory().isSymbolicLink())
+        return errResult (cmd, "this preset is a link to a file somewhere else; remove it in Finder instead");
+    if (! file.existsAsFile())
+        return errResult (cmd, "preset file not found: " + fileArg);
+
+    // The title, for the result. A broken file is still deletable; it goes by its file name.
+    juce::String title = file.getFileNameWithoutExtension();
+    if (file.getSize() <= 1024 * 1024)
+        if (const auto parsed = parseTrackPresetText (file.loadFileAsString()); parsed.ok)
+            title = parsed.preset.name;
+
+    if (! file.deleteFile())
+        return errResult (cmd, "could not delete the preset file: " + fileArg);
+
+    juce::Array<var> cleared;
+    for (const auto& role : clearTrackChainDefaultsNaming (userRoot, file.getFileNameWithoutExtension()))
+        cleared.add (role);
+
+    auto* data = new DynamicObject();
+    data->setProperty ("file", file.getFullPathName());
+    data->setProperty ("name", title);
+    data->setProperty ("clearedDefaults", cleared);
+    logLine (cmd, args, true, {}, false);
+    return okResult (cmd, var (data));
+}
+
 bool MoshOps::drumKitAvailable (const juce::String& kitId) const
 {
     const auto dir = drumKitDir();

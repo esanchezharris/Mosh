@@ -19978,9 +19978,11 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
 
-    // The user's preset library: where a harness engine keeps it, and what list_presets
-    // says about it. Scratch files inside the session dir only: no project, no ids, and it
-    // leaves the library empty again before the template sections below read it.
+    // The user's preset library: where a harness engine keeps it, what list_presets says
+    // about it, and save_track_preset / delete_track_preset. Its files stay inside the
+    // session dir, and it leaves the library empty again before the template sections
+    // below read it. It adds tracks to the project the preset sections left open; every
+    // section after it opens its own project.
     runUserPresetSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },

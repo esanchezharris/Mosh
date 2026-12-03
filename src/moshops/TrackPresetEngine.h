@@ -113,14 +113,25 @@ inline bool nativeMatches (float actual, float wanted)
     A number or an integer is read through the plugin's own member (pluginstate::read:
     the CachedValue the DSP reads, so a setting still at its default, whose property is
     absent from the tree, reads as that default, and a filter slope reads as the slope
-    the filter runs at). A string or a boolean is the tree property, as before. */
-inline juce::var liveStateValue (te::Plugin& plugin, const Stage& stage, const StateSpec& spec)
+    the filter runs at). The filter's mode is read the same way (te::LowPassPlugin::mode):
+    a low-pass nobody flipped has no "mode" property at all and runs as "lowpass". Any
+    other string, and a boolean, is the tree property; an absent boolean is false, which
+    is the engine's default for both switches in the table. */
+inline juce::var liveStateValue (te::Plugin& plugin, const ProcessorSpec& processor, const StateSpec& spec)
 {
     if (spec.kind == StateSpec::Kind::number || spec.kind == StateSpec::Kind::integer)
-        if (auto* ps = pluginstate::find (stage.processor->type, spec.key))
+        if (auto* ps = pluginstate::find (processor.type, spec.key))
             if (const auto v = pluginstate::read (plugin, *ps); ! v.isVoid())
                 return v;
+    if (spec.kind == StateSpec::Kind::string && juce::String (spec.stateProp) == "mode")
+        if (auto* filter = dynamic_cast<te::LowPassPlugin*> (&plugin))
+            return filter->mode.get();
     return plugin.state.getProperty (juce::Identifier (spec.stateProp));
+}
+
+inline juce::var liveStateValue (te::Plugin& plugin, const Stage& stage, const StateSpec& spec)
+{
+    return liveStateValue (plugin, *stage.processor, spec);
 }
 
 /** Does the LIVE plugin hold exactly what `stage` says? Reads the parameters the DSP
@@ -177,6 +188,81 @@ inline juce::String stageMismatch (te::Plugin& plugin, const Stage& stage)
             return "slope is " + juce::String (filter->getSlope()) + " dB/oct (the preset's filter is "
                  + juce::String (moshfx::filterdesign::kDefaultSlope) + " dB/oct)";
     return {};
+}
+
+/** One live plugin read as a preset stage, for save_track_preset. */
+struct Capture
+{
+    enum class Refusal
+    {
+        none,
+        missingParameter,   // the plugin has no parameter of the table's id
+        automated,          // the parameter has automation points: there is no one value to save
+        notFinite,          // no finite value in the preset's unit (a compressor slope of 0
+                            // is "infinity to 1", which is not a number a file holds)
+        unreadableState     // a numeric setting the plugin would not report
+    };
+    Refusal refusal = Refusal::none;
+    juce::String what;      // the parameter's display name, or the state key
+    const ParamSpec* param = nullptr;   // the parameter refused, when it was a parameter
+    Stage stage;            // complete for the newest schema when refusal == none
+};
+
+/** Reads what the DSP reads: getCurrentValue() for a parameter, the plugin's own member
+    for a setting. Touches nothing: no parameter is written and the UndoManager is not
+    contacted. The stage is in the newest schema's shape (a filter states its slope). It
+    is NOT validated here: the caller serialises it and puts the text through
+    parseTrackPreset, then stageMismatch against this same plugin, before anything is
+    written. */
+inline Capture captureStage (te::Plugin& plugin, const ProcessorSpec& processor)
+{
+    Capture out;
+    out.stage.processor = &processor;
+    out.stage.bypassed = ! plugin.isEnabled();
+
+    for (int i = 0; i < processor.numState; ++i)
+    {
+        const auto& spec = processor.state[i];
+        if (spec.sinceSchema > kSchema)
+            continue;
+        const auto live = liveStateValue (plugin, processor, spec);
+        juce::var value;
+        switch (spec.kind)
+        {
+            case StateSpec::Kind::boolean: value = (bool) live; break;
+            case StateSpec::Kind::string:  value = live.toString(); break;
+            case StateSpec::Kind::integer:
+                if (live.isVoid()) { out.refusal = Capture::Refusal::unreadableState; out.what = spec.key; return out; }
+                value = (int) live;
+                break;
+            case StateSpec::Kind::number:
+                if (live.isVoid() || ! std::isfinite ((double) live))
+                    { out.refusal = Capture::Refusal::unreadableState; out.what = spec.key; return out; }
+                value = (double) live;
+                break;
+        }
+        out.stage.state.push_back ({ &spec, value });
+    }
+
+    for (int i = 0; i < processor.numParams; ++i)
+    {
+        const auto& spec = processor.params[i];
+        auto param = plugin.getAutomatableParameterByID (spec.id);
+        if (param == nullptr)
+            { out.refusal = Capture::Refusal::missingParameter; out.what = spec.id; return out; }
+        out.what = param->getParameterName();
+        out.param = &spec;
+        if (param->hasAutomationPoints())
+            { out.refusal = Capture::Refusal::automated; return out; }
+        const float native = param->getCurrentValue();
+        const double canonical = toCanonical (spec, native);
+        if (! std::isfinite (canonical))
+            { out.refusal = Capture::Refusal::notFinite; return out; }
+        out.stage.params.push_back ({ &spec, canonical, native });
+    }
+    out.what = {};
+    out.param = nullptr;
+    return out;
 }
 
 /** The readback a result reports for one stage: every value taken from the live plugin

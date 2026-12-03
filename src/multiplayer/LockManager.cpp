@@ -21,6 +21,9 @@ LockManager::Scope LockManager::classify (const juce::String& command)
         "list_directory", "list_training_sources", "list_drum_kits", "list_presets", "list_palette",
         "get_clip_peaks", "file_peaks", "get_command_log", "audition_file", "detect_clip_bpm",
         "detect_clip_analysis",
+        // The user's preset library: files on this Mac, no track or clip is changed
+        // (save only reads the track's chain).
+        "save_track_preset", "delete_track_preset",
         "list_transform_targets", "list_rave_models", "list_loras", "get_rhymes", "get_lyric_corpus_stats",
         // LoRA Lab audition. Renders a candidate adapter stack to a wav under the
         // session's lab/ dir and touches NO track, clip or render layer — it is

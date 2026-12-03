@@ -62,6 +62,7 @@ create_section	SessionGlobal
 create_track	SessionGlobal
 crop_clip	Clip
 delete_time_range	SessionGlobal
+delete_track_preset	Unguarded
 detect_clip_analysis	Unguarded
 detect_clip_bpm	Unguarded
 disable_track_meter	Unguarded
@@ -202,6 +203,7 @@ resolve_note_overlaps	Clip
 retry_audio_device	Unguarded
 save	Unguarded
 save_as	Unguarded
+save_track_preset	Unguarded
 set_audio_device	Unguarded
 set_audio_threads	Unguarded
 set_automation_point	Track

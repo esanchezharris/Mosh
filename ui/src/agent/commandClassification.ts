@@ -37,6 +37,8 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
   set_track_input: "physical input routing is set from the track's input picker with the device list in view",
   rescan_plugins: "the plugin scan is a slow, blocking maintenance op driven from the settings UI",
   apply_track_preset: "a vocal-chain preset is a manual producer choice from the inspector's Plugins group — agentic mixing is postponed, so Moshi inserting and tuning a dynamics chain is exactly what stays human for now",
+  save_track_preset: "saving the track's chain as a named preset is the producer's own choice from the inspector's Preset menu, and it writes a file on this Mac rather than editing the song",
+  delete_track_preset: "permanently removes one of the producer's own preset files from this Mac, behind a confirm in the Preset menu; never something Moshi does",
   block_plugin: "the crash-blacklist is a safety console the producer manages",
   unblock_plugin: "retrying one quarantined plugin is a safety decision the producer makes from the insert dialog",
   clear_plugin_blocklist: "the crash-blacklist is a safety console the producer manages",
