@@ -28,7 +28,7 @@ the pad together.**
 | `--sunken` | `#0E1010` | `--rail` | The pad well behind the tiles |
 | `--text` | `#F2EEE6` | `--text` | Labels, state, `#status` |
 | `--muted` | `#8E928E` | `--muted` | `#entry`, `#sub`, `#connection`, disabled ink |
-| `--fog-label` | `#6E7270` | `--fog-label` | The 10px tile marker (decorative) |
+| `--fog-label` | `#6E7270` | `--fog-label` | The 10px tile marker |
 | `--fog-line` | `#2A2E2E` | `--fog-line` | Quiet borders |
 | `--line` | `#3A4040` | `--line` | Field and Stop borders |
 | `--accent` | `#C6F542` | `--accent` | Keep fill, focus outline, PLAY state |
@@ -107,7 +107,8 @@ Radius is 8px for the banner, pad and tiles, 6px for fields and small buttons.
 | Item | Why accepted | Exit |
 |---|---|---|
 | White on `--record` is about 4.47:1 (hand-calculated), just under 4.5 | The Record label is 19px at weight 900, which counts as large text (3:1). The 12px sub-label and the marker on that fill do not pass; they repeat what the banner says in words | Revisit if PHONE-look fails |
-| The 10px tile marker in `--fog-label` is below AA | Decorative; it repeats the label | Drop the marker |
+| The 10px tile marker is below AA (4.5:1): `--fog-label` is 3.23:1 on `--surface2` (enabled Again, Play All, Stop) and 3.60:1 on `--surface` (any disabled tile); the 85 % white marker on the `--record` fill is 3.60:1 | On Keep, Again, Play All and Stop it repeats the label. On the Record tile it does not: the marker says RECORD and the label says PUT ME IN, so there the word is carried by the sub-label ("record at cursor": `--text` when enabled, `--muted` on `--surface` at 5.56:1 when disabled, white on `--record` at 4.47:1 during a take) and by the banner | Raise the marker to `--muted`, or drop it |
+| A disabled tile's fill is 1.09:1 against the pad well (`--surface` on `--sunken`); its 1px `--fog-line` border, at 1.39:1, is what draws the tile | V3's own quiet-border values; the tiles show as outlined boxes in every Chrome screenshot. A dim phone screen was not checked. `tests/visual.spec.ts` holds the border to at least 1.3:1 against the well | PHONE-look at low brightness; if the tiles vanish, use `--line` (1.81:1) for the disabled border |
 | 12px sub-labels and status | Terse, redundant with the large labels | Revisit if PHONE-look fails |
 
 ## 7. Not in this look
@@ -117,6 +118,11 @@ Radius is 8px for the banner, pad and tiles, 6px for fields and small buttons.
 - The inert fallback page a build without a staged pad serves
   (`RemoteCompanionServer.cpp`) is unchanged.
 - No `-webkit-touch-callout`, `user-select` or `color-scheme` meta was added.
+- The stylesheet does carry `color-scheme: dark` on `:root`. The paper pad had
+  `color-scheme: light` in the same place; the value was flipped so that what Safari
+  draws itself (the Recordings menu's arrow and picker, the number fields, scrollbars)
+  is drawn for a dark page. No test asserts it and Chrome cannot show what Safari does
+  with it, so those native controls are part of PHONE-look.
 
 ## 8. Verification boundary
 

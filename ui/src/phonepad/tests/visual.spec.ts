@@ -66,6 +66,18 @@ const v3 = {
   text: "rgb(242, 238, 230)", muted: "rgb(142, 146, 142)", accent: "rgb(198, 245, 66)",
   record: "rgb(224, 52, 44)", recIdle: "rgb(58, 32, 32)", white: "rgb(255, 255, 255)",
 } as const;
+// WCAG contrast ratio of two computed `rgb(r, g, b)` colours.
+const luminance = (rgb: string) => {
+  const [r = 0, g = 0, b = 0] = (rgb.match(/[\d.]+/g) ?? []).map((part) => {
+    const channel = Number(part) / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a: string, b: string) => {
+  const [low = 0, high = 0] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+  return (high + 0.05) / (low + 0.05);
+};
 const tiles = ["#keep", "#again", "#play-all", "#record", "#stop"] as const;
 const secondary = ["#hear", "#go", "#home", "#set-lead", "#takes", "#bar", "#lead"] as const;
 
@@ -96,7 +108,10 @@ for (const viewport of [{ width: 375, height: 812 }, { width: 375, height: 635 }
       for (const tile of tiles) {
         await expect(page.locator(tile)).toBeDisabled();
         expect(await css(tile, "background-color"), `${tile} disabled fill`).toBe(v3.surface);
-        expect(await css(tile, "background-color"), `${tile} stands off the pad`).not.toBe(await css("#pad", "background-color"));
+        // The fill is only 1.09:1 against the well; the border is what draws a disabled tile.
+        expect(await css(tile, "border-top-style"), `${tile} keeps its border`).toBe("solid");
+        expect(await px(tile, "border-top-width"), `${tile} border width`).toBeGreaterThanOrEqual(1);
+        expect(contrast(await css(tile, "border-top-color"), await css("#pad", "background-color")), `${tile} border stands off the pad well`).toBeGreaterThanOrEqual(1.3);
         expect(await css(tile, "background-image"), `${tile} is flat`).toBe("none");
         expect(await css(tile, "color"), `${tile} disabled ink`).toBe(v3.muted);
         expect(await css(tile, "opacity"), `${tile} is not faded`).toBe("1");

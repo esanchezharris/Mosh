@@ -21,12 +21,13 @@ Mosh-mode companion, which keeps its own paper look — see
 | Banner | The tiles |
 |---|---|
 | PAIR PHONE, SETUP NEEDED, DISCONNECTED, PAUSED | All five disabled: unfilled, muted labels, still visible as tiles |
-| READY, REVIEWING and other stopped states | Keep lime; Again amber outline; Play All and Stop neutral; Put Me In dark red |
-| RECORDING | Banner and state in record red; Put Me In is disabled and filled record red as a status light; Keep, Again and Stop stay live |
+| READY, REVIEWING and other stopped states | Keep lime and Again amber outline when they have a recording to act on (otherwise disabled, as above); Play All and Stop neutral; Put Me In dark red |
+| RECORDING | Banner and state in record red; Put Me In is disabled and filled record red as a status light; Stop stays live, and so do Keep and Again when they have a recording to act on |
 | Playing | Banner border and state in lime |
 
 What is live in each state is the policy's (`ui/src/phonepad/src/policy.ts`), not the
-stylesheet's.
+stylesheet's: any tile the policy disables takes the disabled look, whatever the banner
+says. While a command is in flight or the host is busy, every tile but Stop is disabled.
 
 ## Where the pieces live
 
