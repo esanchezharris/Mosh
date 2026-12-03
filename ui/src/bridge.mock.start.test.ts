@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetMockForTests, mockExecute, mockSnapshot, mockRemoteStartPairing, mockPickFiles,
   mockMicrophonePermissionStatus, mockRequestMicrophonePermission, mockOnEvent } from "./bridge.mock";
 import type { CommandResult, Plugin, Snapshot } from "./types";
+import { setupVocalLoop, type VocalSetupIO } from "./v3/vocalSetup";
+import { voicePresetOf } from "./v3/startFlow";
 
 type MockModule = typeof import("./bridge.mock");
 
@@ -211,6 +213,96 @@ describe("URL knobs (module re-imported per location)", () => {
     expect(rows.every((p) => p.preset?.id === "mosh.tuned-lead")).toBe(true);
     // the clean chain is untouched by the fault
     expect((await runIn(mod, "apply_track_preset", { trackId, file: CLEAN })).ok).toBe(true);
+  });
+});
+
+// The page's own recipe (vocalSetup.ts) against the mock engine: what a Lead default set in
+// the Preset menu does when the phone remote is set up on a song that is NOT the recording
+// template, and that the Takes lane gets the Lead's preset by its id.
+describe("setupVocalLoop against the mock: this Mac's Lead default on the non-template path", () => {
+  beforeEach(() => __resetMockForTests());
+
+  let live: Snapshot;
+  const io: VocalSetupIO = {
+    run: async (command, args = {}) => { const r = await run(command, args); live = await snap(); return r; },
+    query: (command, args = {}) => run(command, args),
+    snapshot: () => live,
+    setMonitor: async () => true,
+  };
+  const ids = (t: { plugins?: Plugin[] } | undefined) => (t?.plugins ?? []).map((p) => p.preset?.id);
+  const newTrack = async (name: string) => ((await run("create_track", { name })).data as { trackId: string }).trackId;
+  /** Save a two-effect chain (Tuned Lead minus its compressor) as "My Vox"; returns its file. */
+  async function saveMyVox(): Promise<string> {
+    const src = await newTrack("Scratch");
+    expect((await run("apply_track_preset", { trackId: src, file: TUNED })).ok).toBe(true);
+    expect((await run("remove_plugin", { trackId: src, index: 2 })).ok).toBe(true);
+    const saved = await run("save_track_preset", { trackId: src, name: "My Vox" });
+    expect(saved.ok).toBe(true);
+    return (saved.data as { file: string }).file;
+  }
+
+  it("with no default set, a fresh Lead and its Takes lane get the bundled Clean Lead", async () => {
+    const lead = await newTrack("Vox");
+    live = await snap();
+    const r = await setupVocalLoop(io, lead, live);
+    const s = await snap();
+    expect(ids(s.tracks.find((t) => t.id === lead))).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);
+    expect(ids(s.tracks.find((t) => t.id === r.takesId))).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);
+  });
+
+  it("with a Lead default set, both get that preset, and the note names it", async () => {
+    const file = await saveMyVox();
+    expect((await run("set_default_track_preset", { role: "lead", file })).ok).toBe(true);
+    const lead = await newTrack("Vox");
+    live = await snap();
+    const r = await setupVocalLoop(io, lead, live);
+    const s = await snap();
+    expect(ids(s.tracks.find((t) => t.id === lead))).toEqual(["user.my-vox", "user.my-vox"]);
+    expect(ids(s.tracks.find((t) => t.id === r.takesId))).toEqual(["user.my-vox", "user.my-vox"]);
+    expect(r.notes).toContain("Added your default vocal chain, My Vox; change it in Mix");
+  });
+
+  it("an Ad-libs default is not the Lead's, and a deleted default falls back to Clean Lead", async () => {
+    const file = await saveMyVox();
+    await run("set_default_track_preset", { role: "adlibs", file });
+    const first = await newTrack("Vox");
+    live = await snap();
+    await setupVocalLoop(io, first, live);
+    expect(ids((await snap()).tracks.find((t) => t.id === first))).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);
+
+    await run("set_default_track_preset", { role: "lead", file });
+    expect((await run("delete_track_preset", { file })).ok).toBe(true);
+    const second = await newTrack("Vox 2");
+    live = await snap();
+    await setupVocalLoop(io, second, live);
+    expect(ids((await snap()).tracks.find((t) => t.id === second))).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);
+  });
+
+  it("a Lead already wearing the singer's own preset: the new Takes lane gets the same one, with the Lead's key", async () => {
+    const file = await saveMyVox();
+    const lead = await newTrack("Vox");
+    expect((await run("apply_track_preset", { trackId: lead, file })).ok).toBe(true);
+    const tuner = (await rack(lead)).find((p) => p.type === "moshAutoTune")!;
+    await run("set_plugin_param", { trackId: lead, index: tuner.index, paramIndex: 0, value: 5 / 11 });   // F
+    await run("set_plugin_param", { trackId: lead, index: tuner.index, paramIndex: 1, value: 1 });        // Minor
+    live = await snap();
+    const r = await setupVocalLoop(io, lead, live);
+    const takes = (await snap()).tracks.find((t) => t.id === r.takesId)!;
+    expect(ids(takes)).toEqual(["user.my-vox", "user.my-vox"]);
+    const takesTuner = takes.plugins!.find((p) => p.type === "moshAutoTune")!;
+    expect(takesTuner.params.find((p) => p.index === 0)!.value).toBeCloseTo(5 / 11, 6);
+    expect(takesTuner.params.find((p) => p.index === 1)!.value).toBe(1);
+    expect(r.notes.some((n) => n.startsWith("Added"))).toBe(false);       // the Lead kept its own; nothing was "added" to it
+  });
+
+  it("new_project {template:'vocal'} with that Lead default: Lead and Takes wear it, Ad-libs stays Clean", async () => {
+    const file = await saveMyVox();
+    await run("set_default_track_preset", { role: "lead", file });
+    const made = await run("new_project", { template: "vocal" });
+    expect(made.data).toMatchObject({ leadPreset: "user.my-vox", takesPreset: "user.my-vox", adlibPreset: "mosh.clean-lead", leadPresetSource: "user-default" });
+    const s = await snap();
+    expect(voicePresetOf(s.tracks.find((t) => t.name === "Lead vocal"))).toBe("custom");
+    expect(voicePresetOf(s.tracks.find((t) => t.name === "Ad-libs"))).toBe("clean");
   });
 });
 

@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { bootV3 } from "./helpers";
+import { applyTrackPreset, bootV3 } from "./helpers";
 
 // V3 parity brief row 7: insert a native instrument from the Plugins pane, see its parameters
 // in the inspector, apply a preset from the inspector row, and undo both — plumbing only.
@@ -78,8 +78,8 @@ test("apply the Mosh Clean Lead preset to an audio track, re-apply without dupli
   await expect(inspector.getByTestId("v3-plugin-preset")).toHaveCount(0);     // anti-vacuity baseline
 
   const picker = inspector.getByTestId("v3-track-preset");
-  await expect(picker).toBeVisible();
-  await picker.selectOption({ label: "Mosh Clean Lead v0" });
+  await expect(picker).toHaveText("Preset");
+  await applyTrackPreset(inspector, "Mosh Clean Lead v0");
   await expect(rows).toHaveCount(rowsBefore + 2);
   await expect(inspector.getByTestId("v3-plugin-preset")).toHaveCount(2);
   await expect(inspector.getByTestId("v3-plugin-preset").first()).toHaveText("Preset: Mosh Clean Lead v0");
@@ -98,11 +98,9 @@ test("apply the Mosh Clean Lead preset to an audio track, re-apply without dupli
     await expect(compressor.getByRole("slider", { name, exact: true })).toHaveCount(1);
   await expect(compressor.getByRole("button", { name: "Bypass" })).toBeVisible();
 
-  await expect(picker).toHaveValue("");                                      // snaps back, so it can be picked again
-  await picker.selectOption({ label: "Mosh Clean Lead v0" });
+  await applyTrackPreset(inspector, "Mosh Clean Lead v0");                   // the menu closed, so it can be picked again
   await expect(rows).toHaveCount(rowsBefore + 2);                            // still one chain, not two
 
-  await picker.blur();                                                       // ⌘Z is ignored while a form control has focus
   await page.keyboard.press("ControlOrMeta+z");
   await expect(rows).toHaveCount(rowsBefore);                                // ONE undo removed both stages
   await expect(inspector.getByTestId("v3-plugin-preset")).toHaveCount(0);
@@ -121,10 +119,8 @@ test("drag a plugin's header above or below another row to reorder the chain; un
   const rows = inspector.getByTestId("v3-plugin");
   const first = await rows.count();
 
-  const picker = inspector.getByTestId("v3-track-preset");
-  await picker.selectOption({ label: "Mosh Clean Lead v0" });
+  await applyTrackPreset(inspector, "Mosh Clean Lead v0");
   await expect(rows).toHaveCount(first + 2);
-  await picker.blur();
   await expect(rows.nth(first)).toHaveAttribute("data-plugin-type", "highpass");   // anti-vacuity baseline: the starting order
   await expect(rows.nth(first + 1)).toContainText("Compressor");
 
@@ -160,10 +156,8 @@ test("right-click a plugin's header: Move up, Move down and Remove, each undone 
   const first = await rows.count();
   expect(first).toBe(0);                                                            // the menu's ends are this chain's ends
 
-  const picker = inspector.getByTestId("v3-track-preset");
-  await picker.selectOption({ label: "Mosh Clean Lead v0" });
+  await applyTrackPreset(inspector, "Mosh Clean Lead v0");
   await expect(rows).toHaveCount(2);
-  await picker.blur();
   await expect(rows.nth(0)).toHaveAttribute("data-plugin-type", "highpass");        // anti-vacuity baseline: the starting order
   await expect(rows.nth(1)).toContainText("Compressor");
 

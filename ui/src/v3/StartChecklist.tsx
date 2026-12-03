@@ -10,8 +10,8 @@ import { SilhouetteWave } from "./waves/SilhouetteWave";
 import { InputMeter } from "./InputMeter";
 import { dropDrumBeat } from "./beats";
 import {
-  AUTOTUNE_KEYS, AUTOTUNE_SCALES, CHECK_ITEMS, beatClipOf, beatDone, checklistSettled, firstOpenItem, hasOwnChain,
-  itemStates, micLaneOf, pickBackingTrack, repairTarget, resolveIds, setKeyArgs, songReady, tempoStillConfirmed, trackById,
+  AUTOTUNE_KEYS, AUTOTUNE_SCALES, CHECK_ITEMS, beatClipOf, beatDone, checklistSettled, customPresetOf, firstOpenItem, hasOwnChain,
+  hasTuner, itemStates, micLaneOf, pickBackingTrack, repairTarget, resolveIds, sameVoice, setKeyArgs, songReady, tempoStillConfirmed, trackById,
   voiceBlocker, voicePresetOf,
   type AutoTuneScale, type CheckChoice, type CheckKey, type MicState,
 } from "./startFlow";
@@ -27,7 +27,8 @@ import {
 } from "./BeatSuggestForm";
 import { pairingView } from "./phonePairing";
 import {
-  DEFAULT_VOCAL_CHAIN, TUNED_VOCAL_CHAIN, findPresetFile, outputRouteOf, setupVocalLoop, switchVocalPreset,
+  DEFAULT_VOCAL_CHAIN, TUNED_VOCAL_CHAIN, defaultPresetFor, listTrackPresets, mirrorLeadChain, outputRouteOf, setVoiceKey,
+  setupVocalLoop, switchVocalPreset,
 } from "./vocalSetup";
 
 // The first-run checklist: the friends-first way into Mosh for a rapper or singer
@@ -81,7 +82,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const [mic, setMic] = useState<MicState>("unknown");
   const [micReport, setMicReport] = useState<MicReport | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [presets, setPresets] = useState<{ clean?: string; tuned?: string } | null>(null);
+  const [presets, setPresets] = useState<{ clean?: string; tuned?: string; leadDefaultId?: string } | null>(null);
   const [tunedOpen, setTunedOpen] = useState(false);
   const [keyLabel, setKeyLabel] = useState<string>(KEY_LOOSE);
   const [scale, setScale] = useState<AutoTuneScale>("Major");
@@ -355,8 +356,9 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
     if (current !== "voice") return;
     void checkMic();
     void (async () => {
-      const [clean, tuned] = await Promise.all([findPresetFile(startIO, DEFAULT_VOCAL_CHAIN), findPresetFile(startIO, TUNED_VOCAL_CHAIN)]);
-      setPresets({ clean, tuned });
+      const listed = await listTrackPresets(startIO);
+      const fileOf = (stem: string) => listed.find((p) => p.name === stem)?.file;
+      setPresets({ clean: fileOf(DEFAULT_VOCAL_CHAIN), tuned: fileOf(TUNED_VOCAL_CHAIN), leadDefaultId: defaultPresetFor(listed, "lead")?.id });
     })();
   }, [current, ids.leadTrackId]);   // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -398,6 +400,29 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
     if (keyArgs) await startRun("set_key", keyArgs);
     setNote(to === "tuned" ? "Tuned Lead is on your voice." : "Clean Lead is on your voice.");
     if (to === "tuned") setTunedOpen(false);
+  });
+
+  // A Lead whose AutoTune came from somewhere other than Tuned Lead (the singer's own
+  // preset, or their own effects): the key is set on the tuner that is there, on Lead and
+  // Takes as one undo step. Nothing is switched or re-applied.
+  const updateKey = () => busyWhile(async () => {
+    if (!ids.leadTrackId) return;
+    const key = keyLabel !== KEY_LOOSE ? { keyLabel, scale } : { keyLabel: "C", scale: "Chromatic" as const };
+    const r = await setVoiceKey(startIO, { leadId: ids.leadTrackId, takesId: ids.takesTrackId, key });
+    if (!r.ok) { setNote(r.error); return; }
+    const keyArgs = setKeyArgs(key.keyLabel, key.scale);
+    if (keyArgs) await startRun("set_key", keyArgs);
+    setNote(r.skipped.length > 0
+      ? `${r.skipped.join(" and ")} ${r.skipped.length > 1 ? "are" : "is"} frozen, so the tuning there kept its key.`
+      : key.scale === "Chromatic" ? "The tuning is loose: no key." : `The tuning follows ${key.keyLabel} ${key.scale.toLowerCase()}.`);
+  });
+
+  /** The Takes lane lost step with a Lead that carries the singer's own preset: put the
+   *  Lead's preset on it (apply replaces the one there), with the Lead's Key and Scale. */
+  const mirrorOwnPreset = () => busyWhile(async () => {
+    if (!ids.leadTrackId || !ids.takesTrackId) return;
+    const said = await mirrorLeadChain(startIO, ids.leadTrackId, ids.takesTrackId, snapshot, { replace: true });
+    if (said) setNote(said);
   });
 
   const toggleHearMyself = () => busyWhile(async () => {
@@ -477,9 +502,22 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
 
   // ── layout ────────────────────────────────────────────────────────────────────────
   const leadPreset = voicePresetOf(lead);
-  const lanePreset = lane && lane.id !== lead?.id ? voicePresetOf(lane) : leadPreset;
-  const needsFix = leadPreset === "lost-tuner" || leadPreset === "stacked" || leadPreset === "mixed"
-    || (lanePreset !== leadPreset && (leadPreset === "clean" || leadPreset === "tuned"));
+  const ownPreset = customPresetOf(lead);
+  const laneOutOfStep = (leadPreset === "clean" || leadPreset === "tuned" || leadPreset === "custom") && !sameVoice(lead, lane);
+  const needsFix = leadPreset === "lost-tuner" || leadPreset === "stacked" || leadPreset === "mixed" || laneOutOfStep;
+  const leadTuned = hasTuner(lead);
+  // The key controls belong to the tuner, not to Tuned Lead: any other Lead that carries
+  // AutoTune (the singer's own preset, their own effects) shows them outright.
+  const keyOnOwnTuner = leadTuned && leadPreset !== "tuned" && leadPreset !== "lost-tuner" && leadPreset !== "stacked" && leadPreset !== "mixed";
+  // Those controls show what the tuner holds now (a saved default keeps its saved key until
+  // a beat's key is accepted), and follow it when something else moves it.
+  const leadTuner = (lead?.plugins ?? []).find((p) => p.type === "moshAutoTune");
+  const tunerKeySig = `${leadTuner?.params.find((p) => p.index === 0)?.value}/${leadTuner?.params.find((p) => p.index === 1)?.value}`;
+  useEffect(() => {
+    if (!keyOnOwnTuner) return;
+    const seed = currentTunerKey();
+    if (seed) { setKeyLabel(seed.keyLabel); setScale(seed.scale); } else setKeyLabel(KEY_LOOSE);
+  }, [keyOnOwnTuner, ids.leadTrackId, tunerKeySig]);   // eslint-disable-line react-hooks/exhaustive-deps
   const loopBlock = snapshot.loop?.blockReason ?? "";
   const keptCount = (snapshot.loop?.contributions ?? []).filter((p) => p.keeper).length;
   const newSong = () => { void createRecordingSong().then((made) => { if (made) setCurrent("beat"); }); };
@@ -590,7 +628,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
           {current === "voice" && lead && (
             <div className="check-panel" data-testid="v3-check-voice">
               <p className="set-hint" data-testid="v3-check-voice-say">
-                Put your headphones on and say something. You should hear yourself{leadPreset === "tuned" ? ", tuned" : ""}.
+                Put your headphones on and say something. You should hear yourself{leadTuned ? ", tuned" : ""}.
               </p>
               <div className="start-room" data-testid="v3-check-room">
                 <div className={`start-row${micReport && micReport.problem !== "ok" ? " warn" : ""}`} data-testid="v3-check-mic">
@@ -633,6 +671,15 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                     </p>
                   )}
                   <div className="start-presets" role="radiogroup" aria-label="Vocal sound">
+                    {ownPreset && (
+                      // The singer's own preset is what is on the voice: shown as the
+                      // selected sound. Tuned and Clean below still switch away from it.
+                      <button type="button" role="radio" aria-checked="true" data-testid="v3-check-custom"
+                        data-preset-id={ownPreset.id} className="start-preset sel" disabled={disabledAll}>
+                        <b>{presets?.leadDefaultId === ownPreset.id ? "Your default" : "Your preset"}: {ownPreset.name}</b>
+                        <span className="set-hint">Your own saved chain. Change it from Preset in the mixer.</span>
+                      </button>
+                    )}
                     {presets?.tuned && (
                       <button type="button" role="radio" aria-checked={leadPreset === "tuned"} data-testid="v3-check-tuned"
                         className={`start-preset${leadPreset === "tuned" ? " sel" : ""}`} disabled={disabledAll || leadHasOwnEffects}
@@ -650,8 +697,8 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                   </div>
                 </>
               )}
-              {tunedOpen && (
-                <div className="start-key" data-testid="v3-check-key">
+              {(tunedOpen || keyOnOwnTuner) && (
+                <div className="start-key" data-testid="v3-check-key" data-mode={tunedOpen ? "tuned" : "own"}>
                   <label className="set-hint">Key
                     <select className="field" data-testid="v3-check-key-root" value={keyLabel} disabled={disabledAll}
                       onChange={(e) => setKeyLabel(e.target.value)}>
@@ -668,9 +715,16 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                       </select>
                     </label>
                   )}
-                  <button type="button" className="btn pri sm" data-testid="v3-check-tuned-apply" disabled={disabledAll}
-                    onClick={() => void switchVoice("tuned")}>{leadPreset === "tuned" ? "Update the key" : "Use Tuned Lead"}</button>
-                  <button type="button" className="btn ghost sm" onClick={() => setTunedOpen(false)}>Cancel</button>
+                  {tunedOpen ? (
+                    <>
+                      <button type="button" className="btn pri sm" data-testid="v3-check-tuned-apply" disabled={disabledAll}
+                        onClick={() => void switchVoice("tuned")}>{leadPreset === "tuned" ? "Update the key" : "Use Tuned Lead"}</button>
+                      <button type="button" className="btn ghost sm" onClick={() => setTunedOpen(false)}>Cancel</button>
+                    </>
+                  ) : (
+                    <button type="button" className="btn sm" data-testid="v3-check-key-apply" disabled={disabledAll}
+                      onClick={() => void updateKey()}>Update the key</button>
+                  )}
                 </div>
               )}
               {needsFix && !leadOwnChain && !leadHasOwnEffects && (
@@ -678,6 +732,8 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                   Your vocal sound needs a quick fix.
                   <button type="button" className="btn sm" disabled={disabledAll}
                     onClick={() => {
+                      // The singer's own preset on the Lead: bring the Takes lane back to it.
+                      if (leadPreset === "custom") { void mirrorOwnPreset(); return; }
                       // Repair to the preset that is actually there (a doubled Clean chain
                       // stays Clean) and keep the key the tuner already had.
                       const target = repairTarget(lead);

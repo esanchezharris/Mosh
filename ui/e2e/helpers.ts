@@ -126,3 +126,24 @@ export async function trimClipRightBy(page: Page, clip: Locator, dxPx: number): 
 export async function clipNum(clip: Locator, attr: "data-clip-start" | "data-clip-length"): Promise<number> {
   return Number(await clip.getAttribute(attr));
 }
+
+// ── Track presets ────────────────────────────────────────────────────────────
+/** The inspector's Preset menu (TrackPresetMenu.tsx), opened: the menu locator. */
+export async function openPresetMenu(inspector: Locator): Promise<Locator> {
+  const menu = inspector.getByTestId("v3-track-preset-menu");
+  if (await menu.count() === 0) await inspector.getByTestId("v3-track-preset").click();
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** A preset's row in the open menu, by the exact name it is listed under. */
+export function presetRow(menu: Locator, title: string): Locator {
+  return menu.getByTestId("v3-track-preset-row").filter({ has: menu.page().locator(".nm").getByText(title, { exact: true }) });
+}
+
+/** Apply a preset to the inspector's track from its Preset menu. The menu closes itself. */
+export async function applyTrackPreset(inspector: Locator, title: string): Promise<void> {
+  const menu = await openPresetMenu(inspector);
+  await presetRow(menu, title).getByTestId("v3-track-preset-apply").click();
+  await expect(menu).toHaveCount(0);
+}

@@ -562,7 +562,10 @@ describe("v3 Mix inspector — vocal preset", () => {
       root.render(React.createElement(MixInspector, { snapshot: snap }));
     });
   }
-  const picker = () => host.querySelector<HTMLSelectElement>('[data-testid="v3-track-preset"]');
+  // The Preset button (TrackPresetMenu.tsx; its own behaviour is TrackPresetMenu.test.ts).
+  const picker = () => host.querySelector<HTMLButtonElement>('[data-testid="v3-track-preset"]');
+  const openMenu = async () => { await act(async () => { picker()!.click(); }); };
+  const applyRows = () => [...host.querySelectorAll<HTMLButtonElement>('[data-testid="v3-track-preset-apply"]')];
 
   beforeEach(() => {
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -593,14 +596,14 @@ describe("v3 Mix inspector — vocal preset", () => {
   it("offers the bundled preset on the selected audio track and applies it to THAT track id", async () => {
     await mount(vocalSnapshot());
     expect(calls).toContainEqual({ command: "list_presets", args: { plugin: "track-chain" } });
-    const select = picker();
-    expect(select).not.toBeNull();
-    expect(select!.disabled).toBe(false);
-    expect([...select!.options].map((o) => o.textContent)).toEqual(["Preset\u2026", "Mosh Clean Lead v0"]);
-    expect(select!.getAttribute("aria-label")).toBe("Apply a preset to this track");
+    const button = picker();
+    expect(button).not.toBeNull();
+    expect(button!.textContent).toBe("Preset");
+    expect(button!.disabled).toBe(false);
+    await openMenu();
+    expect(applyRows().map((b) => b.textContent)).toEqual(["Mosh Clean Lead v0"]);
 
-    select!.value = FILE;
-    await act(async () => { select!.dispatchEvent(new Event("change", { bubbles: true })); });
+    await act(async () => { applyRows()[0]!.click(); });
     expect(calls).toContainEqual({ command: "apply_track_preset", args: { trackId: "vox", file: FILE } });
     expect(host.querySelector('[data-testid="v3-track-preset-error"]')).toBeNull();
   });
@@ -623,21 +626,25 @@ describe("v3 Mix inspector — vocal preset", () => {
     expect(acceptsTrackPreset(vocalSnapshot().tracks[0]!)).toBe(true);
   });
 
-  it("is disabled, with the reason, while recording", async () => {
+  // Re-specified for the menu: the button stays live while recording (saving a chain is
+  // allowed then); it is APPLYING a preset that is disabled, with the reason.
+  it("applying is disabled, with the reason, while recording", async () => {
     await mount(vocalSnapshot({}, true));
-    const select = picker();
-    expect(select).not.toBeNull();
-    expect(select!.disabled).toBe(true);
-    expect(select!.title).toMatch(/Stop recording/);
-    expect(select!.options[0]!.textContent).toMatch(/stop recording first/);
+    expect(picker()!.disabled).toBe(false);
+    await openMenu();
+    expect(applyRows()).toHaveLength(1);
+    expect(applyRows()[0]!.disabled).toBe(true);
+    expect(applyRows()[0]!.title).toMatch(/Stop recording/);
+    expect(host.querySelector('[data-testid="v3-track-preset-recording"]')!.textContent).toMatch(/Stop recording/);
+    await act(async () => { applyRows()[0]!.click(); });
+    expect(calls.some((c) => c.command === "apply_track_preset")).toBe(false);
   });
 
   it("shows the engine's refusal when an apply fails", async () => {
     applyResult = { ok: false, command: "apply_track_preset", error: "cannot apply a preset while recording -- stop recording first" };
     await mount(vocalSnapshot());
-    const select = picker()!;
-    select.value = FILE;
-    await act(async () => { select.dispatchEvent(new Event("change", { bubbles: true })); });
+    await openMenu();
+    await act(async () => { applyRows()[0]!.click(); });
     const alert = host.querySelector('[data-testid="v3-track-preset-error"]');
     expect(alert?.getAttribute("role")).toBe("alert");
     expect(alert?.textContent).toMatch(/while recording/);

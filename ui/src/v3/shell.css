@@ -282,6 +282,32 @@
 .v3-shell .trk .hd .ctl { display: flex; gap: 3px; }
 .v3-shell .preset-pick { max-width: 100%; min-width: 0; font-size: 11px; padding: 2px 6px; background: var(--surface2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; }
 .v3-shell .pr .preset-pick { margin: 2px 0 4px; width: 100%; }
+/* The inspector's Preset button and its menu (TrackPresetMenu.tsx). The menu borrows the
+   context menu's glass (.ctx-menu) but sits in the flow of the Plugins group: the inspector
+   scrolls, and a name field must not be clipped. */
+.v3-shell .preset-host { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.v3-shell .preset-host > .btn { align-self: flex-start; }
+.v3-shell .ctx-menu.preset-menu { position: static; width: 100%; box-sizing: border-box; box-shadow: none; }
+.v3-shell .preset-menu > .set-hint, .v3-shell .preset-item > .set-hint { padding: 4px 10px; }
+.v3-shell .preset-group-hd { padding: 6px 10px 2px; font-size: 9px; letter-spacing: var(--v2-tracking-caps); text-transform: uppercase; color: var(--fog-label); }
+.v3-shell .preset-line { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.v3-shell .preset-line .mi { flex: 1 1 auto; min-width: 0; gap: 6px; justify-content: flex-start; }
+.v3-shell .preset-line .mi .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v3-shell .preset-line > .btn { flex: 0 0 auto; }
+.v3-shell .preset-chip {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; font-size: 9px; white-space: nowrap;
+  color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.v3-shell .preset-actions { display: flex; flex-direction: column; margin: 0 0 4px 10px; padding-left: 4px; border-left: 1px solid var(--fog-line); }
+.v3-shell .preset-actions .mi { font-size: 11px; padding: 5px 8px; }
+.v3-shell .preset-confirm, .v3-shell .preset-save { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 8px; }
+.v3-shell .preset-menu .btn.danger { color: var(--v2-rec); border-color: color-mix(in srgb, var(--v2-rec) 45%, transparent); }
+.v3-shell .preset-name {
+  flex: 1 1 120px; min-width: 0; font-size: 11px; padding: 4px 6px; border-radius: 6px;
+  background: var(--surface2); color: var(--text); border: 1px solid var(--line);
+}
+.v3-shell .preset-name:focus-visible { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent); }
 .v3-shell .preset-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .v3-shell .preset-row .nm { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Multiplayer: a peer's lock. Badge + dimmed header + disabled controls; the backend guard

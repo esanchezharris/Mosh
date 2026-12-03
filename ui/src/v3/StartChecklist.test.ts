@@ -41,7 +41,19 @@ const presetStages = (file: string): Plugin[] => file === TUNED_FILE
   ? [stage("mosh.tuned-lead", "moshAutoTune", 0), stage("mosh.tuned-lead", "eq", 1), stage("mosh.tuned-lead", "compressor", 2)]
   : [stage("mosh.clean-lead", "highpass", 0), stage("mosh.clean-lead", "compressor", 1)];
 
+/** One of the singer's own saved presets, as list_presets names it and apply_track_preset
+ *  lands it: AutoTune (saved in G# minor) then a reverb, tagged "user.my-vox". */
+const OWN_FILE = "/presets-user/track-chain/user.my-vox.json";
+const OWN_ID = "user.my-vox";
+const G_SHARP = 8 / 11;
+const ownStages = (): Plugin[] => [
+  { ...stage(OWN_ID, "moshAutoTune", 0), params: [{ index: 0, name: "Key", value: G_SHARP, display: "G#/Ab" }, { index: 1, name: "Scale", value: 1, display: "Minor" }] },
+  stage(OWN_ID, "reverb", 1),
+].map((p) => ({ ...p, preset: { ...p.preset!, name: "My Vox" } })) as Plugin[];
+
 interface EngineOpts {
+  /** The library also holds the singer's own preset, as this role's default (or none). */
+  ownPreset?: { defaultFor: string[] };
   output?: string;
   tracks?: Track[];
   blockReason?: string;
@@ -143,18 +155,21 @@ function makeEngine(opts: EngineOpts = {}) {
         return ok(command, { presets: [
           { plugin: "track-chain", name: "mosh-clean-lead-v0", file: CLEAN_FILE, source: "bundled" },
           { plugin: "track-chain", name: "mosh-tuned-lead-v0", file: TUNED_FILE, source: "bundled" },
+          ...(opts.ownPreset ? [{ plugin: "track-chain", name: OWN_ID, file: OWN_FILE, source: "user", id: OWN_ID, title: "My Vox", valid: true, defaultFor: opts.ownPreset.defaultFor }] : []),
         ] });
       case "apply_track_preset": {
         const t = find(a.trackId);
         if (!t) return err(command, "no track");
-        if (a.file !== CLEAN_FILE && a.file !== TUNED_FILE) return err(command, "preset file not found");
+        const own = !!opts.ownPreset && a.file === OWN_FILE;
+        if (a.file !== CLEAN_FILE && a.file !== TUNED_FILE && !own) return err(command, "preset file not found");
         save();
-        const fresh = presetStages(String(a.file));
+        const fresh = own ? ownStages() : presetStages(String(a.file));
         const id = fresh[0]!.preset!.id;
+        // As the engine: a track carries one preset, so every tagged stage is replaced.
         const rack = t.plugins ?? [];
-        const owned = rack.filter((p) => p.preset?.id === id);
+        const owned = rack.filter((p) => !!p.preset);
         const at = owned.length > 0 ? rack.indexOf(owned[0]!) : rack.length;
-        const kept = rack.filter((p) => p.preset?.id !== id);
+        const kept = rack.filter((p) => !p.preset);
         t.plugins = [...kept.slice(0, at), ...fresh, ...kept.slice(at)];
         reindex(t);
         return ok(command, { trackId: t.id, presetId: id, stages: t.plugins.filter((p) => p.preset?.id === id).map((p) => ({ index: p.index })) });
@@ -173,6 +188,8 @@ function makeEngine(opts: EngineOpts = {}) {
         if (!p) return err(command, "plugin not found");
         save();
         (p as Plugin & { values?: Record<number, unknown> }).values = { ...(p as { values?: Record<number, unknown> }).values, [Number(a.paramIndex)]: a.value };
+        const param = p.params.find((q) => q.index === a.paramIndex);
+        if (param) param.value = Number(a.value);
         return ok(command);
       }
       case "set_input_monitor": {
@@ -702,6 +719,117 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     expect(engine.state.key).toEqual({ tonic: "A", mode: "minor" });
     expect(commands(from).filter((c) => c === "batch_begin" || c === "batch_end")).toEqual(["batch_begin", "batch_end"]);
     expect(presetIds(song().lead)).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
+  });
+
+  // ── the singer's own preset on the voice ────────────────────────────────────────────
+  /** Put the singer's own preset on the Lead (and, by default, on its Takes lane), as the
+   *  recording template does when it is this Mac's Lead default. */
+  const wearOwnPreset = async (lanes: string[] = ["Lead vocal", "Lead vocal · Takes"]) => {
+    for (const name of lanes) {
+      const t = engine.byName(name)!;
+      t.plugins = ownStages();
+      t.plugins.forEach((p, i) => { p.index = i; });
+    }
+    await act(async () => { await engine.refresh(); });
+    await settle();
+  };
+
+  it("Voice: the singer's own default on Lead and Takes is the selected sound, and Sounds right is live", async () => {
+    await boot({ ownPreset: { defaultFor: ["lead"] } });
+    await wearOwnPreset();
+    await click("v3-check-item-voice");
+    const own = must("v3-check-custom");
+    expect(own.getAttribute("aria-checked")).toBe("true");
+    expect(own.dataset.presetId).toBe(OWN_ID);
+    expect(own.querySelector("b")!.textContent).toBe("Your default: My Vox");
+    expect(must("v3-check-tuned").getAttribute("aria-checked")).toBe("false");
+    expect(must("v3-check-clean").getAttribute("aria-checked")).toBe("false");
+    expect(el("v3-check-fix-chain")).toBeNull();
+    expect(must("v3-check-voice-say").textContent).toContain("tuned");     // it carries AutoTune
+    expect(must<HTMLButtonElement>("v3-check-voice-ok").disabled).toBe(false);
+    await click("v3-check-voice-ok");
+    expect(stateOf("voice")).toBe("done");
+  });
+
+  it("Voice: a preset of the singer's own that is not the default reads 'Your preset'", async () => {
+    await boot({ ownPreset: { defaultFor: [] } });
+    await wearOwnPreset();
+    await click("v3-check-item-voice");
+    expect(must("v3-check-custom").querySelector("b")!.textContent).toBe("Your preset: My Vox");
+  });
+
+  it("Voice: with the Mosh chains on the voice there is no 'your preset' row and no standing key controls", async () => {
+    await boot({ ownPreset: { defaultFor: ["lead"] } });
+    await click("v3-check-item-voice");
+    expect(el("v3-check-custom")).toBeNull();
+    expect(el("v3-check-key")).toBeNull();       // Tuned Lead's key card opens from its button, as before
+  });
+
+  it("Voice: the key controls show for the singer's own AutoTune, start from the key it was saved with, and write the tuner without switching the sound", async () => {
+    await boot({ ownPreset: { defaultFor: ["lead"] } });
+    await wearOwnPreset();
+    await click("v3-check-item-voice");
+    expect(must("v3-check-key").dataset.mode).toBe("own");
+    expect(must<HTMLSelectElement>("v3-check-key-root").value).toBe("G#/Ab");   // the saved key, kept
+    expect(must<HTMLSelectElement>("v3-check-key-scale").value).toBe("Minor");
+    expect(el("v3-check-tuned-apply")).toBeNull();
+
+    await choose("v3-check-key-root", "A");
+    await choose("v3-check-key-scale", "Major");
+    const from = engine.calls.length;
+    await click("v3-check-key-apply");
+    const takesId = engine.byName("Lead vocal · Takes")!.id;
+    expect(commands(from)).toEqual(["batch_begin", "set_plugin_param", "set_plugin_param", "set_plugin_param", "set_plugin_param", "batch_end", "set_key"]);
+    expect(argsOf("set_plugin_param", from).map((a) => [a.trackId, a.index, a.paramIndex])).toEqual(
+      [[song().lead.id, 0, 0], [song().lead.id, 0, 1], [takesId, 0, 0], [takesId, 0, 1]]);
+    expect(argsOf("set_plugin_param", from)[0]!.value).toBeCloseTo(9 / 11, 6);
+    expect(argsOf("set_plugin_param", from)[1]!.value).toBe(0.5);
+    expect(engine.state.key).toEqual({ tonic: "A", mode: "major" });
+    expect(presetIds(song().lead)).toEqual([OWN_ID, OWN_ID]);                    // still their preset
+    expect(must("v3-check-note").textContent).toBe("The tuning follows A major.");
+    expect(must<HTMLSelectElement>("v3-check-key-root").value).toBe("A");
+  });
+
+  it("Voice: a preset of the singer's own with no AutoTune shows no key controls and does not say 'tuned'", async () => {
+    await boot({ ownPreset: { defaultFor: ["lead"] } });
+    for (const name of ["Lead vocal", "Lead vocal · Takes"]) engine.byName(name)!.plugins = ownStages().slice(1);
+    await act(async () => { await engine.refresh(); });
+    await settle();
+    await click("v3-check-item-voice");
+    expect(must("v3-check-custom").getAttribute("aria-checked")).toBe("true");
+    expect(el("v3-check-key")).toBeNull();
+    expect(must("v3-check-voice-say").textContent).not.toContain("tuned");
+    expect(must<HTMLButtonElement>("v3-check-voice-ok").disabled).toBe(false);
+  });
+
+  it("Voice: the singer's own preset on the Lead only blocks Sounds right, and Fix it puts the same preset on the Takes lane", async () => {
+    await boot({ ownPreset: { defaultFor: [] } });
+    await wearOwnPreset(["Lead vocal"]);
+    await click("v3-check-item-voice");
+    expect(must<HTMLButtonElement>("v3-check-voice-ok").disabled).toBe(true);
+    expect(must("v3-check-voice-ok").textContent).toBe("Finish your voice");
+    const from = engine.calls.length;
+    await act(async () => { must("v3-check-fix-chain").querySelector("button")!.click(); });
+    await settle();
+    const takes = engine.byName("Lead vocal · Takes")!;
+    expect(commands(from).filter((c) => c !== "list_presets")).toEqual(["apply_track_preset"]);   // same key already: nothing else
+    expect(argsOf("apply_track_preset", from)).toEqual([{ trackId: takes.id, file: OWN_FILE }]);
+    expect(presetIds(takes)).toEqual([OWN_ID, OWN_ID]);
+    expect(presetIds(song().lead)).toEqual([OWN_ID, OWN_ID]);                    // the Lead was not touched
+    expect(el("v3-check-fix-chain")).toBeNull();
+    expect(must<HTMLButtonElement>("v3-check-voice-ok").disabled).toBe(false);
+  });
+
+  it("Voice: Clean Lead still switches away from the singer's own preset, on the Lead and its Takes lane", async () => {
+    await boot({ ownPreset: { defaultFor: ["lead"] } });
+    await wearOwnPreset();
+    await click("v3-check-item-voice");
+    await click("v3-check-clean");
+    expect(presetIds(song().lead)).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);
+    expect(presetIds(engine.byName("Lead vocal · Takes")!)).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);
+    expect(el("v3-check-custom")).toBeNull();
+    expect(must("v3-check-clean").getAttribute("aria-checked")).toBe("true");
+    expect(el("v3-check-key")).toBeNull();
   });
 
   it("Voice: the Tuned card starts from the key the beat set for the song, and from nothing while the key is only the default", async () => {

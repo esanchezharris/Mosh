@@ -86,7 +86,7 @@ export interface PhoneLocal {
 }
 
 /** What the singer's voice goes through, read from the stages the presets tagged. */
-export type VoicePreset = "clean" | "tuned" | "lost-tuner" | "stacked" | "mixed" | "none";
+export type VoicePreset = "clean" | "tuned" | "custom" | "lost-tuner" | "stacked" | "mixed" | "none";
 
 /** Classify a track's chain by the Mosh preset stages on it. Exact stage counts: after
  *  #794, projects saved while AutoTune was dropped on relaunch can bring back SEVERAL
@@ -95,6 +95,11 @@ export function voicePresetOf(track: Track | undefined): VoicePreset {
   const plugins: Plugin[] = track?.plugins ?? [];
   const clean = plugins.filter((p) => p.preset?.id === PRESET_IDS.clean).length;
   const tuned = plugins.filter((p) => p.preset?.id === PRESET_IDS.tuned);
+  // One of the singer's own presets (save_track_preset), alone on the track: a sound in
+  // its own right. Beside a Mosh chain, or beside another of their own, it is a mix-up.
+  const own = new Set(plugins.map((p) => p.preset?.id)
+    .filter((id): id is string => !!id && id !== PRESET_IDS.clean && id !== PRESET_IDS.tuned));
+  if (own.size > 0) return own.size === 1 && clean === 0 && tuned.length === 0 ? "custom" : "mixed";
   if (clean > 0 && tuned.length > 0) return "mixed";
   if (tuned.length > 0) {
     const tuners = tuned.filter((p) => p.type === "moshAutoTune").length;
@@ -105,6 +110,29 @@ export function voicePresetOf(track: Track | undefined): VoicePreset {
   if (clean > PRESET_STAGES.clean) return "stacked";
   if (clean > 0) return "clean";
   return "none";
+}
+
+/** The singer's own preset on `track` (its id and the name it was saved under), when that
+ *  is the one preset the track carries; null for a Mosh chain, a mix, or none. */
+export function customPresetOf(track: Track | undefined): { id: string; name: string } | null {
+  if (voicePresetOf(track) !== "custom") return null;
+  const tag = (track?.plugins ?? []).find((p) => !!p.preset?.id)?.preset;
+  return tag ? { id: tag.id, name: tag.name } : null;
+}
+
+/** The Lead's sound is a whole one (Clean, Tuned, or one preset of the singer's own) and
+ *  the lane the mic is heard through carries the same one. */
+export function sameVoice(lead: Track | undefined, lane: Track | undefined): boolean {
+  const leadPreset = voicePresetOf(lead);
+  if (leadPreset !== "clean" && leadPreset !== "tuned" && leadPreset !== "custom") return false;
+  if (!lane || lane.id === lead?.id) return true;
+  if (voicePresetOf(lane) !== leadPreset) return false;
+  return leadPreset !== "custom" || customPresetOf(lane)?.id === customPresetOf(lead)?.id;
+}
+
+/** The track carries Mosh AutoTune, whatever preset (or none) put it there. */
+export function hasTuner(track: Track | undefined): boolean {
+  return (track?.plugins ?? []).some((p) => p.type === "moshAutoTune");
 }
 
 /** True when the track carries effects that are not a Mosh vocal preset (the producer's
@@ -237,11 +265,7 @@ export function voiceBlocker({ snapshot, ids, mic, chainNotRequired }: VoiceInpu
   if (mic === "denied" || mic === "restricted" || mic === "timed-out") return "Fix the microphone first";
   const lane = micLaneOf(snapshot, ids);
   if (!lane?.armed) return "Fix the microphone first";
-  if (!chainNotRequired) {
-    const leadPreset = voicePresetOf(lead);
-    if (leadPreset !== "clean" && leadPreset !== "tuned") return "Finish your voice";
-    if (lane.id !== lead.id && voicePresetOf(lane) !== leadPreset) return "Finish your voice";
-  }
+  if (!chainNotRequired && !sameVoice(lead, lane)) return "Finish your voice";
   return null;
 }
 
