@@ -748,14 +748,17 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
                "the read adds no line to the command log (" + String (logTotal()) + " vs " + String (logBeforeRead) + ")");
         check (songText() == songBeforeRead, "the read leaves the session block and every track exactly as they were");
 
-        // detect_clip_bpm still answers what it always did, and the two agree on this file
-        // (it is shorter than the 30 s both read the tempo from).
+        // detect_clip_bpm keeps its shape, and the two commands agree on this file (it is
+        // shorter than the 30 s both read the tempo from). They share one decode now, so
+        // this cannot show that detect_clip_bpm's numbers did not move: that is pinned
+        // against a copy of the old decode in tests/test_clip_analysis.cpp ("the shared
+        // decode gives detect_clip_bpm the numbers it always gave").
         {
             const auto plain = command (ops, "detect_clip_bpm", object ({ { "clipId", clipId } }));
             check (ok (plain) && (double) dataOf (plain).getProperty ("bpm", 0.0) == bpm
                        && (double) dataOf (plain).getProperty ("confidence", -1.0) == (double) analysis.getProperty ("bpmConfidence", -2.0)
                        && ! dataOf (plain).hasProperty ("key"),
-                   "detect_clip_bpm keeps its {clipId, bpm, confidence} shape and reads the same tempo" + why (plain));
+                   "detect_clip_bpm keeps its {clipId, bpm, confidence} shape and agrees with detect_clip_analysis" + why (plain));
         }
 
         // The same answer twice.
@@ -776,9 +779,10 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
             check (depth() == depthBeforeRead && logTotal() == logBeforeRead, "the refusals add no undo step and no log line");
         }
 
-        // The two halves the WebView bridge uses (WebBridge.cpp): the lookup alone on the
-        // message thread, then the listening on a worker. Together they must be the
-        // command, to the byte.
+        // The two MoshOps halves the WebView bridge uses: the lookup alone on the message
+        // thread, then the listening on a worker. Together they must be the command, to
+        // the byte. (The bridge's own glue between them, webview/ClipAnalysisHop.h, is not
+        // crossed here: tests/test_clip_analysis_hop.cpp drives it with fakes.)
         {
             const auto resolved = command (ops, "detect_clip_analysis", object ({ { "clipId", clipId }, { "__resolveOnly", true } }));
             const auto path = dataOf (resolved).getProperty ("file", var()).toString();

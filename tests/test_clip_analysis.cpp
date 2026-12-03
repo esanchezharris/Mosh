@@ -168,6 +168,105 @@ TEST_CASE ("clip analysis: the tempo is the first 30 seconds, however much the k
     REQUIRE (std::abs (whole.tempo.bpm - headOnly.bpm) < 0.01);
 }
 
+namespace
+{
+/** detect_clip_bpm's decode exactly as it was before it was shared with the key estimate
+    (MoshOps.Clips.cpp detectBpmFromFile at 878fcf9c), copied here on purpose: this is the
+    baseline the shared decode must still equal, so it must not call into ClipAnalysis.h. */
+struct OldDecode
+{
+    std::vector<float> mono;
+    double sampleRate = 0.0;
+    mosh::bpm::Estimate tempo;
+};
+
+OldDecode bpmAsBeforeTheSharedDecode (const juce::File& file)
+{
+    juce::AudioFormatManager fm; fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
+    if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0.0)
+        return {};
+
+    const double sr = reader->sampleRate;
+    const int chans = juce::jmax (1, (int) reader->numChannels);
+    const int n = (int) juce::jmin ((double) reader->lengthInSamples, sr * 30.0);
+    juce::AudioBuffer<float> buf (chans, n);
+    reader->read (&buf, 0, n, 0, true, chans > 1);
+    std::vector<float> mono ((size_t) n, 0.0f);
+    for (int c = 0; c < chans; ++c)
+    {
+        const float* p = buf.getReadPointer (c);
+        for (int i = 0; i < n; ++i) mono[(size_t) i] += p[i] / (float) chans;
+    }
+    return { mono, sr, mosh::bpm::estimate (mono.data(), n, sr) };
+}
+
+/** Two channels that differ: the click on the left, the bed on the right. */
+juce::File writeSplitWav (const juce::File& file, const std::vector<float>& left, const std::vector<float>& right)
+{
+    juce::AudioBuffer<float> buf (2, (int) left.size());
+    buf.copyFrom (0, 0, left.data(), (int) left.size());
+    buf.copyFrom (1, 0, right.data(), (int) right.size());
+    juce::WavAudioFormat format;
+    auto stream = file.createOutputStream();
+    if (stream == nullptr) return {};
+    std::unique_ptr<juce::AudioFormatWriter> writer (format.createWriterFor (stream.get(), kSr, 2u, 16, {}, 0));
+    if (writer == nullptr) return {};
+    stream.release();
+    const bool written = writer->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
+    writer.reset();
+    return written ? file : juce::File();
+}
+} // namespace
+
+TEST_CASE ("clip analysis: the shared decode gives detect_clip_bpm the numbers it always gave", "[clipanalysis]")
+{
+    // detect_clip_bpm now reads through decodeMono/tempoOf. Compared with the old loop,
+    // bit for bit: a short stereo file, a mono one, one whose two channels differ (the
+    // mixdown), and one longer than the 30 s window (the read length).
+    TempDir tmp;
+    std::vector<float> click ((size_t) (kSr * 24.0), 0.0f), bed (click.size(), 0.0f);
+    addClick (click, 97.0);
+    addFMinorBed (bed, 97.0);
+    std::vector<float> both (click);
+    for (size_t i = 0; i < both.size(); ++i) both[i] += bed[i];
+    std::vector<float> longer ((size_t) (kSr * 30.0), 0.0f), tail ((size_t) (kSr * 9.5), 0.0f);
+    addClick (longer, 103.0);
+    addClick (tail, 141.0);
+    longer.insert (longer.end(), tail.begin(), tail.end());
+
+    const juce::File files[] = {
+        writeWav (tmp.dir.getChildFile ("stereo.wav"), both),
+        writeWav (tmp.dir.getChildFile ("mono.wav"), both, 1),
+        writeSplitWav (tmp.dir.getChildFile ("split.wav"), click, bed),
+        writeWav (tmp.dir.getChildFile ("longer.wav"), longer),
+    };
+    for (const auto& file : files)
+    {
+        REQUIRE (file.existsAsFile());
+        const auto old = bpmAsBeforeTheSharedDecode (file);
+        const auto before = old.tempo;
+        const auto decoded = mosh::clipanalysis::decodeMono (file, mosh::clipanalysis::kTempoSeconds);
+        const auto now = mosh::clipanalysis::tempoOf (decoded);
+        // The samples themselves: the same count (not one short), the same mixdown, the same rate.
+        CHECK (decoded.sampleRate == old.sampleRate);
+        CHECK (decoded.samples.size() == old.mono.size());
+        CHECK (decoded.samples == old.mono);
+        CHECK (old.mono.size() == (size_t) std::min (30.0 * kSr, (double) (file == files[3] ? longer.size() : both.size())));
+        const auto withKey = mosh::clipanalysis::analyseFile (file).tempo; // detect_clip_analysis: a 45 s decode
+        INFO (file.getFileName() << ": before " << before.bpm << " / " << before.confidence << ", now " << now.bpm << " / "
+              << now.confidence << ", with the key " << withKey.bpm << " / " << withKey.confidence);
+        CHECK (before.bpm > 0.0);
+        CHECK (now.bpm == before.bpm);
+        CHECK (now.confidence == before.confidence);
+        CHECK (withKey.bpm == before.bpm);
+        CHECK (withKey.confidence == before.confidence);
+    }
+    // The split file is the one a wrong mixdown would move: its left channel alone reads differently.
+    CHECK (bpmAsBeforeTheSharedDecode (files[2]).tempo.confidence
+           != mosh::bpm::estimate (click.data(), (int) click.size(), kSr).confidence);
+}
+
 TEST_CASE ("clip analysis: a file that is not audio is unreadable, not a crash", "[clipanalysis]")
 {
     TempDir tmp;

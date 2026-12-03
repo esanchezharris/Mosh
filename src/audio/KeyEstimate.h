@@ -6,13 +6,15 @@
 // What it does, in order:
 //   1. low-passes and decimates to about 11 kHz, and reads at most the first 45 s;
 //   2. takes a Hann STFT (4096 points, ~0.37 s, a quarter-frame hop) and keeps, per frame,
-//      the spectral peaks between 55 and 2000 Hz that stand well above the frame's median,
-//      have a valley on both sides, and are there in a neighbouring frame too;
-//   3. decides whether there is any pitch to speak of (the TONALNESS gate below) BEFORE it
-//      correlates anything. Unpitched material stops here with no key;
+//      the spectral peaks up to 2000 Hz that stand well above the median of the spectrum
+//      around them, have a valley on both sides, and are there in a neighbouring frame too;
+//   3. decides, from the peaks between 55 and 2000 Hz, whether there is any pitch to speak
+//      of (the TONALNESS gate below) BEFORE it correlates anything. Unpitched material
+//      stops here with no key;
 //   4. finds how far the beat sits from A = 440 Hz (kept internal), discounts peaks that
-//      a lower peak explains as its overtone, folds the rest to twelve pitch classes, and
-//      correlates that profile with the 24 rotations of one major and one minor profile.
+//      a lower peak (down to 27 Hz: an 808's root) explains as its overtone, folds the rest
+//      to twelve pitch classes, and correlates that profile with the 24 rotations of one
+//      major and one minor profile.
 //
 // Why the gate is not the correlation: the best of 24 correlations over twelve random
 // bins is typically 0.5 to 0.7, so "r below some floor" cannot tell noise from music.
@@ -28,10 +30,13 @@
 //   - Relative major/minor are confused (A minor for C major and back). Harmless to
 //     AutoTune: the note set is the same.
 //   - Modal beats (phrygian, dorian) land on the nearest major or minor, one note off.
-//   - A tuned 808 (or any single sustained note, a long tuned kick included) on its own
-//     reports its own note as the tonic.
-//   - Unpitched drums give no key. So does a beat whose pitched part is too sparse, too
-//     short-noted or too far out of tune with itself to pass the gate.
+//   - A tuned 808 (or any single sustained note with overtones, a long distorted kick
+//     included) on its own reports its own note as the tonic.
+//   - A loud kick that rings at one pitch is heard as that note: it cannot move the tuning
+//     or close the gate, but enough of it can tip major against minor.
+//   - Unpitched drums give no key. So does one bare sine (a tom, a clean sub with nothing
+//     over it), and a beat whose pitched part is too sparse, too short-noted or too far
+//     out of tune with itself to pass the gate.
 //   - A beat halfway between two tunings (about 50 cents off A = 440) reports one of the
 //     two neighbouring keys.
 //   - Only the first 45 s is heard; a key change is not followed.
@@ -43,6 +48,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <utility>
 #include <vector>
 
 namespace mosh::key
@@ -62,8 +68,18 @@ constexpr int kHop = 1024;
 constexpr double kLowHz = 55.0;
 constexpr double kHighHz = 2000.0;
 
-// A peak has to be this many times the median magnitude of its frame's 55-2000 Hz band.
-// White noise tops out near 3 to 4 times its median, so 8 leaves noise with no peaks.
+// Peaks are also looked for from here up to kLowHz. Most 808 roots sit between C1 and A1
+// (32.7 to 55 Hz), and their fifth partial (a major third over the root) is well inside
+// the band above: without the root to explain it, it reads as a note of its own. These low
+// peaks explain overtones and are folded into the profile, but the gate does not count
+// them: down there a kick's thump and a note look too much alike.
+constexpr double kDiscountLowHz = 27.0;
+
+// A peak has to be this many times the median magnitude of the spectrum AROUND it (an
+// octave either side, taken per half-octave band). Noise tops out near 3 to 4 times its
+// median, so 8 leaves noise with no peaks. The median is local because a whole-band one
+// sits near 1 kHz: under noise that falls with frequency (brown noise, a drum loop with a
+// heavy low end) every low bin would already stand 8 times clear of it.
 constexpr double kPeakToMedian = 8.0;
 // ... within 30 dB of the frame's strongest peak,
 constexpr double kPeakFloor = 0.03;
@@ -78,8 +94,19 @@ constexpr double kStableSemitones = 0.3;
 // second part is what stops a fast click or hat roll: a click train is a comb of evenly
 // spaced partials, sharp and steady in every frame, but they fall anywhere between the
 // semitones, while notes played on one instrument tuning cluster at one offset.
+//
+// Each frame has one vote on the tuning, shared among its peaks by the square root of their
+// magnitude (as the pitch-class fold weights them): a kick that rings between the semitones
+// is then one voice among the instruments however loud it is, and can neither take the
+// tuning over nor spoil the agreement of a plainly tonal beat.
 constexpr double kMinTonalFraction = 0.2;
 constexpr double kMinTuningAgreement = 0.45;
+// A key also needs at least three pitch classes among its peaks, each with this share of
+// the total. One dying sine (a tom, a snare's body, a kick that rings) is a single pitch
+// class that agrees with itself perfectly; it says nothing about major or minor. A single
+// NOTE with overtones still passes: its third and fifth partials are two more classes.
+constexpr int kMinPitchClasses = 3;
+constexpr double kPitchClassShare = 0.05;
 
 // Overtones 2..7 of a lower peak in the same frame are discounted before the fold.
 constexpr int kOvertones = 7;
@@ -101,6 +128,7 @@ struct Peak
     double mag = 0.0;
     double own = 0.0;   // mag less what lower partials in the frame explain as their overtone
     bool stable = false;
+    bool sub = false;   // below kLowHz: explains overtones and is folded, but has no say in the gate
 };
 
 struct Analysis
@@ -110,6 +138,7 @@ struct Analysis
     double tonalFraction = 0.0;   // audible frames holding at least one stable peak
     double tuningAgreement = 0.0; // 0 = peaks anywhere between semitones, 1 = all at one offset
     double tuningSemitones = 0.0; // -0.5..0.5, how far the beat sits from A = 440
+    int pitchClasses = 0;         // pitch classes holding kPitchClassShare of the peaks or more
     bool tonal = false;           // the gate's answer
 };
 
@@ -166,9 +195,23 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
 
     const double binHz = rate / (double) kFftSize;
     const int valley = 6;
-    const int lo = std::max (valley + 1, (int) std::ceil (kLowHz / binHz));
+    const int subLo = std::max (valley + 1, (int) std::ceil (kDiscountLowHz / binHz));
+    const int lo = std::max (subLo, (int) std::ceil (kLowHz / binHz));
     const int hi = std::min (kFftSize / 2 - valley - 2, (int) std::floor (std::min (kHighHz, 0.45 * rate) / binHz));
     if (hi - lo < 16) return out;
+
+    // Half-octave bands from subLo up; each has the median of the octave either side of it.
+    std::vector<int> bandOf ((size_t) (hi + 1), 0);
+    std::vector<std::pair<int, int>> bandWindow; // first and last bin the band's median is taken over
+    for (int b = 0; ; ++b)
+    {
+        const double from = (double) subLo * std::pow (2.0, 0.5 * (double) b);
+        if (from > (double) hi) break;
+        const double centre = from * std::pow (2.0, 0.25);
+        bandWindow.push_back ({ std::max (subLo, (int) std::floor (0.5 * centre)), std::min (hi, (int) std::ceil (2.0 * centre)) });
+        for (int k = (int) std::ceil (from); k <= hi && (double) k < from * std::sqrt (2.0); ++k) bandOf[(size_t) k] = b;
+    }
+    std::vector<double> bandMedian (bandWindow.size(), 0.0);
 
     std::vector<double> window ((size_t) kFftSize);
     for (int i = 0; i < kFftSize; ++i)
@@ -194,19 +237,22 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
         if (! (rms[(size_t) f] > kSilentRms)) continue;
 
         bpm::detail::fft (buf);
-        for (int k = lo - valley - 1; k <= hi + valley + 1; ++k) mag[(size_t) k] = std::abs (buf[(size_t) k]);
+        for (int k = subLo - valley - 1; k <= hi + valley + 1; ++k) mag[(size_t) k] = std::abs (buf[(size_t) k]);
 
-        sorted.assign (mag.begin() + lo, mag.begin() + hi + 1);
-        const auto mid = sorted.begin() + (std::ptrdiff_t) (sorted.size() / 2);
-        std::nth_element (sorted.begin(), mid, sorted.end());
-        const double median = *mid;
         const double top = *std::max_element (mag.begin() + lo, mag.begin() + hi + 1);
-        const double need = std::max (kPeakToMedian * median, kPeakFloor * top);
         if (! (top > 0.0)) continue;
+        for (size_t b = 0; b < bandWindow.size(); ++b)
+        {
+            sorted.assign (mag.begin() + bandWindow[b].first, mag.begin() + bandWindow[b].second + 1);
+            const auto mid = sorted.begin() + (std::ptrdiff_t) (sorted.size() / 2);
+            std::nth_element (sorted.begin(), mid, sorted.end());
+            bandMedian[b] = *mid;
+        }
 
-        for (int k = lo; k <= hi; ++k)
+        for (int k = subLo; k <= hi; ++k)
         {
             const double b = mag[(size_t) k];
+            const double need = std::max (kPeakToMedian * bandMedian[(size_t) bandOf[(size_t) k]], kPeakFloor * top);
             if (! (b >= need) || ! (b > mag[(size_t) k - 1]) || ! (b >= mag[(size_t) k + 1])) continue;
             double below = b, above = b;
             for (int d = 3; d <= valley; ++d)
@@ -221,7 +267,7 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
             const double denom = a - 2.0 * lb + c;
             const double shift = denom < 0.0 ? std::clamp (0.5 * (a - c) / denom, -0.5, 0.5) : 0.0;
             const double hz = ((double) k + shift) * binHz;
-            peaks[(size_t) f].push_back ({ 69.0 + 12.0 * std::log2 (hz / 440.0), b, 0.0, false });
+            peaks[(size_t) f].push_back ({ 69.0 + 12.0 * std::log2 (hz / 440.0), b, 0.0, false, k < lo });
         }
     }
 
@@ -243,25 +289,54 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
             continue;
         }
         ++out.audibleFrames;
-        bool any = false;
+        double frameRe = 0.0, frameIm = 0.0, frameWeight = 0.0;
         for (auto& p : peaks[(size_t) f])
         {
             p.stable = hasNear (f - 1, p.pitch) || hasNear (f + 1, p.pitch);
-            if (! p.stable) continue;
-            any = true;
+            if (! p.stable || p.sub) continue;
             const double turn = 2.0 * M_PI * (p.pitch - std::round (p.pitch));
-            re += p.mag * std::cos (turn);
-            im += p.mag * std::sin (turn);
-            weight += p.mag;
+            const double w = std::sqrt (p.mag);
+            frameRe += w * std::cos (turn);
+            frameIm += w * std::sin (turn);
+            frameWeight += w;
         }
-        if (any) ++tonalFrames;
+        if (! (frameWeight > 0.0)) continue;
+        ++tonalFrames;
+        re += frameRe / frameWeight;
+        im += frameIm / frameWeight;
+        weight += 1.0;
     }
     if (out.audibleFrames == 0 || ! (weight > 0.0)) return out;
 
     out.tonalFraction = (double) tonalFrames / (double) out.audibleFrames;
     out.tuningAgreement = std::sqrt (re * re + im * im) / weight;
     out.tuningSemitones = std::atan2 (im, re) / (2.0 * M_PI);
-    out.tonal = out.tonalFraction >= kMinTonalFraction && out.tuningAgreement >= kMinTuningAgreement;
+
+    // How many pitch classes the peaks cover, before any overtone is discounted.
+    {
+        std::array<double, 12> classes {};
+        double total = 0.0;
+        for (int f = 0; f < frames; ++f)
+        {
+            std::array<double, 12> v {};
+            double sum = 0.0;
+            for (const auto& p : peaks[(size_t) f])
+            {
+                if (! p.stable || p.sub) continue;
+                const double w = std::sqrt (p.mag);
+                v[(size_t) ((((int) std::lround (p.pitch - out.tuningSemitones)) % 12 + 12) % 12)] += w;
+                sum += w;
+            }
+            if (! (sum > 0.0)) continue;
+            for (int i = 0; i < 12; ++i) classes[(size_t) i] += v[(size_t) i] / sum;
+            total += 1.0;
+        }
+        for (const double c : classes)
+            if (total > 0.0 && c >= kPitchClassShare * total) ++out.pitchClasses;
+    }
+
+    out.tonal = out.tonalFraction >= kMinTonalFraction && out.tuningAgreement >= kMinTuningAgreement
+                && out.pitchClasses >= kMinPitchClasses;
     if (! out.tonal) return out;
 
     // Fold to pitch classes. Each frame counts once, so one loud hit cannot run the profile.
@@ -272,20 +347,25 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
         auto& row = peaks[(size_t) f]; // ascending in pitch
         for (size_t i = 0; i < row.size(); ++i)
         {
-            // Take out what the partials below would put here if this were their overtone
-            // (a 1/h roll-off, the richest ordinary tone). Without this a bass note's fifth
-            // partial reads as a major third and pulls a minor key towards its major.
+            // Take out what the partials below would put here if this were their overtone:
+            // a 1/h roll-off, an ordinary rich tone, for the octaves and fifths (partials
+            // 2, 3, 4, 6), and 1/sqrt(h), a driven 808, for the 5th and 7th. Those two are
+            // the ones that land on a note of their own: a bass note's fifth partial reads
+            // as a major third and pulls a minor key towards its parallel major.
             double own = row[i].mag;
             for (int h = 2; h <= kOvertones && own > 0.0; ++h)
             {
                 const double under = row[i].pitch - 12.0 * std::log2 ((double) h);
+                const double share = (h == 5 || h == 7) ? 1.0 / std::sqrt ((double) h) : 1.0 / (double) h;
                 for (size_t j = 0; j < i; ++j)
-                    if (std::abs (row[j].pitch - under) <= kOvertoneSemitones) own -= row[j].own / (double) h;
+                    if (std::abs (row[j].pitch - under) <= kOvertoneSemitones) own -= row[j].own * share;
             }
             row[i].own = std::max (0.0, own);
         }
         for (const auto& p : row)
         {
+            // A low root is folded like any other note (it is the bass, the strongest cue
+            // there is), so its overtones are discounted exactly as an in-band note's are.
             if (! p.stable || ! (p.own > 0.0)) continue;
             const int pc = (((int) std::lround (p.pitch - out.tuningSemitones)) % 12 + 12) % 12;
             const double w = std::sqrt (p.own);

@@ -77,7 +77,8 @@ enum class Shape { primary, relativeProne };
     primary:       I-IV-V-I, or i-iv-v-i in minor (every note of the scale, tonic heaviest).
     relativeProne: i-VI-VII-i, whose chords are also vi-IV-V of the relative major. */
 std::vector<float> progression (int tonic, bool minor, double sr = 44100.0, double refA = 440.0,
-                                double seconds = 14.4, Shape shape = Shape::primary, Timbre timbre = Timbre::saw)
+                                double seconds = 14.4, Shape shape = Shape::primary, Timbre timbre = Timbre::saw,
+                                int bassMidi = 36)
 {
     std::vector<float> y ((size_t) (seconds * sr), 0.0f);
     const int third = minor ? 3 : 4;
@@ -91,7 +92,7 @@ std::vector<float> progression (int tonic, bool minor, double sr = 44100.0, doub
         tone (y, sr, root, at, step, 0.10, refA, timbre);
         tone (y, sr, root + thirds[c % 4], at, step, 0.10, refA, timbre);
         tone (y, sr, root + 7, at, step, 0.10, refA, timbre);
-        tone (y, sr, 36 + tonic, at, step, 0.20, refA, timbre);
+        tone (y, sr, bassMidi + tonic, at, step, 0.20, refA, timbre);
     }
     return y;
 }
@@ -125,6 +126,57 @@ void addDrums (std::vector<float>& y, double sr)
         burst (y, sr, (double) b * beat, 0.05, 0.01, &noise, 0.15);
         burst (y, sr, ((double) b + 0.5) * beat, 0.05, 0.01, &noise, 0.15);
     }
+}
+
+/** A kick that rings at one pitch: a sine at `hz` dying away over `tau` seconds, every
+    `every` seconds. Unlike burst()'s kick it does not sweep, so it has a pitch of its own. */
+void addRingingKick (std::vector<float>& y, double sr, double hz, double gain, double tau = 0.1, double every = 60.0 / 92.0)
+{
+    const double seconds = (double) y.size() / sr;
+    const auto n = (size_t) (std::min (every, 6.0 * tau) * sr);
+    for (int b = 0; (double) b * every < seconds; ++b)
+    {
+        const auto i0 = (size_t) std::llround ((double) b * every * sr);
+        for (size_t i = 0; i < n && i0 + i < y.size(); ++i)
+        {
+            const double t = (double) i / sr;
+            y[i0 + i] += (float) (gain * std::exp (-t / tau) * std::sin (2.0 * M_PI * hz * t));
+        }
+    }
+}
+
+double peakOf (const std::vector<float>& y)
+{
+    double top = 0.0;
+    for (const float v : y) top = std::max (top, (double) std::abs (v));
+    return top;
+}
+
+/** Noise whose spectrum falls with frequency: pink (-3 dB an octave) or brown (-6 dB). */
+std::vector<float> tiltedNoise (double seconds, double sr, bool brown, uint32_t seed = 7)
+{
+    Noise noise;
+    noise.s = seed;
+    std::vector<float> y ((size_t) (seconds * sr));
+    double b0 = 0.0, b1 = 0.0, b2 = 0.0, acc = 0.0;
+    for (auto& v : y)
+    {
+        const double w = noise.next();
+        if (brown)
+        {
+            acc = 0.995 * acc + 0.05 * w; // a leaky integrator
+            v = (float) acc;
+        }
+        else
+        {
+            // Paul Kellet's economy pink filter.
+            b0 = 0.99765 * b0 + w * 0.0990460;
+            b1 = 0.96300 * b1 + w * 0.2965164;
+            b2 = 0.57000 * b2 + w * 1.0526913;
+            v = (float) (0.2 * (b0 + b1 + b2 + w * 0.1848));
+        }
+    }
+    return y;
 }
 
 Estimate keyOf (const std::vector<float>& y, double sr = 44100.0)
@@ -353,6 +405,109 @@ TEST_CASE ("key estimate: silence, noise and unpitched clicks give no key", "[ke
         // The same note held through most of it is one (the documented single-note limit).
         for (int i = 0; i < 10; ++i) tone (y, sr, 53, 1.0 + (double) i, 0.95, 0.3, 440.0);
         CHECK (keyOf (y).tonic == 5);
+    }
+}
+
+TEST_CASE ("key estimate: a bass below 55 Hz does not turn a minor beat major", "[key]")
+{
+    // Most 808 roots sit between C1 and A1 (32.7 to 55 Hz), under the band the key is read
+    // from. Their overtones are in it, and the fifth one is a major third above the root:
+    // undiscounted, a driven 808 on F1 puts an A natural into every frame of F minor.
+    for (const auto timbre : { Timbre::bright, Timbre::saw })
+        for (int tonic = 0; tonic < 12; ++tonic)
+        {
+            const auto y = progression (tonic, true, 44100.0, 440.0, 14.4, Shape::primary, timbre, 24);
+            const auto e = keyOf (y);
+            INFO ("timbre " << (int) timbre << ": played " << name (tonic, true) << " over a bass at "
+                  << 440.0 * std::pow (2.0, (24.0 + tonic - 69.0) / 12.0) << " Hz, heard " << name (e)
+                  << " (confidence " << e.confidence << ", margin " << e.margin << ")");
+            CHECK (e.tonic == tonic);
+            CHECK (e.minor);
+        }
+    // The low root is folded on the same tuning as everything else.
+    for (const double refA : { 432.0, 448.0 })
+    {
+        const auto e = keyOf (progression (5, true, 44100.0, refA, 14.4, Shape::primary, Timbre::bright, 24));
+        INFO ("A = " << refA << ": F minor over F1 heard as " << name (e));
+        CHECK (e.tonic == 5);
+        CHECK (e.minor);
+    }
+    // And the major stays major.
+    for (int tonic = 0; tonic < 12; ++tonic)
+    {
+        const auto e = keyOf (progression (tonic, false, 44100.0, 440.0, 14.4, Shape::primary, Timbre::bright, 24));
+        INFO ("played " << name (tonic, false) << " over a low bass, heard " << name (e));
+        CHECK (e.tonic == tonic);
+        CHECK_FALSE (e.minor);
+    }
+}
+
+TEST_CASE ("key estimate: a loud kick ringing between the semitones does not take the key away", "[key]")
+{
+    // The kick is one source among many, however loud: it must neither out-vote the
+    // instruments on the tuning (the notes would be rounded against the kick's grid) nor
+    // spoil the agreement so that a plainly tonal beat reads as "no key".
+    constexpr double sr = 44100.0;
+    for (const double cents : { -45.0, -40.0, 40.0, 45.0 })
+        for (const double gainDb : { 0.0, 6.0, 12.0 })
+        {
+            auto y = progression (5, true);
+            const double bed = peakOf (y);
+            // 58.27 Hz is A#1; `cents` away from it is between two semitones. The gain is
+            // the kick's peak against the peak of everything else together.
+            addRingingKick (y, sr, 58.27 * std::pow (2.0, cents / 1200.0), bed * std::pow (10.0, gainDb / 20.0));
+            const auto a = mosh::key::detail::analyse (y.data(), (int) y.size(), sr);
+            const auto e = keyOf (y);
+            INFO ("kick " << cents << " cents off, " << gainDb << " dB over the bed: heard " << name (e)
+                  << " (tuning agreement " << a.tuningAgreement << ", tuning " << a.tuningSemitones << ")");
+            CHECK (a.tonal);
+            CHECK (a.tuningAgreement > 0.7);
+            CHECK (std::abs (a.tuningSemitones) < 0.05);
+            CHECK (e.tonic == 5);
+            // The kick is still a pitch (an A#, the fourth), and at +12 dB there is enough
+            // of it to tip the mode. The key's letter and the tuning are what must hold.
+            if (gainDb <= 6.0) CHECK (e.minor);
+        }
+}
+
+TEST_CASE ("key estimate: tilted noise and single-partial drums give no key", "[key]")
+{
+    constexpr double sr = 44100.0;
+    SECTION ("pink and brown noise, 2 s and 45 s")
+    {
+        for (const bool brown : { false, true })
+            for (const double seconds : { 2.0, 45.0 })
+                for (const uint32_t seed : { 7u, 1234567u, 99u })
+                {
+                    const auto y = tiltedNoise (seconds, sr, brown, seed);
+                    const auto a = mosh::key::detail::analyse (y.data(), (int) y.size(), sr);
+                    INFO ((brown ? "brown" : "pink") << " noise, " << seconds << " s, seed " << seed << ": tonal fraction "
+                          << a.tonalFraction << ", agreement " << a.tuningAgreement);
+                    CHECK (keyOf (y).tonic == -1);
+                    CHECK (a.tonalFraction < mosh::key::kMinTonalFraction);
+                }
+    }
+    SECTION ("a tom or snare one-shot: one dying partial")
+    {
+        for (const double hz : { 98.0, 147.0, 185.0, 220.0 }) // in tune with A = 440 on purpose
+            for (const double seconds : { 0.6, 1.0 })
+            {
+                std::vector<float> y ((size_t) (seconds * sr), 0.0f);
+                addRingingKick (y, sr, hz, 0.8, 0.25, 10.0);
+                const auto a = mosh::key::detail::analyse (y.data(), (int) y.size(), sr);
+                INFO (hz << " Hz one-shot, " << seconds << " s: tonal fraction " << a.tonalFraction << ", agreement "
+                      << a.tuningAgreement << ", pitch classes " << a.pitchClasses);
+                CHECK (keyOf (y).tonic == -1);
+            }
+    }
+    SECTION ("a drum loop whose kick rings at one pitch")
+    {
+        std::vector<float> y ((size_t) (12.0 * sr), 0.0f);
+        addDrums (y, sr);
+        addRingingKick (y, sr, 55.0, 0.8, 0.15); // A1, dead in tune
+        const auto a = mosh::key::detail::analyse (y.data(), (int) y.size(), sr);
+        INFO ("tonal fraction " << a.tonalFraction << ", agreement " << a.tuningAgreement << ", pitch classes " << a.pitchClasses);
+        CHECK (keyOf (y).tonic == -1);
     }
 }
 

@@ -548,8 +548,11 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
   170 ms (WAV) to 226 ms (MP3) on an M1 Max: the bridge sends the command through
   `MoshOps::execute()` with a private `__resolveOnly` arg (clip → file, behind the usual
   chokepoints) and runs `MoshOps::clipAnalysisResult` on a worker (`setClipAnalysisWorker`).
-  Selftest, remote and conformance callers get both halves inline; the result is the same
-  envelope either way (BEAT-KEY compares them).
+  Selftest, remote and conformance callers get both halves inline. BEAT-KEY checks that the two
+  MoshOps halves together equal the inline command; it does not cross the bridge. The bridge's
+  own glue (`src/webview/ClipAnalysisHop.h`: rewrap, lookup, worker, answer on the message
+  thread) is driven with fakes in `MoshTests "[clipanalysishop]"`, which also pins the
+  `setClipAnalysisWorker` wiring in `Main.cpp`. No test runs the hop inside a real WebView.
 - Snapshot, additive: `session.key.explicit` is true once the project holds a stored tonic
   (`set_key`), so the A minor the engine reports for a new song can be told from a key somebody
   chose.

@@ -1,4 +1,5 @@
 #include "WebBridge.h"
+#include "ClipAnalysisHop.h"
 #include "UiResourcePathGuard.h"
 #include "WebViewCursor.h"
 #include "../agent/CertifiedSkillLoader.h"
@@ -317,49 +318,25 @@ juce::WebBrowserComponent::Options WebBridge::buildOptions()
                         return;
                     }
 
-                    // detect_clip_analysis reads a beat's tempo and key: a decode and
-                    // about 3,400 FFTs, 0.17 s for a WAV and 0.23 s for an MP3 on an
-                    // M1 Max (measured 2026-12-02). Too long for the message thread, so
-                    // it is split. The clip lookup goes through the ordinary seam first
-                    // (args.__resolveOnly), which keeps every chokepoint in
-                    // MoshOps::execute() in force: an open agent transaction, a lock or
-                    // a busy render refuses it here exactly as it refuses the inline
-                    // command. Only a resolved file goes to the worker, which holds no
-                    // engine pointer; a project swap or an undo while it listens cannot
-                    // hurt it, and the UI drops an answer for a clip that is gone.
-                    if (safeName == "detect_clip_analysis" && clipAnalysisWorker != nullptr)
+                    // detect_clip_analysis listens to a beat for about 0.2 s: too long for
+                    // the message thread. The lookup goes through the ordinary seam here
+                    // (args.__resolveOnly), the listening runs on a worker, and the answer
+                    // comes back on the message thread: webview/ClipAnalysisHop.h, which
+                    // MoshTests drives with fakes. Main.cpp sets the worker; without one
+                    // the command would run inline, which is a wiring fault, so say so.
+                    if (safeName == "detect_clip_analysis")
                     {
-                        const auto command = args[0];
-                        auto* rewrapped = new juce::DynamicObject();
-                        if (auto* envelope = command.getDynamicObject())
-                            for (const auto& p : envelope->getProperties())
-                                rewrapped->setProperty (p.name, p.value);
-                        auto* newArgs = new juce::DynamicObject();
-                        if (auto* obj = command.getProperty ("args", juce::var()).getDynamicObject())
-                            for (const auto& p : obj->getProperties())
-                                newArgs->setProperty (p.name, p.value);
-                        newArgs->setProperty ("__resolveOnly", true);
-                        rewrapped->setProperty ("args", juce::var (newArgs));
-
-                        const auto resolved = commandHandler (juce::var (rewrapped));
-                        if (! (bool) resolved.getProperty ("ok", false))
+                        if (clipAnalysisWorker != nullptr)
                         {
-                            completion (resolved);
+                            mosh::bridge::runClipAnalysis (
+                                args[0], commandHandler, clipAnalysisWorker,
+                                [] (mosh::bridge::Job job) { juce::Thread::launch (std::move (job)); },
+                                [] (mosh::bridge::Job job) { juce::MessageManager::callAsync (std::move (job)); },
+                                completion);
                             return;
                         }
-                        const auto data = resolved.getProperty ("data", juce::var());
-                        const auto clipId = data.getProperty ("clipId", juce::var()).toString();
-                        const auto filePath = data.getProperty ("file", juce::var()).toString();
-                        auto worker = clipAnalysisWorker;
-                        juce::Thread::launch ([worker, clipId, filePath, completion]() mutable
-                        {
-                            auto result = worker (clipId, filePath);
-                            juce::MessageManager::callAsync ([completion, result]() mutable
-                            {
-                                completion (result);
-                            });
-                        });
-                        return;
+                        jassertfalse;
+                        juce::Logger::writeToLog ("WebBridge: detect_clip_analysis has no worker; listening on the message thread");
                     }
                     completion (commandHandler (args[0]));
                 }
