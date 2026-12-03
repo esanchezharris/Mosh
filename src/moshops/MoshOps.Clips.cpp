@@ -1341,7 +1341,8 @@ juce::var MoshOps::cmdDetectClipAnalysis (const juce::var& args)
     // pre-dispatch). The other, clipAnalysisResult, decodes and listens: about 0.17 s for
     // a WAV and 0.23 s for an MP3 on an M1 Max, measured 2026-12-02, too long to hold the
     // message thread. The WebView bridge therefore asks for this half alone
-    // (args.__resolveOnly, private to WebBridge.cpp) and runs the other on a worker.
+    // (args.__resolveOnly, added by the hop in src/webview/ClipAnalysisHop.h) and runs the other
+    // on a worker.
     // Every other caller (selftest, remote, conformance) gets both halves inline.
     const auto id = args.getProperty ("clipId", var()).toString();
     auto* wave = dynamic_cast<te::WaveAudioClip*> (findClip (id));

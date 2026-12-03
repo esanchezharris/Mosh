@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { clampBpm, doubleBpm, formatBpm, halveBpm, MAX_BPM, MIN_BPM } from "./beatImport";
 import {
-  acceptLabel, keyLabelOf, keyOfChoice, sessionVoiceKey, suggestionLine,
+  acceptLabel, keyLabelOf, keyOfChoice, keyTooUnsureToFill, sessionVoiceKey, suggestionLine,
   type BeatKey, type BeatProposal,
 } from "./beatSuggest";
 import { AUTOTUNE_KEYS } from "./startFlow";
@@ -49,9 +49,15 @@ const FALLBACK_KEY_LABEL = AUTOTUNE_KEYS[0];
 
 /** The key half of the form for a proposal: what was heard, else (nothing analysed yet) the
  *  key somebody already chose for the song, else No key. A beat that WAS listened to and
- *  had no key starts on No key, whatever the song's key is. */
+ *  had no key starts on No key, whatever the song's key is. So does one whose key was
+ *  little better than a coin toss (keyTooUnsureToFill): the Key menu rests on the guess,
+ *  the line names it, but Scale is No key, so the button writes no key until one is picked. */
 export function beatFormKey(proposal: BeatProposal | null, sessionKey: SessionKey | null | undefined): Pick<BeatFormValue, "keyLabel" | "scale"> {
-  if (proposal?.key) return { keyLabel: keyLabelOf(proposal.key.tonic), scale: proposal.key.mode === "major" ? "Major" : "Minor" };
+  if (proposal?.key) {
+    const keyLabel = keyLabelOf(proposal.key.tonic);
+    if (keyTooUnsureToFill(proposal.key)) return { keyLabel, scale: NO_KEY };
+    return { keyLabel, scale: proposal.key.mode === "major" ? "Major" : "Minor" };
+  }
   const chosen = proposal ? null : sessionVoiceKey(sessionKey);
   return chosen ?? { keyLabel: FALLBACK_KEY_LABEL, scale: NO_KEY };
 }

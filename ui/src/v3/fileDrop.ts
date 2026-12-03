@@ -5,7 +5,7 @@ import { isTrackLockedByOther } from "../multiplayer/sync";
 import { activeSampleDrag, addRecentSample, endSampleDrag, importedFilePath } from "../ui/sampleBrowserUtil";
 import type { CommandResult, Track } from "../types";
 import { agentTaskLive } from "./agentTask";
-import { notifyAudioImported, offerToBeatStep } from "./beatSuggestStore";
+import { beatAmongLanded, notifyAudioImported, offerToBeatStep } from "./beatSuggestStore";
 import { DROP_CAP_BYTES, looksLikeAudioName } from "./beatImport";
 import { useV3 } from "./shellState";
 import { secondsAtLaneX } from "./timeline";
@@ -29,7 +29,8 @@ import { secondsAtLaneX } from "./timeline";
 //
 // An import that landed is announced to the first-beat suggestion (beatSuggestStore.ts
 // notifyAudioImported), with the song as it was before: it decides whether this was the
-// song's first beat and, if so, asks about its tempo and key. Of several files, the first.
+// song's first beat and, if so, asks about its tempo and key. Of several files, the first
+// that is long enough to be a beat (beatAmongLanded), else the first.
 
 type DropTrack = Pick<Track, "id" | "name" | "type" | "clips" | "plugins" | "isInstrument" | "isGroup" | "isReturn" | "frozen" | "active">;
 
@@ -223,20 +224,20 @@ export async function routeFileDrop(files: File[], point: FileDropPoint): Promis
     if (late) { say(late); return; }
     // The song as it is just before the first import: what "the first beat" is judged against.
     const before = useStore.getState().snapshot;
-    let first: { clipId: string; trackId: string | null; fileName: string } | null = null;
+    const landedAll: { clipId: string; trackId: string | null; fileName: string }[] = [];
     const send = async (exec: (command: string, args?: Record<string, unknown>) => Promise<CommandResult>) => {
       for (const r of ready) {
         const result = await exec("import_clip_data", { name: r.name, dataBase64: r.dataBase64, ...importTargetArgs(r.p), start: r.p.start });
         if (!result?.ok) notes.push(`${r.name} wasn't added: ${result?.error ?? "the import failed"}`);
         const landed = importedClip(result);
-        if (landed && !first) first = { ...landed, fileName: r.name };
+        if (landed) landedAll.push({ ...landed, fileName: r.name });
       }
     };
     if (ready.length > 1) await store.runAtomic("drop audio", send);
     else await send(store.exec);
     await useStore.getState().refresh();
-    // Of several files only the first that landed is asked about.
-    const landed = first as { clipId: string; trackId: string | null; fileName: string } | null;
+    // Of several files one is asked about: the first long enough to be a beat, else the first.
+    const landed = beatAmongLanded(landedAll, before);
     if (landed) void notifyAudioImported({ ...landed, before });
   }
   if (notes.length > 0) say(notes.join(" "));

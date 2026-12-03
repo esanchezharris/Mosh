@@ -60,6 +60,12 @@ export function isBeatTrackName(name: string): boolean {
   return n === "beat" || n === "backing";
 }
 
+/** The template's ad-lib lane ("Ad-libs"; also "Adlibs", "Ad libs", "Ad-lib"): singing,
+ *  like the Lead and its Takes lane, though the checklist keeps no id for it. */
+export function isAdlibTrackName(name: string): boolean {
+  return /^ad[- ]?libs?$/i.test(name.trim());
+}
+
 export interface BeatLocal {
   /** The beat this flow imported, when it imported one. */
   clipId: string | null;

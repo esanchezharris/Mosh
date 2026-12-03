@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { __resetMockForTests, mockExecute, mockSnapshot } from "../bridge.mock";
 import type { CommandResult, Snapshot, Track } from "../types";
 import {
-  BEAT_BATCH_NAME, KEY_SURE, KEY_SURE_MARGIN, MIN_BEAT_SECONDS, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
+  BEAT_BATCH_NAME, KEY_PREFILL_MARGIN, KEY_SURE, KEY_SURE_MARGIN, MIN_BEAT_SECONDS, MIN_BEAT_SECONDS_ON_BEAT_TRACK,
+  beatFloorSeconds, keyTooUnsureToFill, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
   keyFromName, keyLabelOf, keyOfChoice, proposeBeat, proposeKey, relativeKey, sessionVoiceKey, suggestionLine,
   tunedTrackHolding, tunerLanes,
   type AcceptIO, type BeatKey, type BeatProposal, type DetectedKey,
@@ -122,7 +123,7 @@ describe("proposeKey", () => {
   });
 
   it("a name that disagrees with detection loses to it", () => {
-    expect(proposeKey(heard("D", "minor"), "drill Fmin.wav")).toEqual({ tonic: "D", mode: "minor", source: "detected", sure: true });
+    expect(proposeKey(heard("D", "minor"), "drill Fmin.wav")).toEqual({ tonic: "D", mode: "minor", source: "detected", sure: true, margin: 0.2 });
     // the parallel key is a different set of notes: not agreement
     expect(proposeKey(heard("F", "major"), "drill Fmin.wav")).toMatchObject({ tonic: "F", mode: "major", source: "detected" });
     // "I Am" reads as A minor, and must not override what was heard
@@ -205,6 +206,25 @@ describe("the words", () => {
   });
 });
 
+describe("a key too unsure to fill the form with", () => {
+  it("a heard key carries its margin; under KEY_PREFILL_MARGIN it is too unsure, at the line it is not", () => {
+    const weak = proposeKey(heard("D", "major", 0.4, KEY_PREFILL_MARGIN - 0.001), "beat.wav")!;
+    expect(weak).toMatchObject({ source: "detected", sure: false, margin: KEY_PREFILL_MARGIN - 0.001 });
+    expect(keyTooUnsureToFill(weak)).toBe(true);
+    expect(keyTooUnsureToFill(proposeKey(heard("D", "major", 0.4, KEY_PREFILL_MARGIN), "beat.wav")!)).toBe(false);
+    // unsure (under KEY_SURE_MARGIN) but not that unsure: still filled in
+    expect(keyTooUnsureToFill(proposeKey(heard("D", "major", 0.9, 0.03), "beat.wav")!)).toBe(false);
+  });
+
+  it("a key the file name confirmed is never too unsure, however weak the hearing was", () => {
+    const named = proposeKey(heard("F", "minor", 0.2, 0), "drill Fmin.wav")!;
+    expect(named.source).toBe("name");
+    expect(keyTooUnsureToFill(named)).toBe(false);
+    // a proposal remembered from before the margin was kept (no margin on it)
+    expect(keyTooUnsureToFill({ tonic: "F", mode: "minor", source: "detected", sure: false })).toBe(false);
+  });
+});
+
 describe("isFirstBeat", () => {
   const wave = { id: "w", name: "w", type: "wave", start: 0, length: 4, offset: 0 } as Track["clips"][number];
   const midi = { ...wave, id: "m", type: "midi" } as Track["clips"][number];
@@ -279,6 +299,29 @@ describe("isFirstBeat", () => {
     // Audio on any other track is still a beat that came first.
     tracks[3] = t("A", "Ad-libs", [wave]);
     expect(isFirstBeat({ ...dropped, vocalTrackIds: ["L", "T"] })).toBe(false);
+  });
+
+  it("on the Beat track the floor is 1 s: a one-bar loop faster than 120 BPM is a beat there, and only there", () => {
+    const bar140 = (60 / 140) * 4;   // 1.71 s
+    const loop = { ...wave, id: "loop", length: bar140 } as Track["clips"][number];
+    expect(MIN_BEAT_SECONDS_ON_BEAT_TRACK).toBe(1);
+    expect(beatFloorSeconds({ id: "B", name: "Drums" }, "B")).toBe(1);
+    expect(beatFloorSeconds({ id: "X", name: "Beat" }, null)).toBe(1);
+    expect(beatFloorSeconds({ id: "X", name: "Drums" }, "B")).toBe(MIN_BEAT_SECONDS);
+    expect(beatFloorSeconds(undefined, "B")).toBe(MIN_BEAT_SECONDS);
+    // Raising: on the Beat track it asks; on a new track or another lane it is a one-shot.
+    expect(isFirstBeat({ before: { tracks: template() }, landedTrackId: "B", beatTrackId: "B", landedSeconds: bar140 })).toBe(true);
+    expect(isFirstBeat({ before: { tracks: template() }, landedTrackId: "B", beatTrackId: "B", landedSeconds: 1 })).toBe(true);
+    expect(isFirstBeat({ before: { tracks: template() }, landedTrackId: "B", beatTrackId: "B", landedSeconds: 0.99 })).toBe(false);
+    expect(isFirstBeat({ before: { tracks: template() }, landedTrackId: "new-1", beatTrackId: "B", landedSeconds: bar140 })).toBe(false);
+    expect(isFirstBeat({ before: { tracks: template() }, landedTrackId: "A", beatTrackId: "B", landedSeconds: bar140 })).toBe(false);
+    // Counting as "a beat before": the same loop already on the Beat track makes a later import a later beat;
+    const onBeat = template();
+    onBeat[0] = t("B", "Beat", [loop]);
+    expect(isFirstBeat({ before: { tracks: onBeat }, landedTrackId: "new-1", beatTrackId: "B", landedSeconds: 8 })).toBe(false);
+    // on any other track it is still a one-shot, and the real beat still asks.
+    const elsewhere = [...template(), t("N", "loop.wav", [loop])];
+    expect(isFirstBeat({ before: { tracks: elsewhere }, landedTrackId: "new-1", beatTrackId: "B", landedSeconds: 8 })).toBe(true);
   });
 
   it("a one-shot is not a beat: it raises nothing, and it does not make the real beat a later one", () => {

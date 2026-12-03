@@ -537,11 +537,25 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
   });
 
   it("Beat: a key the engine was not sure of is asked, not told, and still pre-selected", async () => {
-    await boot({ analysis: { key: { tonic: "D", mode: "major", confidence: 0.4, margin: 0.01 } } });
+    await boot({ analysis: { key: { tonic: "D", mode: "major", confidence: 0.4, margin: 0.03 } } });
     vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
     await click("v3-check-choose");
     expect(must("v3-check-tempo-line").textContent).toBe("Suggested: 88 BPM. Not sure about the key. Sounds like D major?");
     expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM, D major");
+  });
+
+  it("Beat: a key that was nearly a coin toss (margin under 0.02) is named in the line but the form starts on No key", async () => {
+    await boot({ analysis: { key: { tonic: "D", mode: "major", confidence: 0.4, margin: 0.01 } } });
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    expect(must("v3-check-tempo-line").textContent).toBe("Suggested: 88 BPM. Not sure about the key. Sounds like D major?");
+    expect(must<HTMLSelectElement>("v3-check-beat-scale").value).toBe("none");
+    expect(must<HTMLSelectElement>("v3-check-beat-key").value).toBe("D");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM");
+    const from = engine.calls.length;
+    await click("v3-check-bpm-confirm");
+    expect(useCommands(from)).not.toContain("set_key");
+    expect(useCommands(from)).not.toContain("set_plugin_param");
   });
 
   it("Beat: a beat that could not be listened to at all still takes a typed tempo", async () => {

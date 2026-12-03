@@ -7,9 +7,12 @@
 
 #include "audio/KeyEstimate.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <vector>
@@ -17,6 +20,7 @@
 namespace
 {
 using mosh::key::Estimate;
+using mosh::key::kPi;
 
 const char* const kNames[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
 
@@ -65,7 +69,7 @@ void tone (std::vector<float>& y, double sr, double midi, double at, double seco
     {
         const double t = (double) i / sr;
         double v = 0.0;
-        for (int h = 1; h <= 6 && hz * h < 0.45 * sr; ++h) v += partial (timbre, h) * std::sin (2.0 * M_PI * hz * h * t);
+        for (int h = 1; h <= 6 && hz * h < 0.45 * sr; ++h) v += partial (timbre, h) * std::sin (2.0 * kPi * hz * h * t);
         const double env = std::min ({ 1.0, (double) i / attack, (double) (n - i) / release });
         y[i0 + i] += (float) (gain * env * v);
     }
@@ -78,7 +82,7 @@ enum class Shape { primary, relativeProne };
     relativeProne: i-VI-VII-i, whose chords are also vi-IV-V of the relative major. */
 std::vector<float> progression (int tonic, bool minor, double sr = 44100.0, double refA = 440.0,
                                 double seconds = 14.4, Shape shape = Shape::primary, Timbre timbre = Timbre::saw,
-                                int bassMidi = 36)
+                                int bassMidi = 36, double bassGain = 0.20)
 {
     std::vector<float> y ((size_t) (seconds * sr), 0.0f);
     const int third = minor ? 3 : 4;
@@ -92,7 +96,7 @@ std::vector<float> progression (int tonic, bool minor, double sr = 44100.0, doub
         tone (y, sr, root, at, step, 0.10, refA, timbre);
         tone (y, sr, root + thirds[c % 4], at, step, 0.10, refA, timbre);
         tone (y, sr, root + 7, at, step, 0.10, refA, timbre);
-        tone (y, sr, bassMidi + tonic, at, step, 0.20, refA, timbre);
+        tone (y, sr, bassMidi + tonic, at, step, bassGain, refA, timbre);
     }
     return y;
 }
@@ -108,7 +112,7 @@ void burst (std::vector<float>& y, double sr, double at, double seconds, double 
         if (noise != nullptr) y[i0 + i] += (float) (gain * noise->next() * e);
         else
         {
-            phase += 2.0 * M_PI * (50.0 + 90.0 * std::exp (-t / 0.03)) / sr; // a kick sweeping down
+            phase += 2.0 * kPi * (50.0 + 90.0 * std::exp (-t / 0.03)) / sr; // a kick sweeping down
             y[i0 + i] += (float) (gain * std::sin (phase) * e);
         }
     }
@@ -140,7 +144,7 @@ void addRingingKick (std::vector<float>& y, double sr, double hz, double gain, d
         for (size_t i = 0; i < n && i0 + i < y.size(); ++i)
         {
             const double t = (double) i / sr;
-            y[i0 + i] += (float) (gain * std::exp (-t / tau) * std::sin (2.0 * M_PI * hz * t));
+            y[i0 + i] += (float) (gain * std::exp (-t / tau) * std::sin (2.0 * kPi * hz * t));
         }
     }
 }
@@ -440,6 +444,112 @@ TEST_CASE ("key estimate: a bass below 55 Hz does not turn a minor beat major", 
         CHECK (e.tonic == tonic);
         CHECK_FALSE (e.minor);
     }
+}
+
+TEST_CASE ("key estimate: drums and a ringing kick over a bass below 55 Hz keep the minor key", "[key]")
+{
+    // The low root is what explains the bass's fifth partial (a major third). A kick that
+    // thumps in the same octave could pull the root's measured pitch away from it, or lift
+    // the local median so the root is no peak at all, and the third would come back.
+    // Two kicks, each as loud (at its peak) as the whole bed: one 35 cents above the bass
+    // root, one at a fixed 50 Hz (between G1 and G#1, wherever the key is).
+    constexpr double sr = 44100.0;
+    for (const auto timbre : { Timbre::bright, Timbre::saw })
+        for (const bool nearRoot : { true, false })
+            for (int tonic = 0; tonic < 12; ++tonic)
+            {
+                auto y = progression (tonic, true, sr, 440.0, 14.4, Shape::primary, timbre, 24);
+                const double bed = peakOf (y);
+                const double rootHz = 440.0 * std::pow (2.0, (24.0 + tonic - 69.0) / 12.0);
+                const double kickHz = nearRoot ? rootHz * std::pow (2.0, 35.0 / 1200.0) : 50.0;
+                addDrums (y, sr);
+                addRingingKick (y, sr, kickHz, bed);
+                const auto e = keyOf (y);
+                INFO ("timbre " << (int) timbre << ": played " << name (tonic, true) << " over a bass at " << rootHz
+                      << " Hz with drums and a kick ringing at " << kickHz << " Hz, heard " << name (e)
+                      << " (confidence " << e.confidence << ", margin " << e.margin << ")");
+                CHECK (e.tonic == tonic);
+                CHECK (e.minor);
+            }
+}
+
+TEST_CASE ("key estimate: the limit of a kick louder than the beat: the tonic holds, the mode may not", "[key]")
+{
+    // A documented limit, pinned as it is (KeyEstimate.h, "Known limits"). The kick is a
+    // pitch of its own. At 50 Hz and 6 dB over everything else together it reads as a G:
+    // over a driven sub bass that turns D, D# and A# minor into their parallel majors
+    // (measured 2026-12-02; a wider overtone tolerance for low roots changes nothing, so
+    // it is the kick's note, not a root the discount missed). A kick sitting near the bass
+    // root does not do it. Whatever the mode, the tonic is right and a key is still named.
+    constexpr double sr = 44100.0;
+    int parallelMajor = 0;
+    for (int tonic = 0; tonic < 12; ++tonic)
+    {
+        auto y = progression (tonic, true, sr, 440.0, 14.4, Shape::primary, Timbre::bright, 24);
+        const double bed = peakOf (y);
+        addDrums (y, sr);
+        addRingingKick (y, sr, 50.0, bed * 2.0);
+        const auto e = keyOf (y);
+        INFO ("played " << name (tonic, true) << " under a 50 Hz kick at +6 dB, heard " << name (e));
+        CHECK (e.tonic == tonic);
+        if (! e.minor) ++parallelMajor;
+
+        auto onRoot = progression (tonic, true, sr, 440.0, 14.4, Shape::primary, Timbre::bright, 24);
+        addDrums (onRoot, sr);
+        addRingingKick (onRoot, sr, 440.0 * std::pow (2.0, (24.0 + tonic - 69.0) / 12.0), bed * 2.0);
+        const auto n = keyOf (onRoot);
+        INFO ("played " << name (tonic, true) << " under a kick on the bass root at +6 dB, heard " << name (n));
+        CHECK (n.tonic == tonic);
+        CHECK (n.minor);
+    }
+    INFO (parallelMajor << " of 12 minor keys read as their parallel major");
+    CHECK (parallelMajor <= 3); // 3 today; fewer is an improvement, more is a regression
+}
+
+TEST_CASE ("key estimate: a bass far louder than the chords does not turn a major beat minor", "[key]")
+{
+    // The bass's fifth partial is discounted at 1/sqrt(5) of the root, and it lands on the
+    // major third. With the bass 12 or 18 dB over each chord note the discount is larger
+    // than the third the chord really plays, so the tonic chord loses it; the key must
+    // still read major from the rest. A dull bass is the hard case: it has almost no fifth
+    // partial of its own, so everything the discount takes is the chord's.
+    for (const auto timbre : { Timbre::bright, Timbre::dull })
+        for (const int bassMidi : { 24, 36 })
+            for (const double db : { 12.0, 18.0 })
+                for (int tonic = 0; tonic < 12; ++tonic)
+                {
+                    const auto e = keyOf (progression (tonic, false, 44100.0, 440.0, 14.4, Shape::primary, timbre, bassMidi,
+                                                       0.10 * std::pow (10.0, db / 20.0)));
+                    INFO ("timbre " << (int) timbre << ", bass at MIDI " << bassMidi + tonic << ", " << db
+                          << " dB over each chord note: played " << name (tonic, false) << ", heard " << name (e)
+                          << " (confidence " << e.confidence << ", margin " << e.margin << ")");
+                    CHECK (e.tonic == tonic);
+                    CHECK_FALSE (e.minor);
+                }
+    // The other way round, a minor beat under the same bass stays minor at +12 dB. At
+    // +18 dB a DRIVEN bass below 55 Hz is a documented limit: its fifth partial then
+    // outweighs the chords' minor third in 3 of 12 keys (D#, A, A#), which read as the
+    // parallel major. The tonic holds.
+    for (const int bassMidi : { 24, 36 })
+        for (int tonic = 0; tonic < 12; ++tonic)
+        {
+            const auto e = keyOf (progression (tonic, true, 44100.0, 440.0, 14.4, Shape::primary, Timbre::bright, bassMidi,
+                                               0.10 * std::pow (10.0, 12.0 / 20.0)));
+            INFO ("bass at MIDI " << bassMidi + tonic << ", 12 dB over each chord note: played " << name (tonic, true) << ", heard " << name (e));
+            CHECK (e.tonic == tonic);
+            CHECK (e.minor);
+        }
+    int parallelMajor = 0;
+    for (int tonic = 0; tonic < 12; ++tonic)
+    {
+        const auto e = keyOf (progression (tonic, true, 44100.0, 440.0, 14.4, Shape::primary, Timbre::bright, 24,
+                                           0.10 * std::pow (10.0, 18.0 / 20.0)));
+        INFO ("driven bass below 55 Hz, 18 dB over each chord note: played " << name (tonic, true) << ", heard " << name (e));
+        CHECK (e.tonic == tonic);
+        if (! e.minor) ++parallelMajor;
+    }
+    INFO (parallelMajor << " of 12 minor keys read as their parallel major");
+    CHECK (parallelMajor <= 3); // 3 today
 }
 
 TEST_CASE ("key estimate: a loud kick ringing between the semitones does not take the key away", "[key]")

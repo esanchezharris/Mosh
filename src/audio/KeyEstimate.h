@@ -33,7 +33,14 @@
 //   - A tuned 808 (or any single sustained note with overtones, a long distorted kick
 //     included) on its own reports its own note as the tonic.
 //   - A loud kick that rings at one pitch is heard as that note: it cannot move the tuning
-//     or close the gate, but enough of it can tip major against minor.
+//     or close the gate, but enough of it can tip major against minor. Measured on the
+//     synthesised progressions (2026-12-02): a kick ringing at 50 Hz, 6 dB over everything
+//     else together, turns 3 of 12 minor keys over a driven sub bass into their parallel
+//     major; as loud as the rest, or sitting near the bass root, it turns none. Widening
+//     the overtone tolerance for low roots does not change that: it is the kick's own note.
+//   - A driven bass below 55 Hz that is 18 dB over each chord note does the same to 3 of
+//     12 minor keys (its fifth partial outweighs the chords' minor third); at 12 dB, none.
+//     A major key stays major under either.
 //   - Unpitched drums give no key. So does one bare sine (a tom, a clean sub with nothing
 //     over it), and a beat whose pitched part is too sparse, too short-noted or too far
 //     out of tune with itself to pass the gate.
@@ -48,6 +55,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -60,6 +68,10 @@ struct Estimate
     double confidence = 0.0; // correlation with the chosen key profile, 0..1
     double margin = 0.0;     // that correlation minus the best key that is not its relative
 };
+
+// Pi, spelt out: <cmath> has the usual macro only as an extension (not under MSVC or a
+// strict ISO mode).
+constexpr double kPi = 3.14159265358979323846;
 
 constexpr double kMaxSeconds = 45.0;
 constexpr double kTargetRate = 11025.0;
@@ -161,8 +173,8 @@ inline std::vector<double> decimate (const float* mono, int numSamples, int fact
     for (int t = 0; t < taps; ++t)
     {
         const double m = (double) (t - half);
-        const double sinc = m == 0.0 ? 2.0 * fc : std::sin (2.0 * M_PI * fc * m) / (M_PI * m);
-        h[(size_t) t] = sinc * (0.5 - 0.5 * std::cos (2.0 * M_PI * (double) t / (double) (taps - 1)));
+        const double sinc = m == 0.0 ? 2.0 * fc : std::sin (2.0 * kPi * fc * m) / (kPi * m);
+        h[(size_t) t] = sinc * (0.5 - 0.5 * std::cos (2.0 * kPi * (double) t / (double) (taps - 1)));
         sum += h[(size_t) t];
     }
     for (auto& v : h) v /= sum;
@@ -215,7 +227,7 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
 
     std::vector<double> window ((size_t) kFftSize);
     for (int i = 0; i < kFftSize; ++i)
-        window[(size_t) i] = 0.5 - 0.5 * std::cos (2.0 * M_PI * (double) i / (double) (kFftSize - 1));
+        window[(size_t) i] = 0.5 - 0.5 * std::cos (2.0 * kPi * (double) i / (double) (kFftSize - 1));
 
     std::vector<std::vector<Peak>> peaks ((size_t) frames);
     std::vector<double> rms ((size_t) frames, 0.0);
@@ -294,7 +306,7 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
         {
             p.stable = hasNear (f - 1, p.pitch) || hasNear (f + 1, p.pitch);
             if (! p.stable || p.sub) continue;
-            const double turn = 2.0 * M_PI * (p.pitch - std::round (p.pitch));
+            const double turn = 2.0 * kPi * (p.pitch - std::round (p.pitch));
             const double w = std::sqrt (p.mag);
             frameRe += w * std::cos (turn);
             frameIm += w * std::sin (turn);
@@ -310,7 +322,7 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
 
     out.tonalFraction = (double) tonalFrames / (double) out.audibleFrames;
     out.tuningAgreement = std::sqrt (re * re + im * im) / weight;
-    out.tuningSemitones = std::atan2 (im, re) / (2.0 * M_PI);
+    out.tuningSemitones = std::atan2 (im, re) / (2.0 * kPi);
 
     // How many pitch classes the peaks cover, before any overtone is discounted.
     {

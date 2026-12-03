@@ -443,7 +443,9 @@ describe("routeFileDrop / routeSampleDrop announce what landed (beatSuggestStore
       if (command === "import_clip_data" || command === "import_clip") {
         const name = command === "import_clip" ? String(args.file).split("/").pop()! : String(args.name);
         if (refuseImport(name)) return { ok: false, command, error: "not a supported audio file" };
-        const clip = { id: `clip${nextClip++}`, name, type: "wave", start: 0, length: 4, offset: 0 } as Track["clips"][number];
+        // A file named kick… is a 0.4 s one-shot, one named bar… a 1.71 s one-bar loop; the rest are 4 s.
+        const length = /^kick/.test(name) ? 0.4 : /^bar/.test(name) ? 1.71 : 4;
+        const clip = { id: `clip${nextClip++}`, name, type: "wave", start: 0, length, offset: 0 } as Track["clips"][number];
         const trackId = typeof args.trackId === "string" ? args.trackId : `new${nextClip}`;
         tracks = tracks.some((t) => t.id === trackId)
           ? tracks.map((t) => (t.id === trackId ? { ...t, clips: [...t.clips, clip] } : t))
@@ -490,6 +492,30 @@ describe("routeFileDrop / routeSampleDrop announce what landed (beatSuggestStore
       "batch_begin", "import_clip_data", "import_clip_data", "import_clip_data", "batch_end", "detect_clip_analysis",
     ]);
     expect(prompt()).toMatchObject({ clipId: "clip1", fileName: "a.wav" });
+  });
+
+  it("a one-shot dropped together with the beat: the beat is the one asked about, not the kick that landed first", async () => {
+    await routeFileDrop([file("kick.wav"), file("beat.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(calls.filter((c) => c.command === "detect_clip_analysis").map((c) => c.args)).toEqual([{ clipId: "clip2" }]);
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: "clip2", fileName: "beat.wav" });
+  });
+
+  it("only one-shots dropped: the first is reported, nothing is raised, and a beat dropped later still asks", async () => {
+    await routeFileDrop([file("kick.wav"), file("kick2.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(prompt()).toBeNull();
+    expect(calls.some((c) => c.command === "detect_clip_analysis")).toBe(false);
+    await routeFileDrop([file("beat.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(prompt()).toMatchObject({ clipId: "clip3", fileName: "beat.wav" });
+  });
+
+  it("a one-bar loop under 2 s on a track of its own is a one-shot: the longer file beside it is asked about", async () => {
+    // On a new track (the empty space) the 1.71 s loop is under the floor: the 4 s file after it is asked about.
+    await routeFileDrop([file("bar140.wav"), file("pad.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(prompt()).toMatchObject({ clipId: "clip2", fileName: "pad.wav" });
   });
 
   it("the first file refused: the next one that landed is the one asked about", async () => {

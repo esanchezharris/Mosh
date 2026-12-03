@@ -10,10 +10,14 @@
 
 #include "audio/ClipAnalysis.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <iostream>
+#include <memory>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -31,7 +35,7 @@ void tone (std::vector<float>& y, double midi, double at, double seconds, double
     {
         const double t = (double) i / kSr;
         double v = 0.0;
-        for (int h = 1; h <= 6; ++h) v += std::sin (2.0 * M_PI * hz * h * t) / (double) h;
+        for (int h = 1; h <= 6; ++h) v += std::sin (2.0 * mosh::key::kPi * hz * h * t) / (double) h;
         const double env = std::min ({ 1.0, (double) i / (0.01 * kSr), (double) (n - i) / (0.04 * kSr) });
         y[i0 + i] += (float) (gain * env * v);
     }

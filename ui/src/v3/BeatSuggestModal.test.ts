@@ -7,7 +7,7 @@ import { useStore } from "../store";
 import type { CommandResult, Snapshot } from "../types";
 import { BeatSuggestModal } from "./BeatSuggestModal";
 import {
-  __resetBeatSuggestForTests, __setBeatListenForTests, acceptBeatSuggest, closeStaleBeatSuggest, editBeatSuggest, keepBeatSuggest,
+  __resetBeatSuggestForTests, __setBeatListenForTests, acceptBeatSuggest, beatAmongLanded, closeStaleBeatSuggest, editBeatSuggest, keepBeatSuggest,
   mountBeatSuggestHost, notifyAudioImported, offerToBeatStep, setBeatIntake, useBeatSuggest,
 } from "./beatSuggestStore";
 import { __resetStartMemoryForTests, useStartMemory } from "./startMemory";
@@ -144,7 +144,7 @@ describe("notifyAudioImported: which import raises the suggestion", () => {
 
   it("audio elsewhere first, then the first clip on the empty Beat track: that one asks", async () => {
     mountBeatSuggestHost();
-    const vocal = await importFile("/Users/you/vocal_take.wav", { trackId: named("Ad-libs").id }, false);
+    const vocal = await importFile("/Users/you/guitar.wav", { newTrack: true }, false);
     expect(vocal.clipId).toBeTruthy();
     await (await importFile("/Users/you/kick.wav", { trackId: named("Lead vocal").id })).done;
     expect(prompt()).toBeNull();                       // not the Beat track, and not the first audio
@@ -190,6 +190,57 @@ describe("notifyAudioImported: which import raises the suggestion", () => {
     const beat = await importFile(BEAT, { newTrack: true });
     await beat.done;
     expect(prompt()).toMatchObject({ phase: "ready", clipId: beat.clipId, form: { bpmText: "88" } });
+  });
+
+  it("a take on Ad-libs is singing too: the beat after it is still the first beat", async () => {
+    mountBeatSuggestHost();
+    const adlibs = named("Ad-libs");
+    await importFile("/Users/you/adlib take.wav", { trackId: adlibs.id }, false);
+    expect(named("Ad-libs").clips).toHaveLength(1);
+    const beat = await importFile(BEAT, { newTrack: true });
+    await beat.done;
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: beat.clipId, form: { bpmText: "88" } });
+  });
+
+  it("a key heard with a margin under 0.02: the line names the guess, the form starts on No key, and Use writes no key", async () => {
+    mountBeatSuggestHost();
+    __setBeatListenForTests(async (command, args) => {
+      calls.push({ command, args: args ?? {} });
+      return { ok: true, command, data: { clipId: args?.clipId, bpm: 88, bpmConfidence: 0.8, key: { tonic: "D", mode: "major", confidence: 0.5, margin: 0.01 } } };
+    });
+    const tunerBefore = tunerOn("Lead vocal");
+    await (await importFile(BEAT, { trackId: named("Beat").id })).done;
+    expect(prompt()).toMatchObject({ phase: "ready", proposal: { key: { tonic: "D", mode: "major", sure: false } }, form: { bpmText: "88", keyLabel: "D", scale: "none" } });
+    calls = [];
+    await acceptBeatSuggest();
+    expect(commands()).toEqual(["batch_begin", "set_tempo", "batch_end"]);
+    expect(tunerOn("Lead vocal")).toBe(tunerBefore);
+    expect(snap().session.key.explicit).toBe(false);
+  });
+
+  it("a one-bar 140 BPM loop (1.71 s) on the Beat track is the beat: it asks, and of several landed it is the one picked", async () => {
+    mountBeatSuggestHost();
+    const shorten = (clipId: string, length: number) => useStore.setState({
+      snapshot: { ...snap(), tracks: snap().tracks.map((t) => ({ ...t, clips: t.clips.map((c) => (c.id === clipId ? { ...c, length } : c)) })) },
+    });
+    const before = snap();
+    const beatTrack = named("Beat").id;
+    const a = (await useStore.getState().exec("import_clip", { file: "/Users/you/loop.wav", trackId: beatTrack, startSeconds: 0 })).data as { clipId: string; trackId: string };
+    const b = (await useStore.getState().exec("import_clip", { file: "/Users/you/loop2.wav", newTrack: true, startSeconds: 0 })).data as { clipId: string; trackId: string };
+    await sync();
+    shorten(a.clipId, 1.71);
+    shorten(b.clipId, 1.71);
+    // The same length: a beat on the Beat track, a one-shot on a track of its own.
+    expect(beatAmongLanded([b, a], before)).toBe(a);
+    expect(beatAmongLanded([a, b], before)).toBe(a);
+    expect(beatAmongLanded([b], before)).toBe(b);
+    expect(beatAmongLanded([], before)).toBeNull();
+    // Neither long enough: the first.
+    shorten(a.clipId, 0.5);
+    expect(beatAmongLanded([b, a], before)).toBe(b);
+    shorten(a.clipId, 1.71);
+    await notifyAudioImported({ ...a, fileName: "loop.wav", before });
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: a.clipId });
   });
 
   it("a one-shot raises nothing and does not use up the song's suggestion", async () => {
@@ -482,6 +533,26 @@ describe("Accept", () => {
     refuse = (c) => (c.command === "set_key" ? "the key is locked by a peer" : null);
     await acceptBeatSuggest();
     expect(prompt()).toMatchObject({ error: "the key is locked by a peer" });
+    expect(useStore.getState().lastError).toBeNull();
+  });
+
+  it("a refused Accept leaves the error bar as it was: the drop's note survives the clean-up commands", async () => {
+    mountBeatSuggestHost();
+    await (await importFile(BEAT, { trackId: named("Beat").id })).done;
+    // A note from the drop that raised the pop-up, still showing.
+    const note = "cover.png isn't an audio file. Mosh takes .wav, .mp3, .aiff, .flac or .ogg.";
+    useStore.setState({ lastError: note });
+    // Refused in the MIDDLE of the batch: batch_end then undo succeed, and each success clears the bar.
+    refuse = (c) => (c.command === "set_plugin_param" ? "the track is locked by a peer" : null);
+    await acceptBeatSuggest();
+    expect(commands().slice(-2)).toEqual(["batch_end", "undo"]);
+    expect(prompt()).toMatchObject({ phase: "ready", busy: false, error: "the track is locked by a peer" });
+    expect(useStore.getState().lastError).toBe(note);
+    expect(snap().session.tempo).toBe(120);
+    // An Accept that goes through clears the bar as any successful edit does.
+    refuse = null;
+    await acceptBeatSuggest();
+    expect(prompt()).toBeNull();
     expect(useStore.getState().lastError).toBeNull();
   });
 

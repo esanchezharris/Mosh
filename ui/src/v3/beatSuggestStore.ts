@@ -4,10 +4,10 @@ import { useStore } from "../store";
 import type { CommandResult, Snapshot } from "../types";
 import { formatBpm, type Exec } from "./beatImport";
 import {
-  acceptSuggestion, analyseBeat, isFirstBeat, proposeBeat, type BeatProposal, type FirstBeatInput,
+  acceptSuggestion, analyseBeat, beatFloorSeconds, isFirstBeat, proposeBeat, type BeatProposal, type FirstBeatInput,
 } from "./beatSuggest";
 import { NO_KEY, beatFormKey, readBeatForm, type BeatFormValue } from "./BeatSuggestForm";
-import { resolveIds, trackById } from "./startFlow";
+import { isAdlibTrackName, resolveIds, trackById } from "./startFlow";
 import { useStartMemory } from "./startMemory";
 
 // The first-beat pop-up's state and its one trigger (owner, 2026-12-01: "auto-detect the
@@ -16,8 +16,9 @@ import { useStartMemory } from "./startMemory";
 //
 // Every way audio gets into the workspace calls notifyAudioImported after its import
 // landed: a file dropped from the desktop (v3/fileDrop.ts routeFileDrop: lane, header or
-// empty space; of several files, the first), a row dragged out of the sample browser
-// (routeSampleDrop), and the browser's Import button / "Choose files…"
+// empty space; of several files, the first long enough to be a beat, else the first), a
+// row dragged out of the sample browser (routeSampleDrop), and the browser's Import
+// button / "Choose files…"
 // (ui/SampleBrowser.tsx). While the checklist's Beat step is open the first beat is the
 // checklist's, whichever way it comes in, and nothing is raised here: a desktop drop is
 // taken by hooks/useFileDrop's intercept, and the browser's Import and a dragged browser
@@ -156,6 +157,23 @@ function handKept(p: Pick<BeatPrompt, "clipId" | "fileName" | "proposal" | "form
   });
 }
 
+/** Of the clips one drop landed, the one to ask about: the first that is long enough to be
+ *  a beat where it sits (beatFloorSeconds), else the first. A kick dropped together with
+ *  the beat must not stand in for it: under the floor it raises nothing, and the beat
+ *  beside it would then be "a beat before" for every later import. Reads the clips'
+ *  lengths from the store's snapshot, so call it after the refresh that follows the drop. */
+export function beatAmongLanded<T extends { clipId: string; trackId: string | null | undefined }>(landed: readonly T[], before: FirstBeatInput["before"]): T | null {
+  if (landed.length < 2) return landed[0] ?? null;
+  const snapshot = useStore.getState().snapshot;
+  const beatTrackId = resolveIds(before as Snapshot | null | undefined, useStartMemory.getState().ids).backingTrackId;
+  const longEnough = (l: T) => {
+    const length = snapshot?.tracks.flatMap((t) => t.clips).find((c) => c.id === l.clipId)?.length;
+    const track = before?.tracks.find((t) => t.id === l.trackId);
+    return typeof length === "number" && length >= beatFloorSeconds(track, beatTrackId);
+  };
+  return landed.find(longEnough) ?? landed[0];
+}
+
 /** An import landed. Raises the suggestion when it is the song's first beat (isFirstBeat),
  *  listens to it, and fills the form with what was heard. Never throws. */
 export async function notifyAudioImported(imported: AudioImported): Promise<void> {
@@ -163,11 +181,13 @@ export async function notifyAudioImported(imported: AudioImported): Promise<void
   if (hosts === 0 || !imported.clipId || beatIntake !== null) return;
   const store = useStore.getState();
   const ids = resolveIds(imported.before as Snapshot | null | undefined, useStartMemory.getState().ids);
+  // Singing lanes: the Lead, its Takes lane, and the template's Ad-libs (known by name).
+  const adlibIds = (imported.before?.tracks ?? []).filter((t) => isAdlibTrackName(t.name)).map((t) => t.id);
   const landedClip = store.snapshot?.tracks.flatMap((t) => t.clips).find((c) => c.id === imported.clipId);
   const first = isFirstBeat({
     before: imported.before, landedTrackId: imported.trackId, beatTrackId: ids.backingTrackId,
     landedSeconds: landedClip?.length,
-    vocalTrackIds: [ids.leadTrackId, ids.takesTrackId],
+    vocalTrackIds: [ids.leadTrackId, ids.takesTrackId, ...adlibIds],
     asked: askedFor !== null && askedFor.epoch === store.projectEpoch
       && clipExists(imported.before as Snapshot | null | undefined, askedFor.clipId),
     promptOpen: current() !== null,
@@ -223,7 +243,9 @@ export function closeStaleBeatSuggest(snapshot: Snapshot | null | undefined, pro
 /** One edit, the engine's own result; the snapshot is fresh before the next step reads it.
  *  A refusal is shown in the pop-up, so it is taken back out of the app's error bar (the
  *  store's exec puts every refusal there): otherwise "Keep current", which runs nothing,
- *  would leave the bar showing an error for a change that was declined. */
+ *  would leave the bar showing an error for a change that was declined. (The commands that
+ *  clean up after a refusal, batch_end and undo, succeed and so clear the bar again;
+ *  acceptBeatSuggest puts back what it showed before Accept.) */
 async function run(command: string, args: Record<string, unknown> = {}): Promise<CommandResult | null> {
   try {
     const barBefore = useStore.getState().lastError;
@@ -248,10 +270,14 @@ export async function acceptBeatSuggest(): Promise<void> {
   if (!reading.bpmTyped) return;
   const { token } = prompt;
   patchPrompt(token, { busy: true, error: null });
+  // What the error bar says now (a note from the drop, say). A refused Accept is shown in
+  // the pop-up; the bar must read afterwards exactly as it did before.
+  const barBefore = store.lastError;
   const ids = resolveIds(store.snapshot, useStartMemory.getState().ids);
   const accepted = await acceptSuggestion({ run, snapshot: () => useStore.getState().snapshot },
     { bpm: reading.bpm, key: reading.key, ids });
   if (!accepted.ok) {
+    useStore.getState().setLastError(barBefore);
     patchPrompt(token, { busy: false, error: accepted.error ?? "That couldn't be applied." });
     return;
   }

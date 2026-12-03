@@ -29,6 +29,10 @@ export interface DetectedKey extends BeatKey {
  *  Guesses until the owner's START-key row runs real beats through the estimator. */
 export const KEY_SURE = 0.6;
 export const KEY_SURE_MARGIN = 0.05;
+/** Below this margin the heard key is close to a coin toss between keys: the line still
+ *  names the guess, but the form starts on "No key", so the primary button writes no key
+ *  to AutoTune unless somebody picks one. A guess, like the two above. */
+export const KEY_PREFILL_MARGIN = 0.02;
 
 export interface BeatAnalysis {
   /** False when the command was refused or the bridge failed: nothing was heard at all. */
@@ -115,7 +119,15 @@ export interface KeyProposal extends BeatKey {
   source: "name" | "detected";
   /** False when the card should ask ("Not sure, sounds like F minor?"). */
   sure: boolean;
+  /** The heard key's margin, when the proposal is the heard key itself (source
+   *  "detected"). Absent on a key the file name confirmed. */
+  margin?: number;
 }
+
+/** A guess too weak to fill the form with: heard (not confirmed by the file name) with a
+ *  margin under KEY_PREFILL_MARGIN. */
+export const keyTooUnsureToFill = (key: KeyProposal): boolean =>
+  key.source === "detected" && typeof key.margin === "number" && key.margin < KEY_PREFILL_MARGIN;
 
 /** The key the card proposes, or null for "no key heard". A key in the file name wins only
  *  when detection agrees with it or heard its relative (the estimator's one common
@@ -129,6 +141,7 @@ export function proposeKey(detected: DetectedKey | null, fileName: string): KeyP
   return {
     tonic: detected.tonic, mode: detected.mode, source: "detected",
     sure: detected.confidence >= KEY_SURE && detected.margin >= KEY_SURE_MARGIN,
+    margin: detected.margin,
   };
 }
 
@@ -201,6 +214,15 @@ type BeforeTrack = Pick<Track, "id" | "name" | "clips">;
  *  tempo or key worth proposing, and it must not use up the song's one suggestion. One bar
  *  at 120 BPM is 2 s. A guess, like the "sure" thresholds above. */
 export const MIN_BEAT_SECONDS = 2;
+/** On the Beat track the floor is lower: what is put there is meant as the beat, and a
+ *  one-bar loop faster than 120 BPM is under 2 s (140 BPM: 1.71 s). One bar at 240 BPM. */
+export const MIN_BEAT_SECONDS_ON_BEAT_TRACK = 1;
+
+/** The shortest clip that counts as a beat on this track. */
+export function beatFloorSeconds(track: { id: string; name: string } | null | undefined, beatTrackId?: string | null): number {
+  const onBeatTrack = !!track && (track.id === beatTrackId || isBeatTrackName(track.name));
+  return onBeatTrack ? MIN_BEAT_SECONDS_ON_BEAT_TRACK : MIN_BEAT_SECONDS;
+}
 
 export interface FirstBeatInput {
   /** The song as it was BEFORE this import (the snapshot the importer held). */
@@ -211,7 +233,7 @@ export interface FirstBeatInput {
   landedSeconds?: number | null;
   /** The checklist's Beat track, when it knows one (resolveIds().backingTrackId). */
   beatTrackId?: string | null;
-  /** The vocal lanes (the Lead and its Takes lane): what sits on them is singing. */
+  /** The vocal lanes (the Lead, its Takes lane, Ad-libs): what sits on them is singing. */
   vocalTrackIds?: readonly (string | null | undefined)[];
   /** This song has already had its suggestion, for a beat that is still in it. */
   asked?: boolean;
@@ -224,19 +246,24 @@ export interface FirstBeatInput {
 /** Whether an import should raise the tempo-and-key suggestion (owner rule, 2026-12-02:
  *  the first beat only). It does when the song held no beat before it, OR it landed on the
  *  Beat track and the Beat track was empty before. "A beat" is an audio clip of
- *  MIN_BEAT_SECONDS or more that is not on a vocal lane: a scratch take recorded first, or
- *  a one-shot dragged in first, does not make the real beat a "later" one.
+ *  MIN_BEAT_SECONDS or more (MIN_BEAT_SECONDS_ON_BEAT_TRACK on the Beat track) that is not
+ *  on a vocal lane: a scratch take recorded first, or a one-shot dragged in first, does not
+ *  make the real beat a "later" one.
  *  Never for a one-shot, never twice in one song (`asked`), never over an open suggestion,
  *  never while recording. */
 export function isFirstBeat(input: FirstBeatInput): boolean {
   if (input.promptOpen || input.recording || input.asked) return false;
-  if (typeof input.landedSeconds === "number" && input.landedSeconds < MIN_BEAT_SECONDS) return false;
   const tracks = input.before?.tracks ?? [];
-  const vocal = new Set(input.vocalTrackIds ?? []);
-  const isBeat = (c: BeforeTrack["clips"][number]) => c.type === "wave" && !(c.length < MIN_BEAT_SECONDS);
-  if (!tracks.some((t) => !vocal.has(t.id) && t.clips.some(isBeat))) return true;
+  // A track this drop made is not in `before`, and is not the Beat track.
   const landed = input.landedTrackId ? tracks.find((t) => t.id === input.landedTrackId) : undefined;
-  if (!landed) return false;   // a track this drop made: not the Beat track
+  if (typeof input.landedSeconds === "number" && input.landedSeconds < beatFloorSeconds(landed, input.beatTrackId)) return false;
+  const vocal = new Set(input.vocalTrackIds ?? []);
+  const holdsBeat = (t: BeforeTrack) => {
+    const floor = beatFloorSeconds(t, input.beatTrackId);
+    return t.clips.some((c) => c.type === "wave" && !(c.length < floor));
+  };
+  if (!tracks.some((t) => !vocal.has(t.id) && holdsBeat(t))) return true;
+  if (!landed) return false;
   const isBeatTrack = landed.id === input.beatTrackId || isBeatTrackName(landed.name);
   return isBeatTrack && landed.clips.length === 0;
 }

@@ -7,7 +7,9 @@
 
 #include "webview/ClipAnalysisHop.h"
 
+#include <initializer_list>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace

@@ -13,6 +13,18 @@ describe("beatFormKey", () => {
       .toEqual({ keyLabel: "G#/Ab", scale: "Major" });
   });
 
+  it("a key with a margin under 0.02 starts on No key, the Key menu resting on the guess; at 0.02 it is filled in", () => {
+    const guess = (margin: number) => proposal({ tonic: "D", mode: "major", source: "detected", sure: false, margin });
+    expect(beatFormKey(guess(0.019), { tonic: "A", mode: "minor", explicit: true })).toEqual({ keyLabel: "D", scale: NO_KEY });
+    expect(beatFormKey(guess(0), null)).toEqual({ keyLabel: "D", scale: NO_KEY });
+    expect(beatFormKey(guess(0.02), null)).toEqual({ keyLabel: "D", scale: "Major" });
+    // What the button would write: nothing for the first, the key for the second.
+    expect(readBeatForm({ bpmText: "88", ...beatFormKey(guess(0.019), null) }, 120).key).toBeNull();
+    expect(readBeatForm({ bpmText: "88", ...beatFormKey(guess(0.02), null) }, 120).key).toEqual({ tonic: "D", mode: "major" });
+    // A key the file name confirmed is filled in whatever the margin was.
+    expect(beatFormKey(proposal({ tonic: "F", mode: "minor", source: "name", sure: true }), null)).toEqual({ keyLabel: "F", scale: "Minor" });
+  });
+
   it("a beat that was listened to and had no key starts on No key, whatever the song's key is", () => {
     expect(beatFormKey(proposal(null), { tonic: "D", mode: "minor", explicit: true }).scale).toBe(NO_KEY);
   });
