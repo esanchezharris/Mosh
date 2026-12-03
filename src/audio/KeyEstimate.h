@@ -40,7 +40,7 @@
 //     the overtone tolerance for low roots does not change that: it is the kick's own note.
 //   - A driven bass below 55 Hz that is 18 dB over each chord note does the same to 3 of
 //     12 minor keys (its fifth partial outweighs the chords' minor third); at 12 dB, none.
-//     A major key stays major under either.
+//     A major key stays major under the loud bass (the kick case is tested in minor only).
 //   - Unpitched drums give no key. So does one bare sine (a tom, a clean sub with nothing
 //     over it), and a beat whose pitched part is too sparse, too short-noted or too far
 //     out of tune with itself to pass the gate.

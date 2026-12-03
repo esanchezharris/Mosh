@@ -9,7 +9,7 @@ import {
 import { activeSampleDrag, beginSampleDrag, endSampleDrag } from "../ui/sampleBrowserUtil";
 import { useV3 } from "./shellState";
 import {
-  __resetBeatSuggestForTests, __setBeatListenForTests, keepBeatSuggest, mountBeatSuggestHost, setBeatIntake, useBeatSuggest,
+  __resetBeatSuggestForTests, __setBeatListenForTests, beatAmongLanded, keepBeatSuggest, mountBeatSuggestHost, setBeatIntake, useBeatSuggest,
 } from "./beatSuggestStore";
 import { __resetStartMemoryForTests } from "./startMemory";
 import { DROP_CAP_BYTES } from "./beatImport";
@@ -516,6 +516,18 @@ describe("routeFileDrop / routeSampleDrop announce what landed (beatSuggestStore
     await routeFileDrop([file("bar140.wav"), file("pad.wav")], { x: 660, y: 300, target: el("tracks") });
     await settle();
     expect(prompt()).toMatchObject({ clipId: "clip2", fileName: "pad.wav" });
+  });
+
+  it("an 808 over the Beat lane's 1 s floor does not stand in for the beat dropped beside it", () => {
+    const beat = track("beat", { name: "Beat" });
+    const before = { tracks: [beat, track("vox", { name: "Lead vocal" })] } as never;
+    const clip = (id: string, length: number) => ({ id, name: id, type: "wave", start: 0, length, offset: 0 }) as Track["clips"][number];
+    useStore.setState({ snapshot: { tracks: [{ ...beat, clips: [clip("c808", 1.2)] }, track("new1", { clips: [clip("cbeat", 4)] })], session: { tempo: 120 }, transport: {} } as never });
+    const landed = [{ clipId: "c808", trackId: "beat" }, { clipId: "cbeat", trackId: "new1" }];
+    expect(beatAmongLanded(landed, before)?.clipId).toBe("cbeat");
+    // Alone with a shorter one-shot, the 1.2 s clip on the Beat lane is still the one picked.
+    useStore.setState({ snapshot: { tracks: [{ ...beat, clips: [clip("c808", 1.2)] }, track("new1", { clips: [clip("ckick", 0.4)] })], session: { tempo: 120 }, transport: {} } as never });
+    expect(beatAmongLanded([{ clipId: "ckick", trackId: "new1" }, { clipId: "c808", trackId: "beat" }], before)?.clipId).toBe("c808");
   });
 
   it("the first file refused: the next one that landed is the one asked about", async () => {

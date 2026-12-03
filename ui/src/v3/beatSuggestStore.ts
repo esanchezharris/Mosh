@@ -4,7 +4,7 @@ import { useStore } from "../store";
 import type { CommandResult, Snapshot } from "../types";
 import { formatBpm, type Exec } from "./beatImport";
 import {
-  acceptSuggestion, analyseBeat, beatFloorSeconds, isFirstBeat, proposeBeat, type BeatProposal, type FirstBeatInput,
+  MIN_BEAT_SECONDS, acceptSuggestion, analyseBeat, beatFloorSeconds, isFirstBeat, proposeBeat, type BeatProposal, type FirstBeatInput,
 } from "./beatSuggest";
 import { NO_KEY, beatFormKey, readBeatForm, type BeatFormValue } from "./BeatSuggestForm";
 import { isAdlibTrackName, resolveIds, trackById } from "./startFlow";
@@ -166,12 +166,16 @@ export function beatAmongLanded<T extends { clipId: string; trackId: string | nu
   if (landed.length < 2) return landed[0] ?? null;
   const snapshot = useStore.getState().snapshot;
   const beatTrackId = resolveIds(before as Snapshot | null | undefined, useStartMemory.getState().ids).backingTrackId;
+  const lengthOf = (l: T) => snapshot?.tracks.flatMap((t) => t.clips).find((c) => c.id === l.clipId)?.length;
   const longEnough = (l: T) => {
-    const length = snapshot?.tracks.flatMap((t) => t.clips).find((c) => c.id === l.clipId)?.length;
+    const length = lengthOf(l);
     const track = before?.tracks.find((t) => t.id === l.trackId);
     return typeof length === "number" && length >= beatFloorSeconds(track, beatTrackId);
   };
-  return landed.find(longEnough) ?? landed[0];
+  // A clip that clears the general floor beats one that only clears the Beat track's lower
+  // floor: an 808 dropped on the Beat lane beside the beat must not stand in for it.
+  const clearlyABeat = (l: T) => { const length = lengthOf(l); return typeof length === "number" && length >= MIN_BEAT_SECONDS; };
+  return landed.find(clearlyABeat) ?? landed.find(longEnough) ?? landed[0];
 }
 
 /** An import landed. Raises the suggestion when it is the song's first beat (isFirstBeat),

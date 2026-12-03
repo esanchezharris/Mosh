@@ -77,7 +77,7 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
     if (imported) setRecents(addRecentSample(imported));
     await refresh();
     // The song's first beat gets the tempo-and-key suggestion, whichever way it came in
-    // (v3/beatSuggestStore.ts). Of several chosen files, only the first can raise it.
+    // (v3/beatSuggestStore.ts). Each chosen file is announced in turn; the first that is a beat raises it.
     const landed = importedClip(result);
     if (landed) void notifyAudioImported({ ...landed, fileName: baseName(file), before });
   };
