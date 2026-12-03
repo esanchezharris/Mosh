@@ -576,6 +576,15 @@ namespace
                    "threshold": { "value": -38, "unit": "dB" },  "attack":  { "value": 2.5, "unit": "ms" },
                    "hold":      { "value": 120, "unit": "ms" },  "release": { "value": 300, "unit": "ms" },
                    "range":     { "value": -24, "unit": "dB" } } })json",
+        R"json({ "processor": "moshOTT", "state": {}, "bypassed": false,
+                 "params": {
+                   "amount": { "value": 65,  "unit": "%" },  "time":   { "value": 240, "unit": "ms" },
+                   "low":    { "value": -2,  "unit": "dB" }, "mid":    { "value": 1.5, "unit": "dB" },
+                   "high":   { "value": 3,   "unit": "dB" }, "mix":    { "value": 80,  "unit": "%" },
+                   "output": { "value": -4,  "unit": "dB" }, "inGain": { "value": 6,   "unit": "dB" },
+                   "upward": { "value": 150, "unit": "%" },  "downward": { "value": 70, "unit": "%" },
+                   "lowThreshold":  { "value": -6, "unit": "dB" }, "midThreshold": { "value": 4.5, "unit": "dB" },
+                   "highThreshold": { "value": 12, "unit": "dB" } } })json",
     };
 
     juce::var schema2Doc (std::initializer_list<int> stageIndices)
@@ -606,8 +615,11 @@ TEST_CASE ("the fixture has one schema-2 stage for every processor in the table"
     REQUIRE (std::size (kSchema2Stages) == std::size (kProcessors));
     for (size_t i = 0; i < std::size (kProcessors); ++i)
         CHECK (juce::JSON::parse (kSchema2Stages[i])["processor"].toString() == kProcessors[i].type);
-    // The table must not carry OTT until its new parameter set has landed.
-    CHECK (findProcessor ("moshOTT") == nullptr);
+    // OTT joined once its thirteen-parameter set had landed, schema 2 only.
+    REQUIRE (findProcessor ("moshOTT") != nullptr);
+    CHECK (findProcessor ("moshOTT")->numParams == 13);
+    CHECK (findProcessor ("moshOTT")->numState == 0);
+    CHECK (findProcessor ("moshOTT", 1) == nullptr);
     // The Gate joined with its five parameters, schema 2 only.
     REQUIRE (findProcessor ("moshGate") != nullptr);
     CHECK (findProcessor ("moshGate")->numParams == 5);

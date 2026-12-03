@@ -230,8 +230,26 @@ inline constexpr ParamSpec kGateParams[] = {
     { "range",     "moshGateRange",     "dB", Encoding::identity, -80.0f,    0.0f },
 };
 
-// Not here yet, on purpose: moshOTT (its parameter set is about to change; a row pinned
-// now would stop parsing the day it does).
+// MoshOTTPlugin.cpp, in the plugin's own parameter order: thirteen, the set that landed
+// with the measured DSP (2026-12). Depth's paramID is still "amount" (its name on screen
+// changed, its id did not). Upward runs to 200 %. Each threshold is one offset in dB that
+// moves the band's up and down thresholds together. Zero latency.
+inline constexpr ParamSpec kOttParams[] = {
+    { "amount",        "moshOttAmount",   "%",  Encoding::percentToFraction,   0.0f,   1.0f },
+    { "time",          "moshOttTime",     "ms", Encoding::identity,            5.0f, 500.0f },
+    { "low",           "moshOttLow",      "dB", Encoding::identity,          -12.0f,  12.0f },
+    { "mid",           "moshOttMid",      "dB", Encoding::identity,          -12.0f,  12.0f },
+    { "high",          "moshOttHigh",     "dB", Encoding::identity,          -12.0f,  12.0f },
+    { "mix",           "moshOttMix",      "%",  Encoding::percentToFraction,   0.0f,   1.0f },
+    { "output",        "moshOttOutput",   "dB", Encoding::identity,          -18.0f,   6.0f },
+    { "inGain",        "moshOttInGain",   "dB", Encoding::identity,          -24.0f,  24.0f },
+    { "upward",        "moshOttUpward",   "%",  Encoding::percentToFraction,   0.0f,   2.0f },
+    { "downward",      "moshOttDownward", "%",  Encoding::percentToFraction,   0.0f,   1.0f },
+    { "lowThreshold",  "moshOttThrLow",   "dB", Encoding::identity,          -24.0f,  24.0f },
+    { "midThreshold",  "moshOttThrMid",   "dB", Encoding::identity,          -24.0f,  24.0f },
+    { "highThreshold", "moshOttThrHigh",  "dB", Encoding::identity,          -24.0f,  24.0f },
+};
+
 inline constexpr ProcessorSpec kProcessors[] = {
     { "lowpass",       kLowPassParams,     1, kLowPassState,    2, 1 },
     { "compressor",    kCompressorParams,  6, kCompressorState, 1, 1 },
@@ -245,6 +263,7 @@ inline constexpr ProcessorSpec kProcessors[] = {
     { "softclip",      kSoftClipParams,    2, nullptr,          0, 2 },
     { "moshXFeedback", kXFeedbackParams,   7, nullptr,          0, 2 },
     { "moshGate",      kGateParams,        5, nullptr,          0, 2 },
+    { "moshOTT",       kOttParams,        13, nullptr,          0, 2 },
 };
 
 /** The processor row for `type` as a file of `schema` may name it: a row newer than the

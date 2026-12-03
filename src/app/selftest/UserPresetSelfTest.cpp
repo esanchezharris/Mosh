@@ -459,10 +459,10 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
     // ── PRESET-SAVE ──────────────────────────────────────────────────────────────────
     section ("PRESET-SAVE: a saved chain re-applies exactly (schema 2, every native processor)");
     {
-        // Two chains cover the table's twelve rows (a preset holds eight stages).
+        // Two chains cover every row of the table (a preset holds eight stages).
         const std::vector<std::vector<const char*>> chains {
             { "highpass", "compressor", "moshAutoTune", "4bandEq", "reverb", "delay", "chorus", "phaser" },
-            { "lowpass", "pitchShifter", "softclip", "moshXFeedback", "moshGate" },
+            { "lowpass", "pitchShifter", "softclip", "moshXFeedback", "moshGate", "moshOTT" },
         };
         juce::StringArray covered;
         int chainNumber = 0;
@@ -617,9 +617,23 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         const auto drums = newTrack ("FF4 Drums");
         command (ops, "set_track_type", object ({ { "trackId", drums }, { "type", "drum" } }));
         const auto returnTrack = str (dataOf (command (ops, "create_bus", object ({ { "name", "FF4 Return" } }))), "trackId");
-        const auto ott = newTrack ("FF4 Ott");
-        load (ott, "compressor");
-        auto* ottPlugin = load (ott, "moshOTT");
+        // An engine effect the preset table has no row for (Mosh's own menu offers none, but
+        // a project file can carry one): built the way a reloaded project builds it.
+        const auto offTable = newTrack ("FF4 Off Table");
+        load (offTable, "compressor");
+        bool offTableBuilt = false;
+        if (auto* track = trackFor (eng, offTable))
+        {
+            juce::ValueTree bay (te::IDs::PLUGIN);
+            bay.setProperty (te::IDs::type, te::PatchBayPlugin::xmlTypeName, nullptr);
+            if (auto plugin = eng.edit().getPluginCache().createNewPlugin (bay))
+            {
+                track->pluginList.insertPlugin (plugin, 0, nullptr);
+                offTableBuilt = dynamic_cast<te::ExternalPlugin*> (plugin.get()) == nullptr
+                             && trackpreset::findProcessor (plugin->getPluginType()) == nullptr
+                             && track->pluginList.indexOf (plugin.get()) >= 0;
+            }
+        }
         const auto full = newTrack ("FF4 Full");
         for (int i = 0; i < trackpreset::kMaxStages + 1; ++i)
             load (full, "phaser");
@@ -645,11 +659,12 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
                           && track->pluginList.indexOf (plugin.get()) >= 0;
             }
         }
-        check (goodComp != nullptr && goodDelay != nullptr && ottPlugin != nullptr && limiterComp != nullptr
+        check (goodComp != nullptr && goodDelay != nullptr && limiterComp != nullptr
                    && autoDelay != nullptr && empty.isNotEmpty() && keys.isNotEmpty() && drums.isNotEmpty()
                    && returnTrack.isNotEmpty() && visiblePlugins (eng, full).size() == trackpreset::kMaxStages + 1,
                "refusal fixture tracks built");
         check (thirdBuilt, "a third-party (te::ExternalPlugin) fixture is on a track");
+        check (offTableBuilt, "an engine effect with no row in the preset table is on a track");
 
         int ratioIndex = -1, feedbackIndex = -1;
         if (limiterComp != nullptr)
@@ -691,7 +706,13 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         refused (save (full, "x"), "Can't save: this track has 9 effects and a preset holds at most 8.", true, "nine effects");
         refused (save (third, "x"), "Can't save: HarnessVerb is a third-party plugin. Presets hold Mosh's built-in effects only.",
                  true, "a chain with a third-party plugin");
-        refused (save (ott, "x"), "Can't save: Mosh OTT can't be saved in a preset yet.", false, "a chain with Mosh OTT");
+        {
+            const auto r = save (offTable, "x");
+            refused (r, " can't be saved in a preset. Presets hold Mosh's built-in effects only.", false,
+                     "a chain with an effect the table has no row for");
+            check (errorOf (r).startsWith ("Can't save: ") && ! errorOf (r).contains ("third-party"),
+                   "...and it names the effect without calling it third-party");
+        }
         refused (save (limiter, "x"), "ratio is at its maximum (infinity to 1)", false, "a compressor at its maximum ratio");
         {
             const auto r = save (automated, "x");

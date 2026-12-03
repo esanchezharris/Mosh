@@ -19,6 +19,7 @@
 #include "moshops/MoshOps.h"
 #include "moshops/TrackPresetEngine.h"
 #include "plugins/mixer/TrackMutePlugin.h"
+#include "plugins/moshfx/MoshFxPlugins.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_cryptography/juce_cryptography.h>
 #include <cmath>
@@ -318,8 +319,7 @@ const char* const kProbePresetJson = R"json({
 
 /** The processors that promise zero latency (live monitoring through them adds none).
     Named, not derived: AutoTune and the pitch shifter report latency, and the rest of
-    the table makes no promise this guard should hold them to. The Gate's row is in the
-    table; OTT is listed ahead of its row so the promise is asserted the day it joins. */
+    the table makes no promise this guard should hold them to. */
 bool isZeroLatencyProcessor (const String& type)
 {
     for (auto* t : { "lowpass", "compressor", "softclip", "moshOTT", "moshGate" })
@@ -579,9 +579,10 @@ void runVocalPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSel
         }
         check (rowsProbed == (int) std::size (kProcessors),
                "every one of the table's " + String ((int) std::size (kProcessors)) + " processors was probed (" + String (rowsProbed) + ")");
-        // Held out until its parameter set has landed (a row pinned early would stop
-        // parsing saved presets the day the plugin changes).
-        check (findProcessor ("moshOTT") == nullptr, "moshOTT is not in the preset table yet");
+        check (findProcessor ("moshOTT") != nullptr && findProcessor ("moshOTT")->numParams == MoshOTTPlugin::kNumParams
+                   && findProcessor ("moshOTT", 1) == nullptr,
+               "moshOTT is in the table with every parameter the plugin publishes ("
+                   + String (MoshOTTPlugin::kNumParams) + "), for schema 2 only");
         check (findProcessor ("moshGate") != nullptr && findProcessor ("moshGate")->numParams == 5 && findProcessor ("moshGate", 1) == nullptr,
                "moshGate is in the table with its five parameters, for schema 2 only");
 

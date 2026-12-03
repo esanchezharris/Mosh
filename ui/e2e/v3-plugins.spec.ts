@@ -217,6 +217,123 @@ test("inserts Mosh Gate and shows its panel", async ({ page }) => {
 
 // The same moves without a drag, plus Remove: right-click a plugin's HEADER for its menu.
 // Move up / Move down are disabled where there is nowhere to go; each item is one undo step.
+test("OTT shows Depth, Time, Up, Down, In and band thresholds", async ({ page }) => {
+  await bootV3(page);
+  await page.getByTestId("v3-add-audio").click();
+  const newTrack = page.getByTestId("v3-track").last();
+  await newTrack.getByRole("button", { name: /^Select track/ }).click();
+  const inspector = page.getByTestId("v3-inspector");
+  await expect(inspector).toHaveAttribute("data-track-id", (await newTrack.getAttribute("data-track-id"))!);
+  const rows = inspector.getByTestId("v3-plugin");
+  const rowsBefore = await rows.count();
+  await expect(inspector.getByTestId("v3-ott")).toHaveCount(0);             // anti-vacuity baseline
+
+  await page.getByTestId("v3-add-plugin").click();
+  const dock = page.getByTestId("v2-plugin-dock");
+  await expect(dock).toBeVisible();
+  await dock.getByTestId("v2-pb-search").fill("Mosh OTT");
+  await expect(dock.getByTestId("v2-pb-row")).toHaveCount(1);
+  await dock.getByTestId("v2-pb-row").first().click();
+  await expect(rows).toHaveCount(rowsBefore + 1);
+  const ott = rows.last();
+  await expect(ott).toHaveAttribute("data-plugin-type", "moshOTT");
+  await expect(ott).not.toHaveAttribute("data-plain", "");                  // its own panel, not the plain list
+  const panel = ott.getByTestId("v3-ott");
+  await expect(panel).toBeVisible();
+
+  // Two rows of dials: Depth, Time, Up, Down over In, Mix, Output and the Clip light.
+  const dialRows = panel.locator(".pp-ott-dials");
+  await expect(dialRows).toHaveCount(2);
+  await expect(dialRows.nth(0).locator(".nm")).toHaveText(["Depth", "Time", "Up", "Down"]);
+  await expect(dialRows.nth(1).locator(".nm")).toHaveText(["In", "Mix", "Output", "Clip"]);
+  const value = (testId: string) => panel.getByTestId(testId).locator(".v");
+  // A NEW insert starts at Depth 100 %; Time reads as a percentage.
+  await expect(value("v3-ott-amount")).toHaveText("100%");
+  await expect(value("v3-ott-time")).toHaveText("100%");
+  await expect(value("v3-ott-up")).toHaveText("100%");
+  await expect(value("v3-ott-down")).toHaveText("100%");
+  await expect(value("v3-ott-in")).toHaveText("0.0 dB");
+  await expect(value("v3-ott-mix")).toHaveText("100%");
+  await expect(value("v3-ott-output")).toHaveText("-1.0 dB");
+  // Seven dials, and per band a gain and a threshold slider: thirteen controls, one per parameter.
+  for (const name of ["Depth", "Time", "Up", "Down", "In", "Mix", "Output",
+    "Low Gain", "Mid Gain", "High Gain", "Low Threshold", "Mid Threshold", "High Threshold"])
+    await expect(panel.getByRole("slider", { name, exact: true })).toHaveCount(1);
+  await expect(panel.getByRole("slider")).toHaveCount(13);
+  await expect(panel.locator(".pp-ott-bh")).toHaveText(["< 88 Hz", "88 Hz–2.50 kHz", "> 2.50 kHz"]);
+  // Stopped, nothing is metered: one "no signal", no clip light.
+  await expect(panel.getByTestId("v3-ott-status")).toContainText("no signal");
+  await expect(panel.getByTestId("v3-ott-clip")).toHaveCount(0);
+
+  // The panel fits the inspector: no control is pushed out sideways, and both dial rows
+  // share their columns.
+  const box = async (l: ReturnType<typeof panel.locator>) => (await l.boundingBox())!;
+  const panelBox = await box(panel);
+  for (const id of ["v3-ott-amount", "v3-ott-down", "v3-ott-in", "v3-ott-status"]) {
+    const b = await box(panel.getByTestId(id));
+    expect(b.x, id).toBeGreaterThanOrEqual(panelBox.x - 0.5);
+    expect(b.x + b.width, id).toBeLessThanOrEqual(panelBox.x + panelBox.width + 0.5);
+  }
+  for (const thr of await panel.getByTestId("v3-ott-thr").all()) {
+    const b = await box(thr);
+    expect(b.x + b.width).toBeLessThanOrEqual(panelBox.x + panelBox.width + 0.5);
+    expect(b.width).toBeGreaterThan(40);
+  }
+  const centre = async (id: string) => { const b = await box(panel.getByTestId(id)); return b.x + b.width / 2; };
+  for (const [top, bottom] of [["v3-ott-amount", "v3-ott-in"], ["v3-ott-time", "v3-ott-mix"],
+    ["v3-ott-up", "v3-ott-output"], ["v3-ott-down", "v3-ott-status"]] as const)
+    expect(Math.abs((await centre(top)) - (await centre(bottom))), `${top} over ${bottom}`).toBeLessThan(1);
+
+  const snapParam = (index: number) => page.evaluate((i) => {
+    type Snap = { tracks: { plugins?: { type: string; params: { index: number; value: number }[] }[] }[] };
+    const st = (window as unknown as { __moshStore: { getState: () => { snapshot: Snap } } }).__moshStore.getState();
+    const t = st.snapshot.tracks[st.snapshot.tracks.length - 1]!;
+    return t.plugins!.find((p) => p.type === "moshOTT")!.params.find((q) => q.index === i)!.value;
+  }, index);
+  await expect.poll(() => snapParam(0)).toBe(1);
+
+  // Up runs to 200 %, and reaches the engine.
+  await panel.getByRole("slider", { name: "Up", exact: true }).focus();
+  await page.keyboard.press("End");
+  await expect(value("v3-ott-up")).toHaveText("200%");
+  await expect.poll(() => snapParam(8)).toBe(1);
+
+  // Each band's level bar carries its two thresholds; the mid band's Threshold slider moves
+  // both of the mid band's ticks and no other band's.
+  const ups = panel.getByTestId("v3-ott-thr-up"), downs = panel.getByTestId("v3-ott-thr-down");
+  await expect(ups).toHaveCount(3);
+  await expect(downs).toHaveCount(3);
+  const db = (l: ReturnType<typeof panel.locator>) => l.evaluateAll((els) => els.map((e) => e.getAttribute("data-db")));
+  expect(await db(ups)).toEqual(["-40.8", "-41.8", "-40.8"]);
+  expect(await db(downs)).toEqual(["-33.8", "-30.2", "-35.5"]);
+  const midUpY = () => ups.nth(1).evaluate((e) => Number(e.getAttribute("y1")));
+  const yBefore = await midUpY();
+  const midThr = panel.getByRole("slider", { name: "Mid Threshold", exact: true });
+  await midThr.focus();
+  await page.keyboard.press("PageUp");                                     // +3 dB
+  await page.keyboard.press("PageUp");                                     // +6 dB
+  await expect(midThr).toHaveAttribute("aria-valuetext", "+6.0 dB");
+  await expect.poll(() => db(ups)).toEqual(["-40.8", "-35.8", "-40.8"]);
+  expect(await db(downs)).toEqual(["-33.8", "-24.2", "-35.5"]);
+  expect(await midUpY()).toBeLessThan(yBefore);                             // a higher threshold draws higher
+  await expect.poll(() => snapParam(11)).toBeCloseTo(30 / 48, 6);
+
+  // Depth 0 is said in words; the other controls stay live.
+  await panel.getByRole("slider", { name: "Depth", exact: true }).focus();
+  await page.keyboard.press("Home");
+  await expect(panel.getByTestId("v3-ott-note")).toHaveText("Depth 0: no compression.");
+  await expect(panel.locator(".inert")).toHaveCount(0);
+
+  // Minimized, the row says what the OTT is set to.
+  await page.keyboard.press("End");
+  await expect(panel.getByTestId("v3-ott-note")).toHaveCount(0);
+  await ott.getByTestId("v3-plugin-minimize").click();
+  await expect(ott.getByTestId("v3-plugin-summary")).toHaveText("100% · up 200%");
+  await expect(ott.getByTestId("v3-ott-mini")).toBeVisible();
+  await ott.getByTestId("v3-plugin-minimize").click();
+  await expect(panel).toBeVisible();
+});
+
 test("right-click a plugin's header: Move up, Move down and Remove, each undone by one undo", async ({ page }) => {
   await bootV3(page);
   await page.getByTestId("v3-add-audio").click();

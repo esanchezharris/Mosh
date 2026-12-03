@@ -15,7 +15,7 @@
 // appear (the swappable seam holds on the web side too).
 
 import { scalePitchClasses } from "./ui/tuner";
-import { OTT_AMOUNT_EPS, ottDynamicGainDb, ottPreGainDb } from "./v3/panels/ott";
+import { OTT_AMOUNT_EPS, ottDynamicGainDb, ottMakeupDb, ottPreGainDb } from "./v3/panels/ott";
 import { gateNextOpen } from "./v3/panels/gate";
 import { xfMaxCuts, xfThreshold } from "./v3/panels/xfeedback";
 import type { OutputRoute, AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
@@ -1305,7 +1305,15 @@ function emitPluginMeters(frames: { track: Track; inDb: number }[], pos: number)
         if (depth <= OTT_AMOUNT_EPS) return { levelDb: -100, gainDb: 0 };
         return { levelDb, gainDb: ottDynamicGainDb(b, levelDb, depth, up, down, phys(pl, 10 + b, -24, 24)) };
       });
-      return [{ ...base, seq: seq(), bands, clipped: false }];
+      // The Clip light: the engine does not clamp its output, it reports a sample past
+      // full scale. Here: the three bands after their gain, makeup and band gain, summed
+      // as powers, through Output (Mix is taken as fully wet).
+      const power = bands.reduce((sum, band, b) => {
+        const level = depth <= OTT_AMOUNT_EPS ? inDb + inGain + [-4, -2, -9][b]! : band.levelDb;
+        return sum + 10 ** ((level + band.gainDb + ottMakeupDb(b, depth) + phys(pl, 2 + b, -12, 12)) / 10);
+      }, 0);
+      const clipped = 10 * Math.log10(Math.max(1e-12, power)) + phys(pl, 6, -18, 6) > 0;
+      return [{ ...base, seq: seq(), bands, clipped }];
     }
     if (pl.type === "moshGate") {
       // The engine's open/close rule (MoshGateDsp.cpp, mirrored in panels/gate.ts) on the
@@ -1540,10 +1548,10 @@ export function __mockSetTrackChainDefaultForTests(role: MockDefaultRole, stem: 
 }
 const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows" in p;
 /** The effect types a schema-2 preset holds (the engine's kProcessors; "highpass" is the
- *  low-pass in its other mode). Mosh OTT joins when its new parameter set lands. */
+ *  low-pass in its other mode): every native effect. */
 const MOCK_PRESET_TYPES = new Set([
   "lowpass", "highpass", "compressor", "moshAutoTune", "4bandEq", "reverb", "delay",
-  "chorus", "phaser", "pitchShifter", "softclip", "moshXFeedback", "moshGate",
+  "chorus", "phaser", "pitchShifter", "softclip", "moshXFeedback", "moshGate", "moshOTT",
 ]);
 const MOCK_MAX_PRESET_STAGES = 8;
 
@@ -6483,8 +6491,6 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       for (const p of chain) {
         if (p.external)
           return cant(`${p.name} is a third-party plugin. Presets hold Mosh's built-in effects only.`);
-        if (p.type === "moshOTT")
-          return cant(`${p.name} can't be saved in a preset yet. Take it off the track, save, and add it back.`);
         if (p.rave || !MOCK_PRESET_TYPES.has(p.type))
           return cant(`${p.name} can't be saved in a preset. Presets hold Mosh's built-in effects only.`);
         const automated = p.params.find((q) => (q.points?.length ?? 0) > 0);

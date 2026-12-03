@@ -207,12 +207,31 @@ describe("bridge.mock — save_track_preset and delete_track_preset mirror the e
     expect(await rack(target)).toHaveLength(0);
   });
 
+  it("a chain with Mosh OTT saves and re-applies with all thirteen of its settings", async () => {
+    const source = await newAudioTrack("Ott");
+    await run("load_builtin", { trackId: source, type: "moshOTT" });
+    // Every parameter off its default, each at a different point.
+    const values = Array.from({ length: 13 }, (_, i) => 0.2 + 0.05 * i);
+    for (const [paramIndex, value] of values.entries())
+      expect((await run("set_plugin_param", { trackId: source, index: 0, paramIndex, value })).ok).toBe(true);
+    const saved = await save(source, "Squash");
+    expect(saved.ok, saved.error).toBe(true);
+    expect((saved.data as { stages: unknown }).stages).toEqual([{ processor: "moshOTT", bypassed: false }]);
+
+    const target = await newAudioTrack("Dub");
+    expect((await run("apply_track_preset", { trackId: target, file: (saved.data as { file: string }).file })).ok).toBe(true);
+    const [ott] = await rack(target);
+    expect(ott!.type).toBe("moshOTT");
+    expect(ott!.params).toHaveLength(13);
+    ott!.params.forEach((p, i) => expect(p.value, p.name).toBeCloseTo(values[i]!, 6));
+    await run("undo");
+    expect(await rack(target)).toHaveLength(0);
+  });
+
   it("refuses what a preset cannot hold, in plain words, and saves nothing", async () => {
     const empty = await newAudioTrack("Empty");
     const synth = await newAudioTrack("Keys");
     await run("load_builtin", { trackId: synth, type: "4osc" });
-    const ott = await newAudioTrack("Ott");
-    await run("load_builtin", { trackId: ott, type: "moshOTT" });
     const third = await newAudioTrack("Third");
     await run("load_builtin", { trackId: third, type: "compressor" });
     const catalog = ((await run("list_plugins")).data as { plugins: { id: string; name: string; isInstrument: boolean }[] }).plugins;
@@ -241,7 +260,6 @@ describe("bridge.mock — save_track_preset and delete_track_preset mirror the e
       [{ trackId: empty, name: "x" }, "Can't save: this track has no effects yet."],
       [{ trackId: full, name: "x" }, "Can't save: this track has 9 effects and a preset holds at most 8."],
       [{ trackId: third, name: "x" }, `Can't save: ${effect.name} is a third-party plugin. Presets hold Mosh's built-in effects only.`],
-      [{ trackId: ott, name: "x" }, "Can't save: Mosh OTT can't be saved in a preset yet. Take it off the track, save, and add it back."],
       [{ trackId: automated, name: "x" }, `Can't save: ${autoParam} on Delay is automated`],
       [{ trackId: limiter, name: "x" }, /^Can't save: the Compressor's ratio is at its maximum \(infinity to 1\)/],
     ];

@@ -2965,11 +2965,6 @@ juce::var MoshOps::cmdSaveTrackPreset (const juce::var& args)
         if (dynamic_cast<te::ExternalPlugin*> (p) != nullptr)
             return errResult (cmd, juce::String (kCantSave) + shown + " is a third-party plugin. "
                                    "Presets hold Mosh's built-in effects only.");
-        // Mosh OTT's parameter set is about to change; a file pinned to today's would
-        // stop loading the day it does. Its row arrives with the new OTT.
-        if (p->getPluginType() == "moshOTT")
-            return errResult (cmd, juce::String (kCantSave) + shown + " can't be saved in a preset yet. "
-                                   "Take it off the track, save, and add it back.");
         const auto* processor = findProcessor (p->getPluginType(), kSchema);
         if (processor == nullptr)
             return errResult (cmd, juce::String (kCantSave) + shown + " can't be saved in a preset. "

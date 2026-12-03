@@ -9,8 +9,9 @@ import { useStore } from "../../store";
 import type { OttMeter, Plugin } from "../../types";
 import { OTT_CLIP_HOLD_MS, ottPanelDef } from "./OttPanel";
 import {
-  OTT_LAW, OTT_LEVEL_AXIS, fmtAmount, ottBandView, ottDynamicGainDb, ottGainDb, ottMakeupDb, ottMeterOf, ottOutputOnly, ottPreGainDb,
-  ottSettings, ottSummary, ottTaus, OTT_SUMMARY_CHARS,
+  OTT_BANDS, OTT_DEFAULTS, OTT_GAIN_SCALE_DB, OTT_LAW, OTT_LEVEL_AXIS, OTT_PARAM, OTT_RANGES, OTT_SPLIT_HZ, fmtDepth, ottBandView,
+  ottDynamicGainDb, ottDynamicsOff, ottGainDb, ottMakeupDb, ottMeterOf, ottPreGainDb, ottSettings, ottSummary, ottThresholdsDb,
+  ottTimePct, OTT_SUMMARY_CHARS,
 } from "./ott";
 import type { PanelProps } from "./types";
 
@@ -38,6 +39,26 @@ describe("Mosh OTT measured law (MoshOTTDsp.cpp ottDynamicGainDb)", () => {
       worst = Math.max(worst, Math.abs(got - want));
     }
     expect(worst).toBeLessThan(0.01);
+  });
+
+  it("ottGainDb reads the same points off a plugin's parameters (the panel's path)", () => {
+    // Each committed point as a plugin row: Depth, Upward, Downward and that band's
+    // Threshold as normalised parameter values, the way a snapshot carries them.
+    let worst = 0, checked = 0;
+    for (const [band, depthPct, upPct, dnPct, threshPct, level, want] of law.points.rows) {
+      const settings = ottSettings(ott({
+        [OTT_PARAM.amount]: depthPct / 100, [OTT_PARAM.upward]: upPct / 200, [OTT_PARAM.downward]: dnPct / 100,
+        [OTT_PARAM.lowThreshold + band]: (0.24 * (threshPct - 100) + 24) / 48,
+      }));
+      worst = Math.max(worst, Math.abs(ottGainDb(level, settings, band) - want));
+      ++checked;
+    }
+    expect(checked).toBe(690);
+    expect(worst).toBeLessThan(0.01);
+    // another band's threshold does not move this band
+    const other = ottSettings(ott({ [OTT_PARAM.amount]: 1, [OTT_PARAM.highThreshold]: 1 }));
+    expect(ottGainDb(-51.8, other, 1)).toBeCloseTo(7.5, 6);
+    expect(ottGainDb(-51.8, other, 2)).toBeCloseTo(0.75 * (-40.8 + 24 + 51.8), 6);
   });
 
   it("carries the fitted model's constants", () => {
@@ -98,29 +119,50 @@ describe("Mosh OTT measured law (MoshOTTDsp.cpp ottDynamicGainDb)", () => {
   });
 });
 
-describe("Mosh OTT maths (MoshOTTDsp.cpp ottGainDb)", () => {
-  it("cuts 5.25·Amount dB at a 0 dBFS envelope (4:1 above -20, weighted 0.35)", () => {
-    expect(ottGainDb(0, 1)).toBeCloseTo(-5.25, 6);
-    expect(ottGainDb(0, 0.12)).toBeCloseTo(-0.63, 6);
-    // the effective downward ratio above threshold at full Amount: 1/(1 - 0.2625) = 1.356:1
-    const slope = 1 + (ottGainDb(-10, 1) - ottGainDb(-20.0001, 1)) / (-10 + 20.0001);
-    expect(1 / slope).toBeCloseTo(1.356, 3);
+describe("Mosh OTT view maths", () => {
+  it("mirrors the plugin's parameter table: thirteen, the first seven where they always were", () => {
+    expect(OTT_PARAM).toEqual({ amount: 0, time: 1, low: 2, mid: 3, high: 4, mix: 5, output: 6,
+      inGain: 7, upward: 8, downward: 9, lowThreshold: 10, midThreshold: 11, highThreshold: 12 });
+    // The mock's table is the engine's (MoshOTTPlugin.cpp); each range here must be its range.
+    const rows = builtinPlugin("moshOTT", 0)!.params;
+    const range = (i: number) => ({ min: rows[i].min, max: rows[i].max });
+    expect(range(OTT_PARAM.amount)).toEqual(OTT_RANGES.amount);
+    expect(range(OTT_PARAM.time)).toEqual(OTT_RANGES.time);
+    for (const i of [OTT_PARAM.low, OTT_PARAM.mid, OTT_PARAM.high]) expect(range(i)).toEqual(OTT_RANGES.trim);
+    expect(range(OTT_PARAM.mix)).toEqual(OTT_RANGES.mix);
+    expect(range(OTT_PARAM.output)).toEqual(OTT_RANGES.output);
+    expect(range(OTT_PARAM.inGain)).toEqual(OTT_RANGES.inGain);
+    expect(range(OTT_PARAM.upward)).toEqual(OTT_RANGES.upward);
+    expect(range(OTT_PARAM.downward)).toEqual(OTT_RANGES.downward);
+    for (const i of [OTT_PARAM.lowThreshold, OTT_PARAM.midThreshold, OTT_PARAM.highThreshold]) expect(range(i)).toEqual(OTT_RANGES.threshold);
+    expect(OTT_BANDS.map((b) => [b.param, b.thresholdParam])).toEqual([[2, 10], [3, 11], [4, 12]]);
   });
 
-  it("lifts inside -76..-38 dBFS only, up to 4.275·Amount dB, with a cliff at -76", () => {
-    expect(ottGainDb(-75.999, 1)).toBeCloseTo(4.275, 2);
-    expect(ottGainDb(-76, 1)).toBe(0);
-    expect(ottGainDb(-80, 1)).toBe(0);
-    expect(ottGainDb(-38, 1)).toBe(0);
-    expect(ottGainDb(-30, 1)).toBe(0);           // the -38..-20 dead zone
-    expect(ottGainDb(-20, 1)).toBe(0);
-    expect(ottGainDb(-50, 1, 2)).toBeCloseTo(2 + 12 * 0.45 * 0.25, 6);   // the trim adds on top
+  it("labels the bands by the measured crossover", () => {
+    expect(OTT_SPLIT_HZ).toEqual({ low: 88, high: 2500 });
+    expect(OTT_BANDS.map((b) => b.range)).toEqual(["< 88 Hz", "88 Hz–2.50 kHz", "> 2.50 kHz"]);
   });
 
-  it("derives the envelope taus from Time (attack 0.18×, both ≥ 1 ms)", () => {
-    expect(ottTaus(120)).toEqual({ attackMs: expect.closeTo(21.6, 6), releaseMs: expect.closeTo(120, 6) });
-    expect(ottTaus(5).attackMs).toBeCloseTo(1, 6);
-    expect(ottTaus(5).releaseMs).toBeCloseTo(5, 6);
+  it("puts each band's two thresholds on the detector axis, moved together by its offset", () => {
+    expect(ottThresholdsDb(0)).toEqual({ up: -40.8, down: -33.8 });
+    expect(ottThresholdsDb(1)).toEqual({ up: -41.8, down: -30.2 });
+    expect(ottThresholdsDb(2)).toEqual({ up: -40.8, down: -35.5 });
+    const moved = ottThresholdsDb(1, 6);
+    expect(moved.up).toBeCloseTo(-35.8, 9);
+    expect(moved.down).toBeCloseTo(-24.2, 9);
+    // the ticks are where the law's knees are: no gain between them, some just outside
+    const s = ottSettings(ott({ [OTT_PARAM.amount]: 1, [OTT_PARAM.midThreshold]: 30 / 48 }));   // +6 dB
+    expect(ottGainDb(moved.up + 0.01, s, 1)).toBe(0);
+    expect(ottGainDb(moved.down - 0.01, s, 1)).toBe(0);
+    expect(ottGainDb(moved.up - 1, s, 1)).toBeCloseTo(0.75, 6);
+    expect(ottGainDb(moved.down + 1, s, 1)).toBeCloseTo(-0.99, 6);
+  });
+
+  it("shows Time as a percentage of the 120 ms setting", () => {
+    expect(ottTimePct(120)).toBe(100);
+    expect(ottTimePct(60)).toBe(50);
+    expect(ottTimePct(5)).toBeCloseTo(4.1667, 3);
+    expect(ottTimePct(500)).toBeCloseTo(416.667, 2);
   });
 
   it("reads native defaults in physical units", () => {
@@ -130,29 +172,52 @@ describe("Mosh OTT maths (MoshOTTDsp.cpp ottGainDb)", () => {
     expect(s.output).toBeCloseTo(-1, 6);
     expect(s.mix).toBe(1);
     expect([s.low, s.mid, s.high]).toEqual([0, 0, 0]);
-    expect(ottOutputOnly(0.0001)).toBe(true);
-    expect(ottOutputOnly(0.0002)).toBe(false);
-    expect(fmtAmount(0.003)).toBe("<1%");
-    expect(fmtAmount(0)).toBe("0%");
+    expect(s.inGain).toBeCloseTo(0, 9);
+    expect(s.upward).toBeCloseTo(1, 9);
+    expect(s.downward).toBe(1);
+    expect(s.thresholds.map((t) => Math.abs(t))).toEqual([0, 0, 0]);
+    expect(OTT_DEFAULTS).toMatchObject({ amount: 0.12, time: 120, output: -1, upward: 1, downward: 1, inGain: 0, threshold: 0 });
+    expect(ottDynamicsOff(0.0001)).toBe(true);
+    expect(ottDynamicsOff(0.0002)).toBe(false);
+    expect(fmtDepth(0.003)).toBe("<1%");
+    expect(fmtDepth(0)).toBe("0%");
+    expect(fmtDepth(1)).toBe("100%");
+  });
+
+  it("reads a seven-parameter row (a snapshot from before the measured OTT) at the new defaults", () => {
+    const old = ott();
+    const s = ottSettings({ ...old, params: old.params.slice(0, 7) });
+    expect(s).toMatchObject({ inGain: 0, upward: 1, downward: 1, thresholds: [0, 0, 0] });
+    expect(s.amount).toBeCloseTo(0.12, 6);
   });
 
   it("summarises what the OTT is doing", () => {
-    // the minimized row fits 16 characters: Amount, then what moved off the defaults
-    expect(ottSummary(ott())).toBe("12% · 120 ms");
+    // the minimized row fits 16 characters: Depth, then what moved off the defaults
+    expect(ottSummary(ott())).toBe("12% · time 100%");
+    expect(ottSummary(ott({ 0: 1 }))).toBe("100% · time 100%");
     // Low +2 dB (14/24), High -1.5 dB (10.5/24), mix 50%, output 0 dB (18/24): each moved fact
     // only if it fits whole ("12% · low +2.0 dB" is one over), never cut mid-fact
     expect(ottSummary(ott({ 2: 14 / 24, 4: 10.5 / 24, 5: 0.5, 6: 0.75 }))).toBe("12% · mix 50%");
-    expect(ottSummary(ott({ 0: 0.003, 2: 14 / 24 }))).toBe("<1% · 120 ms");
+    expect(ottSummary(ott({ 0: 0.003, 2: 14 / 24 }))).toBe("<1% · time 100%");
     expect(ottSummary(ott({ 5: 0.5 }))).toBe("12% · mix 50%");
-    expect(ottSummary(ott({ 1: 1 }))).toBe("12% · 500 ms");
+    expect(ottSummary(ott({ 1: 1 }))).toBe("12% · time 417%");
+    expect(ottSummary(ott({ 0: 1, 1: 55 / 495 }))).toBe("100% · time 50%");
     expect(ottSummary(ott({ 6: 0.75 }))).toBe("12% · out 0.0 dB");
-    expect(ottSummary(ott({ 0: 1, 6: 0 }))).toBe("100% · 120 ms");
+    expect(ottSummary(ott({ 8: 0.75 }))).toBe("12% · up 150%");
+    expect(ottSummary(ott({ 9: 0.5 }))).toBe("12% · down 50%");
+    expect(ottSummary(ott({ 7: 27 / 48 }))).toBe("12% · in +3.0 dB");
+    expect(ottSummary(ott({ 11: 0.25 }))).toBe("12% · thr moved");
+    expect(ottSummary(ott({ 0: 1, 8: 0.75, 9: 0.5 }))).toBe("100% · up 150%");            // the next fact does not fit
+    // At Depth 0 nothing is compressed: the dynamics' facts are left out, the rest still apply.
     expect(ottSummary(ott({ 0: 0 }))).toBe("0% · out -1.0 dB");
     expect(ottSummary(ott({ 0: 0, 6: 0 }))).toBe("0% · out -18 dB");
-    expect(ottSummary(ott({ 0: 0, 6: 0.75, 2: 1 }))).toBe("0% · flat");   // the trim is skipped at Amount 0
+    expect(ottSummary(ott({ 0: 0, 6: 0.75 }))).toBe("0% · flat");
+    expect(ottSummary(ott({ 0: 0, 6: 0.75, 8: 0, 11: 1, 1: 1 }))).toBe("0% · flat");
+    expect(ottSummary(ott({ 0: 0, 6: 0.75, 2: 1 }))).toBe("0% · low +12 dB");   // "+12.0 dB" is one over: whole dB
+    expect(ottSummary(ott({ 0: 0, 6: 0.75, 5: 0.5 }))).toBe("0% · mix 50%");
     for (const a of [0, 0.003, 0.12, 1]) for (const t of [0, 1]) for (const tr of [0, 0.5, 1]) for (const m of [0, 1])
-      for (const o of [0, 0.75, 1]) {
-        const txt = ottSummary(ott({ 0: a, 1: t, 2: tr, 3: tr, 4: 1 - tr, 5: m, 6: o }));
+      for (const o of [0, 0.75, 1]) for (const u of [0, 0.5]) {
+        const txt = ottSummary(ott({ 0: a, 1: t, 2: tr, 3: tr, 4: 1 - tr, 5: m, 6: o, 7: u, 8: u, 9: u, 10: tr }));
         expect(txt.length, txt).toBeLessThanOrEqual(OTT_SUMMARY_CHARS);
         expect(txt).toMatch(/^(<1|\d+)% · /);
       }
@@ -161,15 +226,18 @@ describe("Mosh OTT maths (MoshOTTDsp.cpp ottGainDb)", () => {
 
   it("maps a meter band onto the bars", () => {
     const m = { trackId: "t", index: 0, type: "moshOTT", clipped: false,
-      bands: [{ levelDb: -23, gainDb: 1.5 }, { levelDb: -100, gainDb: -9 }, { levelDb: 3, gainDb: 0 }] } as OttMeter;
+      bands: [{ levelDb: -23, gainDb: 6 }, { levelDb: -100, gainDb: -30 }, { levelDb: 3, gainDb: 0 }] } as OttMeter;
+    expect(OTT_LEVEL_AXIS).toEqual({ min: -72, max: 0 });
+    expect(OTT_GAIN_SCALE_DB).toBe(24);
     const lo = ottBandView(m, 0)!;
-    expect(lo.level).toBeCloseTo((-23 - OTT_LEVEL_AXIS.min) / 80, 6);
+    expect(lo.level).toBeCloseTo((-23 + 72) / 72, 6);
     expect(lo.lift).toBeCloseTo(0.25, 6);
+    expect(lo.over).toBe(false);
     expect(lo.cut).toBe(0);
-    expect(lo.gainText).toBe("+1.5 dB");
+    expect(lo.gainText).toBe("+6.0 dB");
     expect(lo.levelText).toBe("-23 dBFS");
     const mid = ottBandView(m, 1)!;
-    expect(mid).toMatchObject({ level: 0, lift: 0, cut: 1, over: true, levelText: "-∞ dBFS", gainText: "-9.0 dB" });
+    expect(mid).toMatchObject({ level: 0, lift: 0, cut: 1, over: true, levelText: "-∞ dBFS", gainText: "-30.0 dB" });
     expect(ottBandView(m, 2)!.level).toBe(1);
     expect(ottBandView(undefined, 0)).toBeNull();
     expect(ottBandView(m, 3)).toBeNull();
@@ -227,20 +295,59 @@ describe("Mosh OTT panel", () => {
     expect(host.querySelector('[data-testid="v3-ott-status"]')!.textContent).toBe("no signalClip");
     expect(host.querySelector('[data-testid="v3-ott-status"] .nm')!.textContent).toBe("Clip");
     expect(host.querySelector('[data-testid="v3-ott-clip"]')).toBeNull();
-    expect([...host.querySelectorAll(".pp-ott-bh")].map((e) => e.textContent)).toEqual(["< 120 Hz", "120 Hz–3.50 kHz", "> 3.50 kHz"]);
+    expect([...host.querySelectorAll(".pp-ott-bh")].map((e) => e.textContent)).toEqual(["< 88 Hz", "88 Hz–2.50 kHz", "> 2.50 kHz"]);
 
-    meter([{ levelDb: -50, gainDb: 1.5 }, { levelDb: -12, gainDb: -3 }, { levelDb: -30, gainDb: 0 }], true);
+    meter([{ levelDb: -50, gainDb: 6 }, { levelDb: -12, gainDb: -12 }, { levelDb: -30, gainDb: 0 }], true);
     expect(live().every((el) => el.hasAttribute("data-live"))).toBe(true);
-    expect([...host.querySelectorAll('[data-testid="v3-ott-gain"]')].map((e) => e.textContent)).toEqual(["+1.5 dB", "-3.0 dB", "0.0 dB"]);
-    // lift = 1.5/6 of the 10-unit half bar, cut = 3/6 of it
-    expect(Number(host.querySelector('[data-testid="v3-ott-lift"]')!.getAttribute("height"))).toBeCloseTo(2.5, 6);
-    expect(Number(host.querySelector('[data-testid="v3-ott-cut"]')!.getAttribute("height"))).toBeCloseTo(5, 6);
+    expect([...host.querySelectorAll('[data-testid="v3-ott-gain"]')].map((e) => e.textContent)).toEqual(["+6.0 dB", "-12.0 dB", "0.0 dB"]);
+    // lift = 6/24 of the 13-unit half bar, cut = 12/24 of it
+    expect(Number(host.querySelector('[data-testid="v3-ott-lift"]')!.getAttribute("height"))).toBeCloseTo(3.25, 6);
+    expect(Number(host.querySelector('[data-testid="v3-ott-cut"]')!.getAttribute("height"))).toBeCloseTo(6.5, 6);
     expect(host.querySelectorAll('[data-testid="v3-ott-lift"]')).toHaveLength(1);
     expect(host.querySelector('[data-testid="v3-ott-clip"]')!.hasAttribute("data-on")).toBe(true);
+    expect(host.querySelector('[data-testid="v3-ott-clip"]')!.getAttribute("aria-label")).toBe("Output over 0 dBFS");
     expect(host.querySelector('[data-testid="v3-ott-status"]')!.textContent).toBe("Clip");
     expect(host.textContent).not.toMatch(/no signal/);
     // the level is in the band's tooltip, not on a second line
-    expect(live()[0].getAttribute("title")).toBe("Low band: below 120 Hz: level -50 dBFS, gain +1.5 dB");
+    expect(live()[0].getAttribute("title")).toBe("Low band: below 88 Hz: level -50 dBFS, gain +6.0 dB; lifts below -41 dBFS, cuts above -34 dBFS");
+    // a gain past the bar's ±24 dB is marked, and the bar is full
+    meter([{ levelDb: -70, gainDb: 30 }, { levelDb: -12, gainDb: -12 }, { levelDb: -30, gainDb: 0 }]);
+    expect(host.querySelector('[data-testid="v3-ott-gain"]')!.textContent).toBe("+30.0 dB!");
+    expect(Number(host.querySelector('[data-testid="v3-ott-lift"]')!.getAttribute("height"))).toBe(13);
+  });
+
+  it("draws each band's two thresholds as ticks on its level bar, and the Threshold slider moves both", () => {
+    const y = (db: number) => (1 - (db + 72) / 72) * 26;
+    const ticks = (id: string) => [...host.querySelectorAll(`[data-testid="${id}"]`)];
+    render(ott());
+    expect(ticks("v3-ott-thr-up").map((t) => t.getAttribute("data-db"))).toEqual(["-40.8", "-41.8", "-40.8"]);
+    expect(ticks("v3-ott-thr-down").map((t) => t.getAttribute("data-db"))).toEqual(["-33.8", "-30.2", "-35.5"]);
+    expect(Number(ticks("v3-ott-thr-up")[1].getAttribute("y1"))).toBeCloseTo(y(-41.8), 6);
+    expect(Number(ticks("v3-ott-thr-down")[1].getAttribute("y1"))).toBeCloseTo(y(-30.2), 6);
+    // the lower (lift) tick is drawn below the upper (cut) tick
+    expect(Number(ticks("v3-ott-thr-up")[1].getAttribute("y1"))).toBeGreaterThan(Number(ticks("v3-ott-thr-down")[1].getAttribute("y1")));
+    // Mid Threshold +6 dB: only the mid band's ticks move, both by 6 dB
+    render(ott({ [OTT_PARAM.midThreshold]: 30 / 48 }));
+    expect(ticks("v3-ott-thr-up").map((t) => t.getAttribute("data-db"))).toEqual(["-40.8", "-35.8", "-40.8"]);
+    expect(ticks("v3-ott-thr-down").map((t) => t.getAttribute("data-db"))).toEqual(["-33.8", "-24.2", "-35.5"]);
+    expect(Number(ticks("v3-ott-thr-down")[1].getAttribute("y1"))).toBeCloseTo(y(-24.2), 6);
+    // pushed past the top of the axis, a tick stops at the bar's edge
+    render(ott({ [OTT_PARAM.highThreshold]: 1 }));
+    expect(ticks("v3-ott-thr-up")[2].getAttribute("data-db")).toBe("-16.8");
+    render(ott({ [OTT_PARAM.lowThreshold]: 0 }));                // -24 dB: down threshold -57.8, up -64.8
+    expect(Number(ticks("v3-ott-thr-up")[0].getAttribute("y1"))).toBeCloseTo(y(-64.8), 6);
+
+    render(ott());
+    const thr = [...host.querySelectorAll('[data-testid="v3-ott-thr"]')];
+    expect(thr.map((t) => t.getAttribute("aria-label"))).toEqual(["Low Threshold", "Mid Threshold", "High Threshold"]);
+    expect(thr.map((t) => [t.getAttribute("aria-valuemin"), t.getAttribute("aria-valuemax")])).toEqual([["-24", "24"], ["-24", "24"], ["-24", "24"]]);
+    key(thr[1], "ArrowUp");                                      // +0.5 dB
+    expect(setParam).toHaveBeenLastCalledWith(11, 24.5 / 48, { gesture: expect.any(String) });
+    key(thr[2], "Home");
+    expect(setParam).toHaveBeenLastCalledWith(12, 0, { gesture: expect.any(String) });
+    key(thr[0], "PageUp");                                       // +3 dB
+    expect(setParam.mock.lastCall![0]).toBe(10);
+    expect(setParam.mock.lastCall![1]).toBeCloseTo(27 / 48, 9);
   });
 
   it("holds the clip light for 1 s after the LAST clipped frame, then releases it", () => {
@@ -257,7 +364,7 @@ describe("Mosh OTT panel", () => {
       expect(clip().hasAttribute("data-on")).toBe(true);
       act(() => { vi.advanceTimersByTime(2); });
       expect(clip().hasAttribute("data-on")).toBe(false);
-      expect(clip().getAttribute("aria-label")).toBe("Output not clipping");
+      expect(clip().getAttribute("aria-label")).toBe("Output under 0 dBFS");
       // a long clip: still held 1 s past its last clipped frame
       meter(b.map((x) => ({ ...x })), true);
       act(() => { vi.advanceTimersByTime(2000); });
@@ -282,9 +389,23 @@ describe("Mosh OTT panel", () => {
     expect(host.querySelector('[data-testid="v3-ott-mini"]')!.classList.contains("idle")).toBe(true);
   });
 
-  it("sends the exact normalised value for each control", () => {
+  it("has two rows of dials (Depth, Time, Up, Down / In, Mix, Output, Clip) and sends each one's exact value", () => {
     render(ott());
+    const rows = [...host.querySelectorAll(".pp-ott-dials")];
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => [...r.children].map((c) => c.getAttribute("data-testid")))).toEqual([
+      ["v3-ott-amount", "v3-ott-time", "v3-ott-up", "v3-ott-down"],
+      ["v3-ott-in", "v3-ott-mix", "v3-ott-output", "v3-ott-status"],
+    ]);
+    expect(rows.map((r) => [...r.querySelectorAll(".nm")].map((c) => c.textContent))).toEqual([
+      ["Depth", "Time", "Up", "Down"], ["In", "Mix", "Output", "Clip"],
+    ]);
+    const shown = (id: string) => host.querySelector(`[data-testid="${id}"] .v`)!.textContent;
+    expect(["v3-ott-amount", "v3-ott-time", "v3-ott-up", "v3-ott-down", "v3-ott-in", "v3-ott-mix", "v3-ott-output"].map(shown))
+      .toEqual(["12%", "100%", "100%", "100%", "0.0 dB", "100%", "-1.0 dB"]);
+
     const slider = (id: string) => host.querySelector(`[data-testid="${id}"] [role="slider"]`)!;
+    expect(slider("v3-ott-time").getAttribute("aria-valuetext")).toBe("100% (120 ms)");
     key(slider("v3-ott-amount"), "End");
     expect(setParam).toHaveBeenLastCalledWith(0, 1, { gesture: expect.any(String) });
     key(slider("v3-ott-output"), "Home");
@@ -292,7 +413,20 @@ describe("Mosh OTT panel", () => {
     key(slider("v3-ott-time"), "ArrowUp");
     expect(setParam.mock.lastCall![0]).toBe(1);
     expect(setParam.mock.lastCall![1]).toBeCloseTo(115 / 495 + 0.01, 9);
+    key(slider("v3-ott-up"), "End");                           // Upward 200 %
+    expect(setParam).toHaveBeenLastCalledWith(8, 1, { gesture: expect.any(String) });
+    key(slider("v3-ott-down"), "Home");
+    expect(setParam).toHaveBeenLastCalledWith(9, 0, { gesture: expect.any(String) });
+    key(slider("v3-ott-in"), "End");                           // +24 dB
+    expect(setParam).toHaveBeenLastCalledWith(7, 1, { gesture: expect.any(String) });
+    key(slider("v3-ott-mix"), "Home");
+    expect(setParam).toHaveBeenLastCalledWith(5, 0, { gesture: expect.any(String) });
 
+    // Time reads as a percentage of 120 ms; Up runs to 200 %
+    render(ott({ 1: 55 / 495, 8: 0.75, 9: 0.5, 7: 27 / 48 }));
+    expect(["v3-ott-time", "v3-ott-up", "v3-ott-down", "v3-ott-in"].map(shown)).toEqual(["50%", "150%", "50%", "+3.0 dB"]);
+
+    render(ott());
     const trims = [...host.querySelectorAll('[data-testid="v3-ott-trim"]')];
     expect(trims.map((t) => t.getAttribute("aria-label"))).toEqual(["Low Gain", "Mid Gain", "High Gain"]);
     expect(trims[0].getAttribute("aria-valuetext")).toBe("0.0 dB");
@@ -305,7 +439,16 @@ describe("Mosh OTT panel", () => {
     expect(setParam.mock.lastCall![1]).toBeCloseTo(9 / 24, 9);
   });
 
-  it("makes one trim drag one gesture, sideways across the full range", async () => {
+  it("draws a seven-parameter row (an old snapshot) without the newer controls, not with dead ones", () => {
+    const old = ott();
+    render({ ...old, params: old.params.slice(0, 7) });
+    for (const id of ["v3-ott-up", "v3-ott-down", "v3-ott-in", "v3-ott-thr"]) expect(host.querySelector(`[data-testid="${id}"]`), id).toBeNull();
+    for (const id of ["v3-ott-amount", "v3-ott-time", "v3-ott-mix", "v3-ott-output"]) expect(host.querySelector(`[data-testid="${id}"]`), id).not.toBeNull();
+    expect(host.querySelectorAll('[data-testid="v3-ott-trim"]')).toHaveLength(3);
+    expect(host.querySelectorAll('[data-testid="v3-ott-thr-up"]')).toHaveLength(3);    // the fixed thresholds still show
+  });
+
+  it("makes one band-slider drag one gesture, sideways across the full range", async () => {
     render(ott());
     const trim = host.querySelector('[data-testid="v3-ott-trim"]')!;
     const frame = () => act(async () => { await new Promise((r) => setTimeout(r, 40)); });   // let the per-frame send flush
@@ -328,25 +471,31 @@ describe("Mosh OTT panel", () => {
     act(() => { trim.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 90, pointerId: 1 })); });
     act(() => { trim.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: 90, pointerId: 1 })); });
     expect(new Set(setParam.mock.calls.map((c) => (c[2] as { gesture: string }).gesture)).size).toBe(2);
+    // a threshold slider spans its own 48 dB over the same 80 px: 10 px = +6 dB
+    setParam.mockClear();
+    const thr = host.querySelector('[data-testid="v3-ott-thr"]')!;
+    act(() => { thr.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: 100, pointerId: 2 })); });
+    act(() => { thr.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 110, pointerId: 2 })); });
+    await frame();
+    act(() => { thr.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: 110, pointerId: 2 })); });
+    expect(setParam).toHaveBeenLastCalledWith(10, 30 / 48, { gesture: expect.any(String) });
+    expect(new Set(setParam.mock.calls.map((c) => (c[2] as { gesture: string }).gesture)).size).toBe(1);
   });
 
-  it("says when Amount 0 leaves only Output, and marks Mix and the trims inert but keeps them adjustable", () => {
+  it("says when Depth 0 means no compression, and leaves every control live (nothing is skipped)", () => {
     render(ott({ 0: 0 }));
-    expect(host.querySelector('[data-testid="v3-ott-note"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="v3-ott-mix"]')!.classList.contains("inert")).toBe(true);
-    expect(host.querySelector('[data-testid="v3-ott-mix"]')!.getAttribute("title")).toContain("skipped at Amount 0");
-    const trims = [...host.querySelectorAll('[data-testid="v3-ott-trim"]')];
-    expect(trims.every((t) => t.classList.contains("inert"))).toBe(true);
-    expect(trims[0].getAttribute("aria-valuetext")).toBe("0.0 dB, skipped at Amount 0");
+    const note = host.querySelector('[data-testid="v3-ott-note"]')!;
+    expect(note.textContent).toBe("Depth 0: no compression.");
+    expect(note.getAttribute("title")).toContain("band gains, Mix and Output still apply");
+    // the band gains and Mix still do something at Depth 0, so none of them is drawn inert
+    expect(host.querySelector(".inert")).toBeNull();
     const mix = host.querySelector('[data-testid="v3-ott-mix"] [role="slider"]')!;
-    expect(mix.getAttribute("tabindex")).toBe("0");
-    expect(mix.getAttribute("aria-valuetext")).toBe("100%, skipped at Amount 0");
+    expect(mix.getAttribute("aria-valuetext")).not.toContain("skipped");
+    expect(host.querySelector('[data-testid="v3-ott-trim"]')!.getAttribute("aria-valuetext")).toBe("0.0 dB");
     key(mix, "Home");
     expect(setParam).toHaveBeenLastCalledWith(5, 0, { gesture: expect.any(String) });
     render(ott());
     expect(host.querySelector('[data-testid="v3-ott-note"]')).toBeNull();
-    expect(host.querySelector('[data-testid="v3-ott-mix"]')!.classList.contains("inert")).toBe(false);
-    expect(host.querySelector('[data-testid="v3-ott-trim"]')!.classList.contains("inert")).toBe(false);
   });
 
   it("draws Output from unity: a tick at 0 dB, and no arc at 0 dB", () => {
@@ -370,10 +519,10 @@ describe("Mosh OTT panel", () => {
     const mini = () => host.querySelector('[data-testid="v3-ott-mini"]')!;
     expect(mini().classList.contains("idle")).toBe(true);
     expect(mini().querySelectorAll("rect")).toHaveLength(0);
-    meter([{ levelDb: -50, gainDb: 3 }, { levelDb: -10, gainDb: -6 }, { levelDb: -30, gainDb: 0 }]);
+    meter([{ levelDb: -50, gainDb: 12 }, { levelDb: -10, gainDb: -24 }, { levelDb: -30, gainDb: 0 }]);
     expect(mini().classList.contains("idle")).toBe(false);
     const rects = [...mini().querySelectorAll("rect")];
-    // half-height 7: +3 dB is half the ±6 dB scale, -6 dB all of it
+    // half-height 7: +12 dB is half the ±24 dB scale, -24 dB all of it
     expect(rects.map((r) => Number(r.getAttribute("height")))).toEqual([3.5, 7]);
   });
 });
