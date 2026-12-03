@@ -68,11 +68,15 @@ void MoshGatePlugin::applyToBuffer (const te::PluginRenderContext& fc)
         return;
 
     moshfx::GateSettings settings;
-    settings.thresholdDb = thresholdValue.get();
-    settings.attackMs = attackValue.get();
-    settings.holdMs = holdValue.get();
-    settings.releaseMs = releaseValue.get();
-    settings.rangeDb = rangeValue.get();
+    // Read the PARAMETERS, not the CachedValues: a parameter following an automation
+    // curve updates its current value on the audio thread and writes the CachedValue
+    // later from the message thread, so the CachedValue lags in playback and may not move
+    // at all in an offline render (MoshAutoTunePlugin reads the same way).
+    settings.thresholdDb = thresholdParam->getCurrentValue();
+    settings.attackMs = attackParam->getCurrentValue();
+    settings.holdMs = holdParam->getCurrentValue();
+    settings.releaseMs = releaseParam->getCurrentValue();
+    settings.rangeDb = rangeParam->getCurrentValue();
 
     const int channels = jmin (buf->getNumChannels(), moshfx::GateCore::kMaxChannels);
     if (channels <= 0 || fc.bufferNumSamples <= 0)

@@ -669,6 +669,30 @@ inline juce::String trackPresetToText (const TrackPreset& preset)
                                                             .withMaxDecimalPlaces (17));
 }
 
+/** Where the user's preset library lives (MoshOps::presetsUserRoot; MoshOps.h has the
+    reasons). `envOverride` is MOSH_PRESETS_USER_DIR as read; `home` is the user's home.
+      1. an absolute override wins,
+      2. else every engine that is not the owner's GUI session uses <session dir>/presets-user,
+      3. else <home>/Library/Mosh/presets.
+    An override that IS the owner's library, or lies inside it, is ignored unless this is
+    the owner's session: a harness launched from a shell that exports the variable must
+    not save, delete or rewrite defaults.json in the owner's real library (2026-12-03). */
+inline juce::File resolveUserPresetRoot (const juce::String& envOverride, bool isOwnerSession,
+                                         const juce::File& sessionDir, const juce::File& home)
+{
+    const auto ownerLibrary = home.getChildFile ("Library/Mosh/presets");
+    const auto env = envOverride.trim();
+    if (env.isNotEmpty() && juce::File::isAbsolutePath (env))
+    {
+        const juce::File overridden (env);
+        if (isOwnerSession || ! (overridden == ownerLibrary || overridden.isAChildOf (ownerLibrary)))
+            return overridden;
+    }
+    if (! isOwnerSession)
+        return sessionDir.getChildFile ("presets-user");
+    return ownerLibrary;
+}
+
 /** The file-safe slug of a preset's display name: ASCII letters lowercased, every run of
     anything outside a-z and 0-9 becomes one '-', no '-' at either end, at most 59
     characters (so "user." + slug fits a preset id's 64). A name with no letter or digit

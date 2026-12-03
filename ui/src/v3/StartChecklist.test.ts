@@ -812,12 +812,31 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     await act(async () => { must("v3-check-fix-chain").querySelector("button")!.click(); });
     await settle();
     const takes = engine.byName("Lead vocal · Takes")!;
-    expect(commands(from).filter((c) => c !== "list_presets")).toEqual(["apply_track_preset"]);   // same key already: nothing else
+    // Re-specified 2026-12-03: the Lead carries AutoTune, so the apply sits in one batch with
+    // any Key/Scale write that follows (one undo step). Same key already: no write follows.
+    expect(commands(from).filter((c) => c !== "list_presets")).toEqual(["batch_begin", "apply_track_preset", "batch_end"]);
     expect(argsOf("apply_track_preset", from)).toEqual([{ trackId: takes.id, file: OWN_FILE }]);
     expect(presetIds(takes)).toEqual([OWN_ID, OWN_ID]);
     expect(presetIds(song().lead)).toEqual([OWN_ID, OWN_ID]);                    // the Lead was not touched
     expect(el("v3-check-fix-chain")).toBeNull();
     expect(must<HTMLButtonElement>("v3-check-voice-ok").disabled).toBe(false);
+  });
+
+  it("Voice: cancelling the Tuned card puts the key controls back on what the singer's own tuner holds", async () => {
+    await boot({ ownPreset: { defaultFor: ["lead"] } });
+    await wearOwnPreset();
+    await click("v3-check-item-voice");
+    expect(must<HTMLSelectElement>("v3-check-key-root").value).toBe("G#/Ab");
+    await click("v3-check-tuned");                                   // the Tuned card borrows the same two selects
+    expect(must("v3-check-key").dataset.mode).toBe("tuned");
+    await choose("v3-check-key-root", "A");
+    await choose("v3-check-key-scale", "Major");
+    const from = engine.calls.length;
+    await click("v3-check-tuned-cancel");
+    expect(commands(from)).toEqual([]);                              // nothing was applied...
+    expect(must("v3-check-key").dataset.mode).toBe("own");
+    expect(must<HTMLSelectElement>("v3-check-key-root").value).toBe("G#/Ab");   // ...so nothing unapplied is left showing
+    expect(must<HTMLSelectElement>("v3-check-key-scale").value).toBe("Minor");
   });
 
   it("Voice: Clean Lead still switches away from the singer's own preset, on the Lead and its Takes lane", async () => {

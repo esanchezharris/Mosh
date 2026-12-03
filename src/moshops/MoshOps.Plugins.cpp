@@ -2108,16 +2108,15 @@ juce::File MoshOps::presetsBundledRoot() const
     return bundled;   // best-effort; callers guard on isDirectory()
 }
 
-// See MoshOps.h. Only the owner's GUI session reaches the real ~/Library.
+// See MoshOps.h. Only the owner's GUI session reaches the real ~/Library
+// (trackpreset::resolveUserPresetRoot holds the rule, so Catch2 can pin it).
 juce::File MoshOps::presetsUserRoot() const
 {
-    const auto env = juce::SystemStats::getEnvironmentVariable ("MOSH_PRESETS_USER_DIR", {}).trim();
-    if (env.isNotEmpty() && juce::File::isAbsolutePath (env))
-        return juce::File (env);
-    if (! eng.isOwnerSession())
-        return eng.sessionDir().getChildFile ("presets-user");
-    return juce::File::getSpecialLocation (juce::File::userHomeDirectory)
-        .getChildFile ("Library/Mosh/presets");
+    return trackpreset::resolveUserPresetRoot (
+        juce::SystemStats::getEnvironmentVariable ("MOSH_PRESETS_USER_DIR", {}),
+        eng.isOwnerSession(),
+        eng.sessionDir(),
+        juce::File::getSpecialLocation (juce::File::userHomeDirectory));
 }
 
 namespace
@@ -2593,10 +2592,15 @@ juce::var MoshOps::cmdLoadPreset (const juce::var& args)
 //     preset's, whole or in part) → every tagged stage is removed and this preset goes
 //     in where the first of them was, in the one transaction. Replacing takes any
 //     automation the user drew on those stages along (one undo brings it back).
-//   • No tagged stage, and the track's visible chain already IS this preset, stage for
-//     stage, next to each other → ADOPTED: the plugins that are there are tagged in
-//     place (one transaction, result adopted:true) and nothing is inserted. This is what
-//     keeps "save this chain, then click it in the menu" from doubling the chain.
+//   • The track's visible chain already IS this preset, stage for stage, whatever tags
+//     it carries (none, another preset's, or a mix: a bundled chain plus an effect the
+//     producer added, saved under a new name) → ADOPTED: the plugins that are there are
+//     tagged in place (one transaction, result adopted:true) and nothing is inserted.
+//     This is what keeps "save this chain, then click it in the menu" from doubling the
+//     chain. "The visible chain" is the one save_track_preset writes (visibleChain), so
+//     a send sitting between two effects does not stop it (2026-12-03).
+//   • Any other tagged stages (this preset edited, partial or reordered, or ANOTHER
+//     preset's, whole or in part) → replaced, as above.
 //   • Otherwise the user's own untagged plugins are left where they are, even ones of
 //     the same type, and the preset goes after them.
 //
@@ -2667,6 +2671,9 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
             owned.add (p);
     }
 
+    // "Next to each other" is judged in the rack the producer sees (visibleChain, the
+    // chain save_track_preset writes): a send between two stages is not a gap.
+    const auto chain = visibleChain (*track);
     auto ownedGroupIsThePreset = [&]
     {
         if (owned.size() != numStages) return false;
@@ -2675,7 +2682,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
             auto& p = *owned[i];
             if ((int) p.state.getProperty (ids::moshPresetStage, -1) != i
                 || (int) p.state.getProperty (ids::moshPresetRevision, -1) != preset.revision
-                || (i > 0 && list.indexOf (&p) != list.indexOf (owned[i - 1]) + 1)
+                || (i > 0 && chain.indexOf (&p) != chain.indexOf (owned[i - 1]) + 1)
                 || stageMismatch (p, preset.stages[(size_t) i]).isNotEmpty())
                 return false;
         }
@@ -2710,20 +2717,33 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
     if (tagged.size() == owned.size() && ownedGroupIsThePreset())
         return okResult (cmd, resultFor (false, false, false));
 
-    // ADOPT. No preset has been here, and what the producer sees in the rack is already
-    // this preset: the same effects in the same order, next to each other, each holding
-    // the preset's values (stageMismatch, the same test a re-apply uses). Tag them where
-    // they stand. Nothing is created, removed or moved, so the sound does not change;
-    // the one undo step takes the tags off again.
-    if (tagged.isEmpty())
+    // ADOPT. What the producer sees in the rack is already this preset: the same effects
+    // in the same order and nothing else, each holding the preset's values (stageMismatch,
+    // the same test a re-apply uses). Tag them where they stand, whatever tags they carry
+    // now. Nothing is created, removed or moved, so the sound does not change; the one
+    // undo step puts the old tags back. Never an empty transaction: the write happens
+    // only when at least one tag differs (the exact-tags case returned above, and is
+    // checked again here so a difference the no-op test does not look at cannot slip by).
     {
-        const auto chain = visibleChain (*track);
         bool matches = chain.size() == numStages;
         for (int i = 0; matches && i < numStages; ++i)
-            matches = (i == 0 || list.indexOf (chain[i]) == list.indexOf (chain[i - 1]) + 1)
-                   && stageMismatch (*chain[i], preset.stages[(size_t) i]).isEmpty();
+            matches = stageMismatch (*chain[i], preset.stages[(size_t) i]).isEmpty();
         if (matches)
         {
+            auto tagsDiffer = [&] (int i)
+            {
+                const auto& state = chain[i]->state;
+                return state.getProperty (ids::moshPresetId).toString() != preset.id
+                    || (int) state.getProperty (ids::moshPresetRevision, -1) != preset.revision
+                    || (int) state.getProperty (ids::moshPresetStage, -1) != i
+                    || state.getProperty (ids::moshPresetName).toString() != preset.name;
+            };
+            bool anyDiffers = false;
+            for (int i = 0; i < numStages; ++i)
+                anyDiffers = anyDiffers || tagsDiffer (i);
+            if (! anyDiffers)
+                return okResult (cmd, resultFor (false, false, false));
+
             beginTxn (cmd);
             auto& um = undoManager();
             for (int i = 0; i < numStages; ++i)

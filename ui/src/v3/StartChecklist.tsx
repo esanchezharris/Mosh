@@ -513,11 +513,14 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   // a beat's key is accepted), and follow it when something else moves it.
   const leadTuner = (lead?.plugins ?? []).find((p) => p.type === "moshAutoTune");
   const tunerKeySig = `${leadTuner?.params.find((p) => p.index === 0)?.value}/${leadTuner?.params.find((p) => p.index === 1)?.value}`;
+  // While the Tuned card is open the same two selects are that card's draft (seeded by
+  // openTuned, possibly from the song's key); when it closes without being applied they
+  // go back to what the tuner holds, so an unapplied key is never left showing.
   useEffect(() => {
-    if (!keyOnOwnTuner) return;
+    if (!keyOnOwnTuner || tunedOpen) return;
     const seed = currentTunerKey();
     if (seed) { setKeyLabel(seed.keyLabel); setScale(seed.scale); } else setKeyLabel(KEY_LOOSE);
-  }, [keyOnOwnTuner, ids.leadTrackId, tunerKeySig]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [keyOnOwnTuner, tunedOpen, ids.leadTrackId, tunerKeySig]);   // eslint-disable-line react-hooks/exhaustive-deps
   const loopBlock = snapshot.loop?.blockReason ?? "";
   const keptCount = (snapshot.loop?.contributions ?? []).filter((p) => p.keeper).length;
   const newSong = () => { void createRecordingSong().then((made) => { if (made) setCurrent("beat"); }); };
@@ -719,7 +722,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                     <>
                       <button type="button" className="btn pri sm" data-testid="v3-check-tuned-apply" disabled={disabledAll}
                         onClick={() => void switchVoice("tuned")}>{leadPreset === "tuned" ? "Update the key" : "Use Tuned Lead"}</button>
-                      <button type="button" className="btn ghost sm" onClick={() => setTunedOpen(false)}>Cancel</button>
+                      <button type="button" className="btn ghost sm" data-testid="v3-check-tuned-cancel" onClick={() => setTunedOpen(false)}>Cancel</button>
                     </>
                   ) : (
                     <button type="button" className="btn sm" data-testid="v3-check-key-apply" disabled={disabledAll}

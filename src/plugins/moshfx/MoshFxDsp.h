@@ -134,8 +134,12 @@ private:
     double power[3] {}, held[3] {};           // detector, per band
     double detectorCoeff = 0.0, predictCoeff = 0.0, smoothCoeff = 0.0;
     // 20 ms one-pole smoothing so a moved knob does not step the audio: Depth, In gain,
-    // Output, Mix and the three band gains (amplitudes). Snapped on the first block.
+    // Output, Mix and the three band gains (amplitudes), and the knobs the gain law
+    // reads: Upward, Downward and the three threshold offsets (dB). Snapped on the first
+    // block. Time is not smoothed: it sets how fast the detector's hold falls, so a
+    // moved Time changes a slope, never a level.
     double depth = 0.0, inGain = 1.0, outGain = 1.0, mix = 1.0, bandGain[3] { 1.0, 1.0, 1.0 };
+    double upwardNow = 1.0, downwardNow = 1.0, thresholdNow[3] { 0.0, 0.0, 0.0 };
     bool primed = false;
 };
 

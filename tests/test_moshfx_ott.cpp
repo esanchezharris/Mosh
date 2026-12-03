@@ -671,6 +671,94 @@ TEST_CASE ("Mosh OTT smooths a moved knob over 20 ms instead of stepping the aud
     CHECK (moved (64) == moved (4800));
 }
 
+TEST_CASE ("Mosh OTT glides Upward, Downward and the band thresholds too: a moved law knob never steps a band's gain",
+           "[moshfx][ott]")
+{
+    // The knobs the gain law reads. Stepped, a quiet band at Depth 1 / Upward 1 loses about
+    // 20 dB of lift in ONE sample when Upward goes to 0 (a click); gliding, the level has
+    // moved by a tenth of that after 2 ms.
+    struct Move { const char* what; double levelDb; OTTSettings from, to; };
+    std::vector<Move> moves;
+    {
+        Move m { "Upward 1 -> 0 on a quiet band", -70.0, full(), full() };
+        m.to.upward = 0.0f;
+        moves.push_back (m);
+    }
+    {
+        Move m { "mid threshold 0 -> -24 dB on a quiet band", -70.0, full(), full() };
+        m.to.midThresholdDb = -24.0f;
+        moves.push_back (m);
+    }
+    {
+        Move m { "Downward 1 -> 0 on a loud band", -6.0, full(), full() };
+        m.to.downward = 0.0f;
+        moves.push_back (m);
+    }
+
+    for (const auto& m : moves)
+    {
+        INFO (m.what);
+        OTTCore core;
+        core.prepare (48000.0);
+        auto before = tone (500.0, m.levelDb, 1.0);      // 500 cycles: the next buffer carries on in phase
+        run (core, before, m.from);
+        auto after = tone (500.0, m.levelDb, 1.0);
+        run (core, after, m.to);
+
+        auto peakDb = [] (const std::vector<float>& x, size_t from, size_t n)
+        {
+            double p = 0.0;
+            for (size_t i = from; i < from + n; ++i)
+                p = std::max (p, std::abs ((double) x[i]));
+            return dbOf (p);
+        };
+        const double settledBefore = peakDb (before.l, before.size() - 96, 96);
+        const double settledAfter = peakDb (after.l, after.size() - 96, 96);
+        // The move is a big one (else nothing below proves a glide)...
+        REQUIRE (std::abs (settledAfter - settledBefore) > 8.0);
+        // ...it arrives where a core that started at the new settings sits...
+        const auto fresh = processed (tone (500.0, m.levelDb, 1.0), m.to);
+        CHECK (settledAfter == Catch::Approx (peakDb (fresh.l, fresh.size() - 96, 96)).margin (0.1));
+        // ...and it gets there gradually: one cycle (2 ms) in, the level has covered under a
+        // quarter of the way (a 20 ms one-pole has moved its knob 10 % by then; a step is 100 %).
+        const double firstCycle = peakDb (after.l, 0, 96);
+        CHECK (std::abs (firstCycle - settledBefore) < 0.25 * std::abs (settledAfter - settledBefore));
+        // No sample-to-sample jump across the move beyond what the tone itself does.
+        auto largestStep = [] (const std::vector<float>& x, size_t from, size_t to, double prev)
+        {
+            double step = 0.0;
+            for (size_t i = from; i < to; ++i)
+            {
+                step = std::max (step, std::abs ((double) x[i] - prev));
+                prev = (double) x[i];
+            }
+            return step;
+        };
+        const double toneStep = largestStep (before.l, before.size() - 960, before.size(), (double) before.l[before.size() - 961]);
+        const double moveStep = largestStep (after.l, 0, 96, (double) before.l.back());
+        CHECK (moveStep < 1.5 * toneStep);
+    }
+
+    // Per sample, so the same audio at any block size with these knobs moved mid-stream.
+    auto moved = [&] (int block)
+    {
+        OTTCore c;
+        c.prepare (48000.0);
+        auto a = tone (500.0, -40.0, 0.25), b = tone (500.0, -40.0, 0.25);
+        auto to = full (0.3, 0.4);
+        to.lowThresholdDb = 6.0f;
+        to.midThresholdDb = -12.0f;
+        to.highThresholdDb = 9.0f;
+        run (c, a, full(), block);
+        run (c, b, to, block);
+        return b.l;
+    };
+    const auto wholeBlock = moved (12000);
+    CHECK (moved (1) == wholeBlock);
+    CHECK (moved (64) == wholeBlock);
+    CHECK (moved (4096) == wholeBlock);
+}
+
 // ── Stereo link ──────────────────────────────────────────────────────────────────────
 TEST_CASE ("Mosh OTT is stereo-linked on mean power, as measured", "[moshfx][ott][reference]")
 {

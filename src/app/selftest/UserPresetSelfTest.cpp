@@ -267,9 +267,41 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
                    && named (listed (ops), "4osc", "ff4-isolation-probe").size() == 1,
                "with the variable gone the session library is back");
 
+        // The override cannot point a harness at the owner's library: the session rule
+        // answers instead. (Only a path is set here; with the rule in place nothing
+        // under it is opened.)
+        {
+            const ScopedPresetsUserDir atOwner (ownerRoot);
+            const auto all = listed (ops);
+            bool anyUnderOwner = false;
+            for (const auto& p : all)
+                anyUnderOwner = anyUnderOwner || under (p, ownerRoot);
+            check (! anyUnderOwner && named (all, "4osc", "ff4-isolation-probe").size() == 1,
+                   "MOSH_PRESETS_USER_DIR naming the owner's library is ignored by a harness: the session library is still the one read");
+        }
+        ::unsetenv ("MOSH_PRESETS_USER_DIR");
+
         overrideRoot.deleteRecursively();
         probe.deleteFile();
         check (countFromSource (listed (ops), "user") == 0, "the probes are gone again");
+    }
+
+    // From here to the end of this function the variable is pinned to the session's own
+    // library, whatever the launching shell exported, and put back on the way out. The
+    // sections below save, delete and write defaults.json; before the first of them,
+    // prove that the root the ENGINE resolves is that directory (a file dropped there is
+    // the one list_presets reports) and stop if it is not.
+    const ScopedPresetsUserDir pinnedToSession (sessionRoot);
+    {
+        const auto probe = sessionRoot.getChildFile ("4osc/ff4-root-probe.json");
+        probe.getParentDirectory().createDirectory();
+        probe.replaceWithText ("{\"state\":{},\"params\":{}}");
+        const auto seen = named (listed (ops), "4osc", "ff4-root-probe");
+        const bool resolved = seen.size() == 1 && File (str (seen[0], "file")) == probe;
+        probe.deleteFile();
+        check (resolved, "before any preset is written: the engine's user preset root is <session dir>/presets-user");
+        if (! resolved)
+            return;
     }
 
     // ── PRESET-LIST ──────────────────────────────────────────────────────────────────
@@ -1144,6 +1176,66 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         check (ok (afterLonger) && ! flag (afterLonger, "adopted", true)
                    && tagsOf (longer) == "chorus@,softclip@,phaser@,softclip@user.ff4-adopt,phaser@user.ff4-adopt",
                "a rack that holds more than the preset is not adopted (" + tagsOf (longer) + ")");
+
+        // A bundled chain plus one effect of the producer's own, saved under a new name,
+        // then clicked: the rack already IS that preset, so it is adopted whatever tags
+        // it carries. (Before 2026-12-03 only the tagged stages were replaced and the
+        // untagged effect stayed, so the rack ended with two of it.)
+        const auto mixed = newTrack ("FF4 Mixed");
+        const auto cleanForMixed = bundledFile ("mosh-clean-lead-v0");
+        const bool mixedBuilt = ok (apply (mixed, cleanForMixed)) && moveOffDefaults (mixed, load (mixed, "softclip"), 31);
+        const auto savedMixed = save (mixed, "FF4 Mixed");
+        const auto mixedFile = str (dataOf (savedMixed), "file");
+        check (mixedBuilt && ok (savedMixed) && tagsOf (mixed) == "lowpass@mosh.clean-lead,compressor@mosh.clean-lead,softclip@",
+               "Clean Lead plus the producer's own clipper, saved as a preset (" + tagsOf (mixed) + ")");
+        const auto mixedBefore = visiblePlugins (eng, mixed);
+        const auto mixedSong = trackJson (mixed);
+        const auto mixedAdopted = apply (mixed, mixedFile);
+        check (ok (mixedAdopted) && flag (mixedAdopted, "adopted", false) && ! flag (mixedAdopted, "replaced", true)
+                   && visiblePlugins (eng, mixed) == mixedBefore
+                   && tagsOf (mixed) == "lowpass@user.ff4-mixed,compressor@user.ff4-mixed,softclip@user.ff4-mixed",
+               "clicking it adopts the chain: the same three plugins, no second clipper (" + tagsOf (mixed) + ")"
+                   + (ok (mixedAdopted) ? String() : " -- " + errorOf (mixedAdopted)));
+        const int mixedSteps = undoSteps();
+        const auto mixedAgain = apply (mixed, mixedFile);
+        check (ok (mixedAgain) && ! flag (mixedAgain, "changed", true) && undoSteps() == mixedSteps
+                   && visiblePlugins (eng, mixed) == mixedBefore,
+               "...and a second click is a no-op with no undo step");
+        check (ok (command (ops, "undo")) && trackJson (mixed) == mixedSong
+                   && tagsOf (mixed) == "lowpass@mosh.clean-lead,compressor@mosh.clean-lead,softclip@",
+               "ONE undo puts the Clean Lead tags back (" + tagsOf (mixed) + ")");
+        const auto backToClean = apply (mixed, cleanForMixed);
+        check (ok (backToClean) && ! flag (backToClean, "adopted", true)
+                   && tagsOf (mixed) == "lowpass@mosh.clean-lead,compressor@mosh.clean-lead,softclip@",
+               "Clean Lead itself is still a no-op there: the rack holds more than it (" + tagsOf (mixed) + ")");
+
+        // A send between two effects. save_track_preset leaves sends out, so the chain it
+        // wrote is the two effects; adopting judges the same chain, and so does the
+        // no-op test afterwards.
+        const auto split = newTrack ("FF4 Split");
+        const int splitBus = (int) dataOf (command (ops, "create_bus", object ({ { "name", "FF4 Split Bus" } }))).getProperty ("busNumber", -1);
+        auto* splitClip = load (split, "softclip");
+        const bool splitBuilt = moveOffDefaults (split, splitClip, 41)
+                             && ok (command (ops, "add_send", object ({ { "trackId", split }, { "bus", splitBus } })));
+        auto* splitPhaser = load (split, "phaser");
+        const bool splitMoved = moveOffDefaults (split, splitPhaser, 42);
+        check (splitBuilt && splitMoved && splitClip != nullptr && splitPhaser != nullptr
+                   && listIndexOf (eng, split, splitPhaser) > listIndexOf (eng, split, splitClip) + 1,
+               "a clipper, a send, then a phaser: the two effects are not neighbours in the plugin list");
+        const auto savedSplit = save (split, "FF4 Split");
+        const auto splitFile = str (dataOf (savedSplit), "file");
+        const auto splitBefore = visiblePlugins (eng, split);
+        const auto splitAdopted = apply (split, splitFile);
+        check (ok (savedSplit) && ok (splitAdopted) && flag (splitAdopted, "adopted", false)
+                   && visiblePlugins (eng, split) == splitBefore
+                   && tagsOf (split) == "softclip@user.ff4-split,phaser@user.ff4-split",
+               "the chain saved around a send is adopted, not inserted a second time (" + tagsOf (split) + ")"
+                   + (ok (splitAdopted) ? String() : " -- " + errorOf (splitAdopted)));
+        const int splitSteps = undoSteps();
+        const auto splitAgain = apply (split, splitFile);
+        check (ok (splitAgain) && ! flag (splitAgain, "changed", true) && undoSteps() == splitSteps
+                   && visiblePlugins (eng, split) == splitBefore,
+               "...and clicking it again is a no-op: the send between the stages is not a gap");
     }
 
     // ── PRESET-DEFAULT ───────────────────────────────────────────────────────────────

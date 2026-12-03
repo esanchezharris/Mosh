@@ -215,8 +215,9 @@ test("inserts Mosh Gate and shows its panel", async ({ page }) => {
   await expect(rows).toHaveCount(rowsBefore);
 });
 
-// The same moves without a drag, plus Remove: right-click a plugin's HEADER for its menu.
-// Move up / Move down are disabled where there is nowhere to go; each item is one undo step.
+// Mosh OTT: thirteen controls in the panel. Plumbing only: that the DSP is the measured
+// model is Catch2's and the engine selftest's (MOSH-OTT RENDER), and how close it sounds to
+// the plugin it clones is the owner's ear.
 test("OTT shows Depth, Time, Up, Down, In and band thresholds", async ({ page }) => {
   await bootV3(page);
   await page.getByTestId("v3-add-audio").click();
@@ -334,6 +335,8 @@ test("OTT shows Depth, Time, Up, Down, In and band thresholds", async ({ page })
   await expect(panel).toBeVisible();
 });
 
+// The same moves without a drag, plus Remove: right-click a plugin's HEADER for its menu.
+// Move up / Move down are disabled where there is nowhere to go; each item is one undo step.
 test("right-click a plugin's header: Move up, Move down and Remove, each undone by one undo", async ({ page }) => {
   await bootV3(page);
   await page.getByTestId("v3-add-audio").click();

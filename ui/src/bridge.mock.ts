@@ -6417,8 +6417,10 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       //   - its tagged rows are exactly this preset, untouched: a no-op, no undo step;
       //   - any other tagged rows (this preset edited, or another preset's): every tagged
       //     row goes and this preset lands where the first of them was, one undo step;
-      //   - no tagged row and the rack already IS this preset, row for row: ADOPTED, the
-      //     rows are tagged in place (one undo step, adopted:true), nothing is inserted;
+      //   - the rack already IS this preset, row for row, whatever tags it carries (none,
+      //     or a bundled chain plus an effect of the producer's own, saved under a new
+      //     name): ADOPTED, the rows are tagged in place (one undo step, adopted:true),
+      //     nothing is inserted. Checked ahead of the replace rule (2026-12-03);
       //   - otherwise the user's own rows stay and the preset goes after them.
       const rack = t.plugins ?? [];
       const tagged = rack.filter((p) => !!p.preset);
@@ -6449,7 +6451,11 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       });
       if (sameAsPreset) return result(false, false, false);   // native opens no transaction here either
 
-      if (!lostTuner && tagged.length === 0 && rack.length === fresh.length && rack.every((p, i) => holdsStage(p, i))) {
+      if (!lostTuner && rack.length === fresh.length && rack.every((p, i) => holdsStage(p, i))) {
+        // Same guard as native: tags that are already exactly this preset's are a no-op.
+        const tagsDiffer = rack.some((p, i) => p.preset?.id !== preset.id || (p.preset?.revision ?? 0) !== preset.revision
+          || p.preset?.stage !== i || p.preset?.name !== preset.name);
+        if (!tagsDiffer) return result(false, false, false);
         pushUndo();
         rack.forEach((p, i) => { p.preset = { id: preset.id, name: preset.name, revision: preset.revision, stage: i }; });
         invalidate();

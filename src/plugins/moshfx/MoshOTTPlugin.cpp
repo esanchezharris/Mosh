@@ -107,19 +107,23 @@ void MoshOTTPlugin::applyToBuffer (const te::PluginRenderContext& fc)
         return;
 
     moshfx::OTTSettings settings;
-    settings.amount = amountValue.get();
-    settings.timeMs = timeValue.get();
-    settings.lowGainDb = lowGainValue.get();
-    settings.midGainDb = midGainValue.get();
-    settings.highGainDb = highGainValue.get();
-    settings.mix = mixValue.get();
-    settings.outputDb = outputValue.get();
-    settings.inGainDb = inGainValue.get();
-    settings.upward = upwardValue.get();
-    settings.downward = downwardValue.get();
-    settings.lowThresholdDb = lowThresholdValue.get();
-    settings.midThresholdDb = midThresholdValue.get();
-    settings.highThresholdDb = highThresholdValue.get();
+    // Read the PARAMETERS, not the CachedValues: a parameter following an automation
+    // curve updates its current value on the audio thread and writes the CachedValue
+    // later from the message thread, so the CachedValue lags in playback and may not move
+    // at all in an offline render (MoshAutoTunePlugin reads the same way).
+    settings.amount = amountParam->getCurrentValue();
+    settings.timeMs = timeParam->getCurrentValue();
+    settings.lowGainDb = lowGainParam->getCurrentValue();
+    settings.midGainDb = midGainParam->getCurrentValue();
+    settings.highGainDb = highGainParam->getCurrentValue();
+    settings.mix = mixParam->getCurrentValue();
+    settings.outputDb = outputParam->getCurrentValue();
+    settings.inGainDb = inGainParam->getCurrentValue();
+    settings.upward = upwardParam->getCurrentValue();
+    settings.downward = downwardParam->getCurrentValue();
+    settings.lowThresholdDb = lowThresholdParam->getCurrentValue();
+    settings.midThresholdDb = midThresholdParam->getCurrentValue();
+    settings.highThresholdDb = highThresholdParam->getCurrentValue();
 
     const ScopedNoDenormals noDenormals;
     float* pointers[moshfx::OTTCore::kMaxChannels] = {};

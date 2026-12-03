@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { pushEscapeHandler } from "../hooks/escapeStack";
 import { useStore } from "../store";
 import type { CommandResult, Plugin } from "../types";
@@ -16,6 +16,13 @@ import type { CommandResult, Plugin } from "../types";
 // The track id is the one this menu was rendered for, never a fallback, and the engine
 // re-validates everything: what is disabled here only saves a round trip. Keyed by track
 // at the call site, so a refusal shown for one track cannot linger under another.
+//
+// Keyboard and screen readers: this is a disclosure (a button with aria-expanded that
+// shows a labelled group of ordinary buttons), not an ARIA menu: Tab moves through it, and
+// nothing here promises arrow keys it does not have. Whatever closes the panel while focus
+// is inside it (Escape, applying a row, the button itself) hands focus back to the Preset
+// button, and leaving the name field hands it to the Save entry, so focus never falls to
+// the top of the window.
 //
 // It opens in the flow of the inspector's Plugins group, not as a floating layer: the
 // inspector scrolls, and a name field must not be clipped or closed by the pointer leaving.
@@ -88,7 +95,12 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
   /** The title of the preset the typed name would replace, once the engine said it exists. */
   const [replace, setReplace] = useState<string | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const saveRef = useRef<HTMLButtonElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  /** Leaving the name field took focus with it: give it to the Save entry once that is back. */
+  const refocusSave = useRef(false);
+  const menuId = useId();
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
@@ -109,8 +121,19 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
   useEffect(() => { void reload(); }, [reload]);
   useEffect(() => { if (open) void reload(); }, [open, reload]);
 
-  const cancelNaming = () => { setNaming(false); setName(""); setReplace(null); };
-  const close = () => { setOpen(false); setMoreFile(null); setConfirmFile(null); cancelNaming(); };
+  const focusInside = () => !!hostRef.current && hostRef.current.contains(document.activeElement)
+    && document.activeElement !== buttonRef.current;
+  const cancelNaming = () => {
+    if (naming && focusInside()) refocusSave.current = true;
+    setNaming(false); setName(""); setReplace(null);
+  };
+  /** `refocus` false for a press outside: focus belongs to whatever was pressed. */
+  const close = (refocus = true) => {
+    if (refocus && focusInside()) buttonRef.current?.focus();
+    refocusSave.current = false;
+    setOpen(false); setMoreFile(null); setConfirmFile(null);
+    setNaming(false); setName(""); setReplace(null);
+  };
 
   // Escape backs out one level at a time: the name field, then a pending delete, then the menu.
   useEffect(() => {
@@ -127,13 +150,21 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
     // Capture phase: a press on something that stops propagation (a clip does) still closes.
     const onDown = (e: Event) => {
       if (e.target instanceof Node && hostRef.current?.contains(e.target)) return;
-      close();
+      close(false);
     };
     window.addEventListener("pointerdown", onDown, true);
     return () => window.removeEventListener("pointerdown", onDown, true);
   }, [open]);   // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { if (naming) nameRef.current?.focus(); }, [naming]);
+  useEffect(() => {
+    if (naming) { nameRef.current?.focus(); return; }
+    // The Save entry is disabled while a command runs: wait for it to come back.
+    if (!refocusSave.current || busy) return;
+    refocusSave.current = false;
+    // Still disabled (the chain can no longer be saved): the Preset button then.
+    if (saveRef.current && !saveRef.current.disabled) saveRef.current.focus();
+    else buttonRef.current?.focus();
+  }, [naming, busy]);
 
   /** One command at a time; clears what the last one said. */
   const act = async (work: () => Promise<void>) => {
@@ -144,12 +175,18 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
     try { await work(); } finally { if (alive.current) setBusy(false); }
   };
 
-  const apply = (p: TrackPresetEntry) => act(async () => {
-    const r = await send("apply_track_preset", { trackId, file: p.file });
-    if (!alive.current) return;
-    if (!r?.ok) { setError(r?.error ?? "Could not apply the preset"); return; }
-    close();
-  });
+  // Where focus was is read BEFORE the command: the pressed button is disabled while it
+  // runs, and a browser may drop focus from a disabled button.
+  const apply = (p: TrackPresetEntry) => {
+    const hadFocus = focusInside();
+    return act(async () => {
+      const r = await send("apply_track_preset", { trackId, file: p.file });
+      if (!alive.current) return;
+      if (!r?.ok) { setError(r?.error ?? "Could not apply the preset"); return; }
+      close(false);
+      if (hadFocus) buttonRef.current?.focus();
+    });
+  };
 
   const toggleDefault = (p: TrackPresetEntry, role: DefaultRole) => act(async () => {
     const on = (p.defaultFor ?? []).includes(role);
@@ -174,7 +211,7 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
     await reload();
   });
 
-  const save = (overwrite: boolean) => act(async () => {
+  const save = (overwrite: boolean) => { const hadFocus = focusInside(); return act(async () => {
     const wanted = name.trim();
     if (!wanted) { setError("Give the preset a name."); return; }
     const r = await send("save_track_preset", { trackId, name: wanted, ...(overwrite ? { overwrite: true } : {}) });
@@ -194,8 +231,9 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
     const title = typeof saved?.name === "string" && saved.name ? saved.name : wanted;
     setNote(saved?.overwritten === true ? `Replaced “${title}”.` : `Saved “${title}”.`);
     cancelNaming();
+    if (hadFocus) refocusSave.current = true;
     await reload();
-  });
+  }); };
 
   const submit = (e: FormEvent) => { e.preventDefault(); void save(replace !== null); };
 
@@ -215,7 +253,7 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
       <div key={p.file} className="preset-item" data-testid="v3-track-preset-row" data-file={p.file}
         data-source={isUser(p) ? "user" : "bundled"} data-preset-id={p.id}>
         <div className="preset-line">
-          <button type="button" className="mi" role="menuitem" data-testid="v3-track-preset-apply"
+          <button type="button" className="mi" data-testid="v3-track-preset-apply"
             disabled={recording || busy || broken}
             title={broken ? "This preset's file can't be read"
               : recording ? "Stop recording to apply a preset"
@@ -236,7 +274,7 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
             {ROLES.map((role) => {
               const on = (p.defaultFor ?? []).includes(role);
               return (
-                <button key={role} type="button" className="mi" role="menuitem" aria-pressed={on}
+                <button key={role} type="button" className="mi" aria-pressed={on}
                   data-testid={`v3-track-preset-default-${role}`} disabled={busy || (broken && !on)}
                   onClick={() => void toggleDefault(p, role)}>
                   <span>{on ? `Stop using as default for ${ROLE_LABEL[role]}` : `Use as default for ${ROLE_LABEL[role]}`}</span>
@@ -244,7 +282,7 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
               );
             })}
             {isUser(p) && !confirming && (
-              <button type="button" className="mi danger" role="menuitem" data-testid="v3-track-preset-delete"
+              <button type="button" className="mi danger" data-testid="v3-track-preset-delete"
                 disabled={busy} onClick={() => setConfirmFile(p.file)}>
                 <span>Delete…</span>
               </button>
@@ -266,12 +304,12 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
 
   return (
     <div className="preset-host" ref={hostRef}>
-      <button type="button" className={`btn sm${open ? " on" : ""}`} data-testid="v3-track-preset"
-        aria-haspopup="menu" aria-expanded={open}
+      <button ref={buttonRef} type="button" className={`btn sm${open ? " on" : ""}`} data-testid="v3-track-preset"
+        aria-expanded={open} aria-controls={open ? menuId : undefined}
         title="Apply a preset to this track, or save its effects as your own preset"
         onClick={() => { if (open) close(); else { setError(null); setNote(null); setOpen(true); } }}>Preset</button>
       {open && (
-        <div className="ctx-menu preset-menu" role="menu" aria-label="Track presets" data-testid="v3-track-preset-menu">
+        <div id={menuId} className="ctx-menu preset-menu" role="group" aria-label="Track presets" data-testid="v3-track-preset-menu">
           {recording && <div className="set-hint" data-testid="v3-track-preset-recording">Stop recording to apply a preset.</div>}
           {presets === null && <div className="set-hint">Loading presets…</div>}
           {presets !== null && groups.length === 0 && <div className="set-hint" data-testid="v3-track-preset-empty">No presets yet.</div>}
@@ -284,7 +322,7 @@ export function TrackPresetMenu({ trackId, recording, plugins }: {
           <div className="sep" />
           {!naming ? (
             <>
-              <button type="button" className="mi" role="menuitem" data-testid="v3-track-preset-save"
+              <button ref={saveRef} type="button" className="mi" data-testid="v3-track-preset-save"
                 disabled={busy || blocker !== null} onClick={() => { setError(null); setNote(null); setNaming(true); }}>
                 <span>Save current chain as preset…</span>
               </button>

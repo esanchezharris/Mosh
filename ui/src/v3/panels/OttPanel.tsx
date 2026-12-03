@@ -10,7 +10,8 @@ import {
 import type { PanelDef, PanelProps } from "./types";
 import { useDragSend } from "./useDragSend";
 
-/** How long the clip light stays on after the output clamp engaged. */
+/** How long the clip light stays on after an output sample went past 0 dBFS (the output is
+ *  not clamped: the light reports the over, it does not mean it was limited). */
 export const OTT_CLIP_HOLD_MS = 1000;
 
 /** True while `on`, and for `ms` after it last fell (a light that does not blink at 30 Hz).

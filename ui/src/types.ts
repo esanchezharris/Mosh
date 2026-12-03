@@ -539,7 +539,8 @@ export type PluginMeterBase = {
 export type DynamicsMeter = PluginMeterBase & { grDb: number; inDb: number; outDb: number };
 /** Mosh OTT: per band (low, mid, high) the envelope peak and the applied DYNAMIC gain
  *  change (dB; positive lifts, negative cuts; the band's static trim is NOT included), and
- *  whether the output clamp engaged. */
+ *  `clipped`: an output sample went past 0 dBFS since the last frame. The output is not
+ *  clamped there: the over passes to whatever follows. */
 export type OttMeter = PluginMeterBase & { bands: { levelDb: number; gainDb: number }[]; clipped: boolean };
 /** Mosh Gate: the input's sample peak since the previous frame (dBFS, the louder channel,
  *  floored at -100), the gate's gain (dB, 0 when fully open, down to its Range) and whether

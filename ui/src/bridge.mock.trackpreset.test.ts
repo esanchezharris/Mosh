@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { __mockSetTrackChainDefaultForTests, __resetMockForTests, mockExecute, mockSnapshot } from "./bridge.mock";
 import type { CommandResult, Plugin, Snapshot } from "./types";
+import { mirrorLeadChain, type VocalSetupIO } from "./v3/vocalSetup";
 
 // The mock's apply_track_preset mirrors native cmdApplyTrackPreset's CONTRACT (the same
 // refusals, one undo step, ownership tags, no duplicate on re-apply). The native half —
@@ -433,9 +434,68 @@ describe("bridge.mock — apply_track_preset replaces and adopts like the engine
     const fresh = await newAudioTrack("Fresh");
     await apply(fresh, copy);
     expect(await tags(fresh)).toEqual(["highpass@user.clean-copy", "compressor@user.clean-copy"]);
-    // …but a track that already carries a preset is replaced, never adopted
-    expect((await apply(fresh, FILE)).data).toMatchObject({ replaced: true, adopted: false });
+    // Re-specified 2026-12-03: a rack that IS the clicked preset is adopted whatever tags
+    // it carries (it used to be rebuilt as a replace). The same plugins, retagged.
+    const ids = (await rack(fresh)).map((p) => p.itemId);
+    expect((await apply(fresh, FILE)).data).toMatchObject({ replaced: false, adopted: true });
     expect(await tags(fresh)).toEqual(["highpass@mosh.clean-lead", "compressor@mosh.clean-lead"]);
+    expect((await rack(fresh)).map((p) => p.itemId)).toEqual(ids);
+  });
+
+  it("a bundled chain plus the producer's own effect, saved and clicked, is adopted, not doubled", async () => {
+    const trackId = await newAudioTrack("Lead");
+    await apply(trackId, FILE);
+    await run("load_builtin", { trackId, type: "moshGate" });
+    expect(await tags(trackId)).toEqual(["highpass@mosh.clean-lead", "compressor@mosh.clean-lead", "moshGate@"]);
+    const file = ((await save(trackId, "My Lead")).data as { file: string }).file;
+    const before = await rack(trackId);
+
+    const adopted = await apply(trackId, file);
+    expect(adopted.data).toMatchObject({ presetId: "user.my-lead", changed: true, replaced: false, adopted: true });
+    expect(await tags(trackId)).toEqual(["highpass@user.my-lead", "compressor@user.my-lead", "moshGate@user.my-lead"]);   // one Gate
+    expect((await rack(trackId)).map((p) => p.itemId)).toEqual(before.map((p) => p.itemId));
+
+    expect((await apply(trackId, file)).data).toMatchObject({ changed: false, adopted: false });   // no second undo step
+    await run("undo");                                                 // ONE undo: the old tags are back
+    expect(JSON.stringify(await rack(trackId))).toBe(JSON.stringify(before));
+  });
+});
+
+// The checklist's "Fix it" for a Lead that carries the singer's own preset
+// (vocalSetup.ts mirrorLeadChain with replace) against the mock's real undo history: the
+// apply and the Key/Scale writes that follow it are ONE undo step.
+describe("bridge.mock — Fix it for a custom preset is one undo step", () => {
+  beforeEach(() => __resetMockForTests());
+
+  it("one undo takes the Takes lane back to exactly what it was", async () => {
+    const lead = await newAudioTrack("Lead");
+    await run("load_builtin", { trackId: lead, type: "moshAutoTune" });
+    await run("load_builtin", { trackId: lead, type: "compressor" });
+    const file = ((await run("save_track_preset", { trackId: lead, name: "My Vox" })).data as { file: string }).file;
+    expect((await run("apply_track_preset", { trackId: lead, file })).data).toMatchObject({ adopted: true });
+    // the key moves on the Lead after the save (a beat's key was accepted): F, Minor
+    await run("set_plugin_param", { trackId: lead, index: 0, paramIndex: 0, value: 5 / 11 });
+    await run("set_plugin_param", { trackId: lead, index: 0, paramIndex: 1, value: 1 });
+    const takes = await newAudioTrack("Takes");
+    await run("apply_track_preset", { trackId: takes, file: "/presets/track-chain/mosh-tuned-lead-v0.json" });
+    const before = JSON.stringify(await rack(takes));
+
+    let live = await snapshot();
+    const io: VocalSetupIO = {
+      run: async (command, args) => { const r = await run(command, args ?? {}); live = await snapshot(); return r; },
+      query: (command, args) => run(command, args ?? {}),
+      snapshot: () => live,
+      setMonitor: async () => true,
+    };
+    expect(await mirrorLeadChain(io, lead, takes, live, { replace: true })).toBeNull();
+    const after = await rack(takes);
+    expect(after.map((p) => p.preset?.id)).toEqual(["user.my-vox", "user.my-vox"]);
+    const tuner = after.find((p) => p.type === "moshAutoTune")!;
+    expect(tuner.params.find((q) => q.index === 0)!.value).toBeCloseTo(5 / 11);
+    expect(tuner.params.find((q) => q.index === 1)!.value).toBe(1);
+
+    await run("undo");                                                 // ONE undo, not three
+    expect(JSON.stringify(await rack(takes))).toBe(before);
   });
 });
 

@@ -72,10 +72,14 @@ void GateCore::processBlock (float* const* channels, int numChannels, int numSam
                 open = false;
         }
 
-        // Closed, the gain never sits under the floor: a Range raised while closed brings
-        // the gain up with it at once; a Range lowered is released down to.
-        const float next = open ? std::min (0.0f, gainDb + attackStep)
-                                : std::max (floorDb, gainDb - releaseStep);
+        // The gain never sits under the floor, open or closed: a Range raised brings the
+        // gain up with it at once (closed, it stays there; open, it carries on to 0 dB
+        // from there), and a Range lowered while closed is released down to. Without
+        // this an opening gate whose Range was raised kept climbing from its old, lower
+        // gain at the NEW Range's slower rate, and at Range 0 (rate 0) never arrived.
+        const float from = std::max (floorDb, gainDb);
+        const float next = open ? std::min (0.0f, from + attackStep)
+                                : std::max (floorDb, from - releaseStep);
         if (next != gainDb)
         {
             gainDb = next;

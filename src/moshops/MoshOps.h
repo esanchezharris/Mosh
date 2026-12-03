@@ -1109,7 +1109,9 @@ private:
     // user is <user root>/<pluginKey>/ and wins on name collisions (list_presets drops
     // the bundled entry of the same plugin and file stem). The user root resolves:
     // env MOSH_PRESETS_USER_DIR (absolute) → <session dir>/presets-user for every engine
-    // that is not the owner's GUI session → ~/Library/Mosh/presets. JUCE ignores $HOME,
+    // that is not the owner's GUI session → ~/Library/Mosh/presets. An override naming
+    // the owner's library (or a folder inside it) is ignored outside the owner's session
+    // (trackpreset::resolveUserPresetRoot). JUCE ignores $HOME,
     // so without the middle rule a selftest or script would read (and, once presets can
     // be saved, write) the owner's real library.
     juce::File           presetsBundledRoot() const;

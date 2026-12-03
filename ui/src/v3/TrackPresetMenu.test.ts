@@ -150,7 +150,12 @@ describe("TrackPresetMenu", () => {
     expect(el("v3-track-preset-menu")).toBeNull();
     await click(button);
     expect(button.getAttribute("aria-expanded")).toBe("true");
-    expect(must("v3-track-preset-menu").getAttribute("role")).toBe("menu");
+    // Re-specified 2026-12-03: a disclosure showing a labelled group of buttons, not an ARIA
+    // menu (it has no arrow-key movement, and holds a form).
+    expect(must("v3-track-preset-menu").getAttribute("role")).toBe("group");
+    expect(must("v3-track-preset-menu").getAttribute("aria-label")).toBe("Track presets");
+    expect(button.getAttribute("aria-controls")).toBe(must("v3-track-preset-menu").id);
+    expect(button.hasAttribute("aria-haspopup")).toBe(false);
     expect(must("v3-track-preset-empty").textContent).toBe("No presets yet.");
     expect(all("v3-track-preset-row")).toHaveLength(0);
     expect(must<HTMLButtonElement>("v3-track-preset-save").disabled).toBe(false);
@@ -321,6 +326,64 @@ describe("TrackPresetMenu", () => {
     await click(must("v3-track-preset"));
     await click(must("v3-track-preset-save"));
     expect(must<HTMLInputElement>("v3-track-preset-name").value).toBe("");
+  });
+
+  it("closing hands keyboard focus back: Escape and applying to the Preset button, leaving the name field to the Save entry", async () => {
+    await mountScripted(listing(BUNDLED));
+    const button = must<HTMLButtonElement>("v3-track-preset");
+
+    // Escape from a row
+    await click(button);
+    must("v3-track-preset-apply", rowFor("Mosh Clean Lead v0")).focus();
+    await escape();
+    expect(el("v3-track-preset-menu")).toBeNull();
+    expect(document.activeElement).toBe(button);
+
+    // applying a row
+    button.blur();
+    await click(button);
+    const apply = must("v3-track-preset-apply", rowFor("Mosh Clean Lead v0"));
+    apply.focus();
+    await click(apply);
+    expect(el("v3-track-preset-menu")).toBeNull();
+    expect(document.activeElement).toBe(button);
+
+    // the name field: Escape leaves it for the Save entry, a second Escape for the button
+    await click(button);
+    await click(must("v3-track-preset-save"));
+    expect(document.activeElement).toBe(must("v3-track-preset-name"));
+    await escape();
+    expect(document.activeElement).toBe(must("v3-track-preset-save"));
+    await escape();
+    expect(document.activeElement).toBe(button);
+
+    // a successful save unmounts the field: focus lands on the Save entry, not the page
+    await click(button);
+    await click(must("v3-track-preset-save"));
+    await type("Kept");
+    await pressEnter();
+    expect(el("v3-track-preset-name")).toBeNull();
+    expect(document.activeElement).toBe(must("v3-track-preset-save"));
+
+    // a press outside closes without pulling focus back to the button
+    const elsewhere = document.createElement("button");
+    document.body.appendChild(elsewhere);
+    must("v3-track-preset-save").focus();
+    elsewhere.focus();
+    await act(async () => { elsewhere.dispatchEvent(new Event("pointerdown", { bubbles: true })); });
+    expect(el("v3-track-preset-menu")).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
+  });
+
+  it("nothing in it claims to be a menu item, and a default toggle is a pressed button", async () => {
+    await mountScripted(listing([{ ...BUNDLED[0]!, defaultFor: ["lead"] }]));
+    await click(must("v3-track-preset"));
+    await click(must("v3-track-preset-more", rowFor("Mosh Clean Lead v0")));
+    expect(host.querySelectorAll('[role="menu"], [role="menuitem"]')).toHaveLength(0);
+    const lead = must("v3-track-preset-default-lead"), adlibs = must("v3-track-preset-default-adlibs");
+    expect([lead.tagName, lead.getAttribute("role"), lead.getAttribute("aria-pressed")]).toEqual(["BUTTON", null, "true"]);
+    expect(adlibs.getAttribute("aria-pressed")).toBe("false");
   });
 
   it("a press outside the menu closes it; a press inside does not", async () => {

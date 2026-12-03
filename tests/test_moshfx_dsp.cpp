@@ -502,6 +502,53 @@ TEST_CASE ("Mosh Gate follows a range change while closed, and re-arms after res
     CHECK (quiet[0] == Catch::Approx (0.0005f * 1.0e-4f).epsilon (1.0e-3));
 }
 
+TEST_CASE ("Mosh Gate: a range raised while the gate is opening does not leave the gain under the new floor", "[moshfx][gate]")
+{
+    // Range -80, Attack 100 ms: 50 ms into opening the gain is at -40 dB.
+    auto halfOpen = [] (GateCore& gate, GateSettings& s)
+    {
+        s.rangeDb = -80.0f;
+        s.attackMs = 100.0f;
+        gate.prepare (kSampleRate);
+        std::vector<float> loud ((size_t) ms (50.0), 0.5f);
+        float* channel = loud.data();
+        gate.processBlock (&channel, 1, (int) loud.size(), s);
+        REQUIRE (gate.lastBlockMeter().open);
+        REQUIRE (gate.lastBlockMeter().gainDb == Catch::Approx (-40.0f).margin (0.1f));
+    };
+
+    // Range to 0 ("the gate does nothing"): the vocal is at full level from the next sample,
+    // not held 40 dB down for as long as the gate stays open.
+    {
+        GateCore gate;
+        GateSettings s;
+        halfOpen (gate, s);
+        s.rangeDb = 0.0f;
+        std::vector<float> loud ((size_t) ms (20.0), 0.5f);
+        float* channel = loud.data();
+        gate.processBlock (&channel, 1, (int) loud.size(), s);
+        CHECK (gate.lastBlockMeter().open);
+        CHECK (gate.lastBlockMeter().gainDb == 0.0f);
+        CHECK (loud.front() == 0.5f);
+        CHECK (loud.back() == 0.5f);
+    }
+
+    // Range to -6: the rest of the opening takes no longer than the Attack shown (it used
+    // to run from -40 dB at 6 dB per Attack: about 670 ms).
+    {
+        GateCore gate;
+        GateSettings s;
+        halfOpen (gate, s);
+        s.rangeDb = -6.0f;
+        std::vector<float> loud ((size_t) ms (110.0), 0.5f);
+        float* channel = loud.data();
+        gate.processBlock (&channel, 1, (int) loud.size(), s);
+        CHECK (loud.front() >= 0.5f * dbGain (-6.0));        // never under the new floor
+        CHECK (gate.lastBlockMeter().gainDb == 0.0f);
+        CHECK (loud.back() == 0.5f);
+    }
+}
+
 TEST_CASE ("Mosh Gate reports the block's peak, its gain and whether it is open", "[moshfx][gate]")
 {
     GateSettings s;

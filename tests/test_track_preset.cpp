@@ -934,6 +934,33 @@ TEST_CASE ("file text keeps awkward values exactly: what a float parameter reads
     CHECK (keys.joinIntoString (",") == "kind,schema,id,revision,name,provenance,validation,target,stages");
 }
 
+TEST_CASE ("resolveUserPresetRoot: a harness never resolves the owner's library, even through the override", "[track-preset][isolation]")
+{
+    const juce::File home ("/Users/someone");
+    const juce::File session ("/Users/someone/Library/Mosh/_harness/run-1");
+    const auto ownerLibrary = home.getChildFile ("Library/Mosh/presets");
+    const auto sessionRoot = session.getChildFile ("presets-user");
+
+    // no override: the session rule
+    CHECK (resolveUserPresetRoot ({}, false, session, home) == sessionRoot);
+    CHECK (resolveUserPresetRoot ({}, true, session, home) == ownerLibrary);
+    CHECK (resolveUserPresetRoot ("relative/dir", false, session, home) == sessionRoot);
+
+    // an override elsewhere wins for both
+    CHECK (resolveUserPresetRoot ("/tmp/presets-x", false, session, home) == juce::File ("/tmp/presets-x"));
+    CHECK (resolveUserPresetRoot ("  /tmp/presets-x  ", true, session, home) == juce::File ("/tmp/presets-x"));
+
+    // an override that is the owner's library, or inside it, is ignored by a harness...
+    CHECK (resolveUserPresetRoot (ownerLibrary.getFullPathName(), false, session, home) == sessionRoot);
+    CHECK (resolveUserPresetRoot (ownerLibrary.getFullPathName() + "/", false, session, home) == sessionRoot);
+    CHECK (resolveUserPresetRoot (ownerLibrary.getChildFile ("track-chain").getFullPathName(), false, session, home) == sessionRoot);
+    // ...a sibling whose name merely starts the same is not "inside"...
+    CHECK (resolveUserPresetRoot (ownerLibrary.getFullPathName() + "-copy", false, session, home)
+               == juce::File (ownerLibrary.getFullPathName() + "-copy"));
+    // ...and the owner's own session may point it there.
+    CHECK (resolveUserPresetRoot (ownerLibrary.getFullPathName(), true, session, home) == ownerLibrary);
+}
+
 TEST_CASE ("slugForName: lowercase a-z 0-9, runs of anything else become one dash", "[track-preset][schema2][slug]")
 {
     CHECK (slugForName ("My Vox") == "my-vox");

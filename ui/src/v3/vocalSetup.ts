@@ -105,15 +105,21 @@ export async function addDefaultChain(io: VocalSetupIO, leadId: string, takesId:
     }
     return null;
   };
+  // The singer's own default, refused: said in the line that comes back, never swallowed
+  // (the template reports the same case as "bundled-fallback").
+  let ownRefused: string | null = null;
   if (own && own.file !== bundled?.file) {
     const refused = await applyAll(own.file);
     if (!refused) return `Added your default vocal chain, ${presetTitle(own)}; change it in Mix`;
+    ownRefused = `Your default ${presetTitle(own)} couldn't be added (${refused.error})`;
     // Refused on the first lane: nothing of it is on either, so the bundled chain goes on
-    // clean. Refused later: applying a preset replaces the one already there.
+    // clean. Refused later: applying a preset replaces the one already there (the Lead
+    // then holds two undo steps: each preset application is its own).
   }
-  if (!bundled) return null;   // a build without the bundled chain: the setup still stands
+  if (!bundled) return ownRefused ? `${ownRefused}.` : null;   // a build without the bundled chain: the setup still stands
   const refused = await applyAll(bundled.file);
-  if (refused) return `Vocal chain not added to ${refused.target.name}: ${refused.error}`;
+  if (refused) return `${ownRefused ? `${ownRefused}. ` : ""}Vocal chain not added to ${refused.target.name}: ${refused.error}`;
+  if (ownRefused) return `${ownRefused}, so ${trackPresetLabel(DEFAULT_VOCAL_CHAIN)} went on instead; change it in Mix`;
   return `Added the ${trackPresetLabel(DEFAULT_VOCAL_CHAIN)} vocal chain; change it in Mix`;
 }
 
@@ -176,7 +182,14 @@ export async function findPresetFileById(io: Pick<VocalSetupIO, "query">, preset
  *  rapper's live voice loses its tuning the moment the phone remote is set up. Never
  *  touches a Takes lane that already has effects, unless `replace` asks for the Lead's
  *  preset to take the place of the one there (the checklist's "Fix it").
- *  Returns a line for the status note, or null when nothing was added. */
+ *
+ *  ONE undo step. When the Lead carries AutoTune the apply can be followed by a Key and a
+ *  Scale write, so the three go inside batch_begin/batch_end; the batch is opened only
+ *  once the preset's file has been found, and not at all when no key write can follow.
+ *  Failure rule as switchVocalPreset: a refusal ends the batch and undoes it only when
+ *  something in it had landed. Inside a batch somebody else opened, the commands simply
+ *  join that step.
+ *  Returns a line for the status note, or null when there is nothing to say. */
 export async function mirrorLeadChain(io: VocalSetupIO, leadId: string, takesId: string,
   fallback: Snapshot, opts: { replace?: boolean } = {}): Promise<string | null> {
   const tracks = (io.snapshot() ?? fallback).tracks;
@@ -185,20 +198,58 @@ export async function mirrorLeadChain(io: VocalSetupIO, leadId: string, takesId:
   const preset = presetOf(lead);
   if (!lead || !takes || !preset || !acceptsTrackPreset(takes)) return null;
   if (!opts.replace && (takes.plugins ?? []).length > 0) return null;
+  const tunerKey = (track: Track | undefined) => {
+    const tuner = track?.plugins?.find((p) => p.type === "moshAutoTune");
+    return tuner ? { tuner, key: tuner.params.find((p) => p.index === 0)?.value, scale: tuner.params.find((p) => p.index === 1)?.value } : null;
+  };
+  const leadKey = tunerKey(lead);
+  // Already in step (the same one preset, as many stages, the same key): nothing to do,
+  // so no command and no batch (the mock's batch is an undo step even when empty).
+  const takesKeyNow = tunerKey(takes);
+  if (opts.replace && presetOf(takes)?.id === preset.id
+    && (takes.plugins ?? []).length === (lead.plugins ?? []).length
+    && takesKeyNow?.key === leadKey?.key && takesKeyNow?.scale === leadKey?.scale) return null;
   const file = await findPresetFileById(io, preset.id);
-  if (!file) return opts.replace ? `${preset.name} is no longer in your presets, so ${takes.name} kept its own sound.` : null;
+  // The preset was deleted while the Lead still carries it: say the way out. Saving the
+  // Lead's chain under the same name puts the file back under the id its stages carry.
+  if (!file) {
+    return opts.replace
+      ? `${preset.name} is no longer in your presets, so ${takes.name} kept its own sound. `
+        + `Save the Lead's chain again as "${preset.name}" (Preset, in Mix), then press Fix it.`
+      : null;
+  }
+
+  const batched = !!leadKey && !!(await io.run("batch_begin", { name: "Vocal chain" }))?.ok;
+  let landed = false;
+  const fail = async (error: string) => {
+    if (batched) {
+      await io.run("batch_end", {});
+      if (landed) await io.run("undo", {});
+    }
+    return `Vocal chain not added to ${takes.name}: ${error}`;
+  };
+
   const applied = await io.run("apply_track_preset", { trackId: takesId, file });
-  if (!applied?.ok) return `Vocal chain not added to ${takes.name}: ${applied?.error ?? "apply_track_preset failed"}`;
-  const leadTuner = lead.plugins?.find((p) => p.type === "moshAutoTune");
-  const takesTuner = io.snapshot()?.tracks.find((t) => t.id === takesId)?.plugins?.find((p) => p.type === "moshAutoTune");
-  if (leadTuner && takesTuner) {
-    for (const paramIndex of [0, 1]) {   // Key, Scale
-      const value = leadTuner.params.find((p) => p.index === paramIndex)?.value;
-      const now = takesTuner.params.find((p) => p.index === paramIndex)?.value;
+  if (!applied?.ok) return fail(applied?.error ?? "apply_track_preset failed");
+  landed = (applied.data as { changed?: unknown } | undefined)?.changed !== false;
+
+  const takesKey = tunerKey(io.snapshot()?.tracks.find((t) => t.id === takesId));
+  if (leadKey && takesKey) {
+    for (const paramIndex of [0, 1] as const) {   // Key, Scale
+      const value = paramIndex === 0 ? leadKey.key : leadKey.scale;
+      const now = paramIndex === 0 ? takesKey.key : takesKey.scale;
       if (typeof value === "number" && value !== now) {
-        await io.run("set_plugin_param", { trackId: takesId, index: takesTuner.index, paramIndex, value });
+        const set = await io.run("set_plugin_param", { trackId: takesId, index: takesKey.tuner.index, paramIndex, value });
+        // Unbatched (no batch could be opened) a refused key write leaves the chain on, as
+        // it always did; batched, the whole step is taken back so Takes is not half-keyed.
+        if (!set?.ok && batched) return fail(set?.error ?? "Couldn't set the key");
+        if (set?.ok) landed = true;
       }
     }
+  }
+  if (batched) {
+    const ended = await io.run("batch_end", {});
+    if (!ended?.ok) return `Vocal chain not added to ${takes.name}: ${ended?.error ?? "the change couldn't be finished"}`;
   }
   return null;
 }

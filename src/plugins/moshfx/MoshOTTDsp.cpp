@@ -113,10 +113,14 @@ void OTTCore::processBlock (float* const* channels, int numChannels, int numSamp
     const double bandTarget[3] = { ampOfDb (std::clamp (finiteOr (settings.lowGainDb, 0.0), -200.0, 60.0)),
                                    ampOfDb (std::clamp (finiteOr (settings.midGainDb, 0.0), -200.0, 60.0)),
                                    ampOfDb (std::clamp (finiteOr (settings.highGainDb, 0.0), -200.0, 60.0)) };
-    const double upward = std::max (0.0, finiteOr (settings.upward, 1.0));
-    const double downward = std::clamp (finiteOr (settings.downward, 1.0), 0.0, 1.0);
-    const double thresholdOffset[3] = { finiteOr (settings.lowThresholdDb, 0.0), finiteOr (settings.midThresholdDb, 0.0),
-                                        finiteOr (settings.highThresholdDb, 0.0) };
+    // The law's own knobs glide like the others: stepped, a quiet band at full Upward
+    // would drop its +22 dB of lift in one sample when Upward went to 0. The clamps bound
+    // a bad setting before it reaches the smoother's state.
+    const double upwardTarget = std::clamp (finiteOr (settings.upward, 1.0), 0.0, 100.0);
+    const double downwardTarget = std::clamp (finiteOr (settings.downward, 1.0), 0.0, 1.0);
+    const double thresholdTarget[3] = { std::clamp (finiteOr (settings.lowThresholdDb, 0.0), -200.0, 200.0),
+                                        std::clamp (finiteOr (settings.midThresholdDb, 0.0), -200.0, 200.0),
+                                        std::clamp (finiteOr (settings.highThresholdDb, 0.0), -200.0, 200.0) };
     // The hold falls by a fixed number of dB per sample: a fixed factor on the power.
     const double timeMs = std::max (1.0e-3, finiteOr (settings.timeMs, kOttTimeRefMs));
     double fall[3], fallAhead[3];
@@ -132,8 +136,13 @@ void OTTCore::processBlock (float* const* channels, int numChannels, int numSamp
         inGain = inTarget;
         outGain = outTarget;
         mix = mixTarget;
+        upwardNow = upwardTarget;
+        downwardNow = downwardTarget;
         for (int b = 0; b < 3; ++b)
+        {
             bandGain[b] = bandTarget[b];
+            thresholdNow[b] = thresholdTarget[b];
+        }
         primed = true;
     }
 
@@ -150,8 +159,13 @@ void OTTCore::processBlock (float* const* channels, int numChannels, int numSamp
         inGain += smoothCoeff * (inTarget - inGain);
         outGain += smoothCoeff * (outTarget - outGain);
         mix += smoothCoeff * (mixTarget - mix);
+        upwardNow += smoothCoeff * (upwardTarget - upwardNow);
+        downwardNow += smoothCoeff * (downwardTarget - downwardNow);
         for (int b = 0; b < 3; ++b)
+        {
             bandGain[b] += smoothCoeff * (bandTarget[b] - bandGain[b]);
+            thresholdNow[b] += smoothCoeff * (thresholdTarget[b] - thresholdNow[b]);
+        }
 
         // Split every channel; the detector sees the bands after In gain and the pre gain.
         const double drive = inGain * (1.0 + depth * preK);
@@ -181,7 +195,7 @@ void OTTCore::processBlock (float* const* channels, int numChannels, int numSamp
             // its present power: the stand-in for the reference's lookahead.
             const double ahead = std::max (power[b] + predictCoeff * (p - power[b]), held[b] * fallAhead[b]);
             const double levelDb = 10.0 * std::log10 (ahead) + kDbPerLog2;
-            dyn[b] = ottDynamicGainDb (b, levelDb, depth, upward, downward, thresholdOffset[b]);
+            dyn[b] = ottDynamicGainDb (b, levelDb, depth, upwardNow, downwardNow, thresholdNow[b]);
             gain[b] = ampOfDb (dyn[b]) * (1.0 + depth * makeupK[b]) * bandGain[b] * drive;
         }
 

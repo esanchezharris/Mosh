@@ -487,6 +487,28 @@ void runMoshGateSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTe
         }
         else
             check (false, "threshold 0 dB stem rendered at the reference's rate and length");
+
+        // Automation reaches the DSP in a render. The gate is still shut (threshold 0 dB),
+        // so its gain IS the Range. Range's knob stands at -20 dB; a curve takes it from
+        // -80 dB at 0.5 s to 0 dB at 2.5 s. The audio thread reads the parameter the curve
+        // drives; a read of the knob's stored value would render -20 dB throughout.
+        auto point = [&] (double time, double value)
+        {
+            return ok (command (ops, "add_automation_point", object ({ { "trackId", rid }, { "pluginIndex", index }, { "paramIndex", 4 },
+                                                                        { "time", time }, { "value", value } })));
+        };
+        check (point (0.5, 0.0) && point (2.5, 1.0), "two automation points on Range: -80 dB at 0.5 s, 0 dB at 2.5 s");
+        const auto automated = render();
+        if (automated.rate == reference.rate && automated.samples.size() == reference.samples.size())
+        {
+            const double early = automated.rmsDb (0.2, 0.45) - refQuiet, middle = automated.rmsDb (1.45, 1.55) - refLoud,
+                         late = automated.rmsDb (2.6, 2.95) - refQuiet;
+            check (early < -70.0, "before the first point the render sits at the curve's -80 dB, not the knob's -20 (" + String (early, 1) + " dB)");
+            check (std::abs (middle + 40.0) < 2.0, "halfway along the curve the render is about 40 dB down (" + String (middle, 2) + " dB)");
+            check (std::abs (late) < 0.2, "after the last point the render is at 0 dB (" + String (late, 2) + " dB)");
+        }
+        else
+            check (false, "automated-Range stem rendered at the reference's rate and length");
         file.deleteFile();
     }
 }
