@@ -316,6 +316,74 @@ const char* const kProbePresetJson = R"json({
         "input gain":  { "value": 6,    "unit": "dB" } } }
   ] })json";
 
+/** The processors that promise zero latency (live monitoring through them adds none).
+    Named, not derived: AutoTune and the pitch shifter report latency, and the rest of
+    the table makes no promise this guard should hold them to. OTT and the Gate are
+    listed ahead of their rows so the promise is asserted the day they join the table. */
+bool isZeroLatencyProcessor (const String& type)
+{
+    for (auto* t : { "lowpass", "compressor", "softclip", "moshOTT", "moshGate" })
+        if (type == t)
+            return true;
+    return false;
+}
+
+/** A one-stage preset for `row` with every value off the plugin's default: each
+    parameter at a different point inside its range, each string state at its last
+    choice, each switch on, each number about a third of the way up, each integer on a
+    grid point past the middle. Built as the struct a save would build, so the caller
+    serialises and parses it (the same path a saved file takes). */
+TrackPreset makeTableProbe (const ProcessorSpec& row, int ordinal)
+{
+    TrackPreset preset;
+    preset.schema = kSchema;
+    preset.id = "selftest.probe-" + String (ordinal);
+    preset.revision = 7;
+    preset.name = "Probe " + String (row.type);
+    preset.targetTrackType = "audio";
+    preset.provenance = object ({ { "origin", "selftest" } });
+    preset.validation = object ({ { "listening", "not-run" } });
+
+    Stage stage;
+    stage.processor = &row;
+    stage.bypassed = (ordinal % 2) == 1;
+    for (int i = 0; i < row.numParams; ++i)
+    {
+        const auto& spec = row.params[i];
+        const double fraction = 0.31 + 0.07 * (i % 5);
+        const float native = spec.nativeMin + (float) fraction * (spec.nativeMax - spec.nativeMin);
+        double canonical = toCanonical (spec, native);
+        if (spec.encoding == Encoding::wholeNumber)
+            canonical = std::round (canonical);
+        stage.params.push_back ({ &spec, canonical, native });
+    }
+    for (int i = 0; i < row.numState; ++i)
+    {
+        const auto& spec = row.state[i];
+        if (spec.sinceSchema > preset.schema)
+            continue;
+        var value;
+        switch (spec.kind)
+        {
+            case StateSpec::Kind::string:
+                value = juce::StringArray::fromTokens (spec.allowed, "|", "").getReference (
+                            juce::StringArray::fromTokens (spec.allowed, "|", "").size() - 1);
+                break;
+            case StateSpec::Kind::boolean: value = true; break;
+            case StateSpec::Kind::number:  value = (double) (float) (spec.min + 0.37 * (spec.max - spec.min)); break;
+            case StateSpec::Kind::integer:
+            {
+                const int steps = ((int) spec.max - (int) spec.min) / spec.step;
+                value = (int) spec.min + spec.step * juce::roundToInt (0.6 * steps);
+                break;
+            }
+        }
+        stage.state.push_back ({ &spec, value });
+    }
+    preset.stages.push_back (std::move (stage));
+    return preset;
+}
+
 } // namespace
 
 void runVocalPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& cb)
@@ -354,47 +422,202 @@ void runVocalPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSel
     {
         const auto probe = parseTrackPresetText (kProbePresetJson);
         check (probe.ok, "the all-non-default probe preset parses");
-        if (probe.ok)
-        {
-            for (int si = 0; si < (int) probe.preset.stages.size(); ++si)
-            {
-                const auto& stage = probe.preset.stages[(size_t) si];
-                const String type (stage.processor->type);
-                // Creating a stage must record NOTHING on the edit's undo manager: the
-                // tree already holds everything the constructors would otherwise write.
-                auto& um = eng.edit().getUndoManager();
-                const int actionsBefore = um.getNumActionsInCurrentTransaction();
-                auto plugin = eng.edit().getPluginCache().createNewPlugin (makeStageState (probe.preset, si, remap));
-                check (plugin != nullptr, type + " instantiates from preset state");
-                if (plugin == nullptr) continue;
-                check (um.getNumActionsInCurrentTransaction() == actionsBefore,
-                       type + " is created without a single undoable action (found "
-                           + String (um.getNumActionsInCurrentTransaction() - actionsBefore) + ")");
 
-                check (plugin->getPluginType() == type, type + " reports its pinned type id");
-                check (plugin->getNumAutomatableParameters() == stage.processor->numParams,
-                       type + " has exactly the " + String (stage.processor->numParams)
-                           + " parameter(s) the table pins (found "
-                           + String (plugin->getNumAutomatableParameters()) + ")");
-                for (int i = 0; i < juce::jmin (stage.processor->numParams, plugin->getNumAutomatableParameters()); ++i)
-                {
-                    const auto& spec = stage.processor->params[i];
-                    auto param = plugin->getAutomatableParameter (i);
-                    const auto range = param->getValueRange();
-                    check (param->paramID == spec.id,
-                           type + " parameter " + String (i) + " id is '" + spec.id + "' (engine: '" + param->paramID + "')");
-                    check (range.getStart() == spec.nativeMin && range.getEnd() == spec.nativeMax,
-                           type + " '" + spec.id + "' range is " + String (spec.nativeMin) + ".." + String (spec.nativeMax)
-                               + " (engine: " + String (range.getStart()) + ".." + String (range.getEnd()) + ")");
-                }
-                // The part a parameter dump cannot show: created from state, every
-                // parameter and every piece of typed state came up at the probe's value.
-                const auto why = stageMismatch (*plugin, stage);
-                check (why.isEmpty(), type + " created from preset state reads back every probe value"
-                                          + (why.isEmpty() ? String() : " -- " + why));
-                check (plugin->getLatencySeconds() == 0.0, type + " declares zero latency");
+        // One generated probe per row of the table (a preset holds eight stages and the
+        // table has more rows than that, so each row gets a preset of its own). Every
+        // value is off the plugin's default, which is what makes "created from preset
+        // state reads back every probe value" able to fail: a wrong state property
+        // leaves that setting at its default.
+        int rowsProbed = 0;
+        for (const auto& row : kProcessors)
+        {
+            const String type (row.type);
+            const auto built = makeTableProbe (row, rowsProbed);
+            const auto text = trackPresetToText (built);
+            const auto generated = parseTrackPresetText (text);
+            check (generated.ok, type + " probe (schema " + String (kSchema) + ") serialises and parses"
+                                     + (generated.ok ? String() : " -- " + generated.error));
+            if (! generated.ok)
+                continue;
+            ++rowsProbed;
+            const auto& stage = generated.preset.stages[0];
+            check (stage.processor == &row && (int) stage.params.size() == row.numParams
+                       && (int) stage.state.size() == row.numState,
+                   type + " probe carries every parameter and every piece of state the row pins");
+
+            // Creating a stage must record NOTHING on the edit's undo manager: the
+            // tree already holds everything the constructors would otherwise write.
+            auto& um = eng.edit().getUndoManager();
+            const int actionsBefore = um.getNumActionsInCurrentTransaction();
+            auto plugin = eng.edit().getPluginCache().createNewPlugin (makeStageState (generated.preset, 0, remap));
+            check (plugin != nullptr, type + " instantiates from preset state");
+            if (plugin == nullptr) continue;
+            check (um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   type + " is created without a single undoable action (found "
+                       + String (um.getNumActionsInCurrentTransaction() - actionsBefore) + ")");
+
+            check (plugin->getPluginType() == type, type + " reports its pinned type id");
+            check (plugin->isEnabled() == ! stage.bypassed, type + " comes up " + (stage.bypassed ? "bypassed" : "enabled") + " as the probe says");
+            check (plugin->getNumAutomatableParameters() == row.numParams,
+                   type + " has exactly the " + String (row.numParams)
+                       + " parameter(s) the table pins (found "
+                       + String (plugin->getNumAutomatableParameters()) + ")");
+            for (int i = 0; i < juce::jmin (row.numParams, plugin->getNumAutomatableParameters()); ++i)
+            {
+                const auto& spec = row.params[i];
+                auto param = plugin->getAutomatableParameter (i);
+                const auto range = param->getValueRange();
+                check (param->paramID == spec.id,
+                       type + " parameter " + String (i) + " id is '" + spec.id + "' (engine: '" + param->paramID + "')");
+                check (range.getStart() == spec.nativeMin && range.getEnd() == spec.nativeMax,
+                       type + " '" + spec.id + "' range is " + String (spec.nativeMin) + ".." + String (spec.nativeMax)
+                           + " (engine: " + String (range.getStart()) + ".." + String (range.getEnd()) + ")");
             }
 
+            // The probe really is off the defaults: a plugin of this type created with
+            // no settings at all holds something else for every value.
+            {
+                juce::ValueTree bare (te::IDs::PLUGIN);
+                bare.setProperty (te::IDs::type, type, nullptr);
+                bare.getOrCreateChildWithName (te::IDs::MODIFIERASSIGNMENTS, nullptr);
+                if (remap)
+                    bare.setProperty (te::IDs::remapOnTempoChange, true, nullptr);
+                auto fresh = eng.edit().getPluginCache().createNewPlugin (bare);
+                check (fresh != nullptr, type + " instantiates with default settings");
+                if (fresh != nullptr)
+                {
+                    for (const auto& pv : stage.params)
+                        if (auto param = fresh->getAutomatableParameterByID (pv.spec->id))
+                            check (! nativeMatches (param->getCurrentValue(), pv.native),
+                                   type + " probe '" + pv.spec->id + "' (" + String (pv.native, 5)
+                                       + ") is not the default (" + String (param->getCurrentValue(), 5) + ")");
+                    for (const auto& sv : stage.state)
+                    {
+                        const auto def = liveStateValue (*fresh, stage, *sv.spec);
+                        const bool differs = sv.spec->kind == StateSpec::Kind::boolean ? (bool) def != (bool) sv.value
+                                           : sv.spec->kind == StateSpec::Kind::string  ? def.toString() != sv.value.toString()
+                                           : sv.spec->kind == StateSpec::Kind::integer ? (int) def != (int) sv.value
+                                           : ! nativeMatches ((float) (double) def, (float) (double) sv.value);
+                        check (differs, type + " probe state '" + sv.spec->key + "' (" + sv.value.toString()
+                                            + ") is not the default (" + def.toString() + ")");
+                    }
+                    check (stageMismatch (*fresh, stage).isNotEmpty(),
+                           type + " at its defaults is NOT the probe (stageMismatch can tell them apart)");
+                }
+            }
+
+            // The part a parameter dump cannot show: created from state, every
+            // parameter and every piece of typed state came up at the probe's value.
+            const auto why = stageMismatch (*plugin, stage);
+            check (why.isEmpty(), type + " created from preset state reads back every probe value"
+                                      + (why.isEmpty() ? String() : " -- " + why));
+
+            // The readback a result reports says the same, in the preset's own units.
+            {
+                const auto readback = stageReadback (*plugin, stage, 0);
+                bool unitsHold = true;
+                String firstBad;
+                if (auto* params = readback.getProperty ("params", var()).getArray())
+                    for (int i = 0; i < juce::jmin (params->size(), (int) stage.params.size()); ++i)
+                    {
+                        const auto& pv = stage.params[(size_t) i];
+                        const double got = (double) params->getReference (i).getProperty ("value", var (-1.0e9));
+                        if (std::abs (got - pv.canonical) > 1.0e-4 * juce::jmax (1.0, std::abs (pv.canonical)))
+                        {
+                            unitsHold = false;
+                            if (firstBad.isEmpty())
+                                firstBad = String (pv.spec->id) + " reads " + String (got, 6) + " " + pv.spec->unit
+                                         + ", wanted " + String (pv.canonical, 6);
+                        }
+                    }
+                const auto state = readback.getProperty ("state", var());
+                for (const auto& sv : stage.state)
+                {
+                    const auto got = state.getProperty (juce::Identifier (sv.spec->key), var());
+                    const bool same = sv.spec->kind == StateSpec::Kind::number
+                                          ? got.isDouble() && nativeMatches ((float) (double) got, (float) (double) sv.value)
+                                          : sv.spec->kind == StateSpec::Kind::integer
+                                                ? got.isInt() && (int) got == (int) sv.value
+                                                : got.toString() == sv.value.toString();
+                    if (! same)
+                    {
+                        unitsHold = false;
+                        if (firstBad.isEmpty())
+                            firstBad = String (sv.spec->key) + " reads '" + got.toString() + "', wanted " + sv.value.toString();
+                    }
+                }
+                check (unitsHold, type + " readback reports every probe value in the preset's units"
+                                      + (firstBad.isEmpty() ? String() : " -- " + firstBad));
+            }
+
+            // Latency: asserted to be zero only for the processors that promise it. The
+            // pitch shifter and AutoTune report latency; the others make no promise here.
+            if (isZeroLatencyProcessor (type))
+                check (plugin->getLatencySeconds() == 0.0, type + " declares zero latency");
+
+            // Numeric state is compared the way it is held: an integer exactly, a number
+            // within float tolerance. Moving one must be noticed.
+            for (const auto& sv : stage.state)
+            {
+                if (sv.spec->kind != StateSpec::Kind::number && sv.spec->kind != StateSpec::Kind::integer)
+                    continue;
+                auto* ps = pluginstate::find (type, sv.spec->key);
+                check (ps != nullptr, type + " state '" + sv.spec->key + "' is a key set_plugin_state has");
+                if (ps == nullptr) continue;
+                const bool isInt = sv.spec->kind == StateSpec::Kind::integer;
+                const var moved = isInt ? var ((int) sv.value + ((int) sv.value + sv.spec->step <= (int) sv.spec->max ? sv.spec->step : -sv.spec->step))
+                                        : var ((double) sv.value + ((double) sv.value < sv.spec->max - 0.01 ? 0.01 : -0.01));
+                pluginstate::write (*plugin, *ps, moved, nullptr);
+                const auto moveWhy = stageMismatch (*plugin, stage);
+                check (moveWhy.contains (sv.spec->key),
+                       type + " state '" + sv.spec->key + "' moved to " + moved.toString() + " is a mismatch"
+                           + (moveWhy.isEmpty() ? String (" -- none reported") : " -- " + moveWhy));
+                pluginstate::write (*plugin, *ps, sv.value, nullptr);
+                check (stageMismatch (*plugin, stage).isEmpty(),
+                       type + " state '" + sv.spec->key + "' put back matches again");
+            }
+        }
+        check (rowsProbed == (int) std::size (kProcessors),
+               "every one of the table's " + String ((int) std::size (kProcessors)) + " processors was probed (" + String (rowsProbed) + ")");
+        // Held out until their parameter sets have landed (a row pinned early would stop
+        // parsing saved presets the day the plugin changes).
+        check (findProcessor ("moshOTT") == nullptr, "moshOTT is not in the preset table yet");
+
+        // The filter slope: a schema-2 stage states it and the filter runs at it; a
+        // schema-1 stage cannot, and a filter that is not at 12 dB/oct is not that preset.
+        {
+            auto built = makeTableProbe (*findProcessor ("lowpass"), 0);
+            const auto two = parseTrackPresetText (trackPresetToText (built));
+            if (two.ok && probe.ok)
+            {
+                const int wanted = (int) two.preset.stages[0].findState ("slope")->value;
+                auto steep = eng.edit().getPluginCache().createNewPlugin (makeStageState (two.preset, 0, remap));
+                auto* mlp = dynamic_cast<MoshLowPassPlugin*> (steep.get());
+                check (mlp != nullptr && wanted != moshfx::filterdesign::kDefaultSlope && mlp->getSlope() == wanted,
+                       "a schema-2 filter stage runs at the slope it states (" + String (wanted) + " dB/oct, plugin: "
+                           + String (mlp != nullptr ? mlp->getSlope() : -1) + ")");
+                // The schema-1 probe's filter stage against that steep filter (same mode
+                // and frequency would still differ, so compare the reason given).
+                auto one = eng.edit().getPluginCache().createNewPlugin (makeStageState (probe.preset, 0, remap));
+                auto* olp = dynamic_cast<MoshLowPassPlugin*> (one.get());
+                check (olp != nullptr && olp->getSlope() == moshfx::filterdesign::kDefaultSlope
+                           && ! one->state.hasProperty (MoshLowPassPlugin::slopePropertyId()),
+                       "a schema-1 filter stage writes no slope and runs at 12 dB/oct");
+                if (olp != nullptr)
+                {
+                    olp->slope.setValue (wanted, nullptr);
+                    const auto slopeWhy = stageMismatch (*one, probe.preset.stages[0]);
+                    check (slopeWhy.contains ("slope"),
+                           "a schema-1 filter stage steepened by hand is no longer the preset"
+                               + (slopeWhy.isEmpty() ? String (" -- no mismatch reported") : " -- " + slopeWhy));
+                }
+            }
+            else
+                check (false, "the slope probes parse");
+        }
+
+        if (probe.ok)
+        {
             // Effective typed state, through the plugin's own members rather than the tree.
             auto hpf = eng.edit().getPluginCache().createNewPlugin (makeStageState (probe.preset, 0, remap));
             auto* lp = dynamic_cast<te::LowPassPlugin*> (hpf.get());

@@ -15,10 +15,19 @@
 // writes to the edit's UndoManager — so it is pinned here and the native selftest
 // (VocalPresetSelfTest.cpp) fails if the engine's real ids or ranges ever disagree.
 //
-// SCHEMA 1 IS STRICT. An unknown key, a missing parameter, an unsupported processor or
+// EVERY SCHEMA IS STRICT. An unknown key, a missing parameter, an unsupported processor or
 // unit, a non-finite number, or a value outside the parameter's range is an ERROR. Nothing
 // is clamped and nothing is defaulted: a preset that cannot be applied exactly as written
 // must not be applied approximately.
+//
+// TWO SCHEMAS. Schema 1 is the bundled files' format: three processors (low/high-pass,
+// compressor, Mosh AutoTune) and no filter slope, so a schema-1 filter is 12 dB/oct.
+// Schema 2 (2026-12, what a saved user preset is written as) adds the rest of the native
+// effects, numeric non-parameter state (a delay's length, every chorus and phaser
+// control), and REQUIRES the filter's `slope`. A row or a state key carries the first
+// schema that has it (`sinceSchema`); a schema-1 file naming a schema-2 processor or key
+// is refused exactly as before. A schema this build does not know (3 and up) is refused
+// rather than half-read.
 #pragma once
 
 #include <juce_core/juce_core.h>
@@ -30,7 +39,10 @@ namespace mosh::trackpreset
 {
 
 inline constexpr const char* kKind = "mosh.track-chain";
-inline constexpr int kSchema = 1;
+/** The newest schema this build reads, and the one it writes. */
+inline constexpr int kSchema = 2;
+/** The oldest schema this build reads (the bundled presets). */
+inline constexpr int kOldestSchema = 1;
 /** The library key a track-chain preset lives under: <presets root>/track-chain/<file>. */
 inline constexpr const char* kLibraryKey = "track-chain";
 inline constexpr int kMaxStages = 8;
@@ -56,11 +68,16 @@ struct ParamSpec
 
 struct StateSpec
 {
-    enum class Kind { string, boolean };
+    // number: any finite value in [min, max], held by the plugin as a float.
+    // integer: a whole number on the grid min, min + step, ... up to max.
+    enum class Kind { string, boolean, number, integer };
     const char* key;         // the key in a preset file's "state" object
     const char* stateProp;   // the PLUGIN ValueTree property
     Kind kind;
     const char* allowed;     // '|'-separated legal strings (Kind::string only)
+    double min = 0.0, max = 0.0;   // number and integer only
+    int step = 1;                  // integer only
+    int sinceSchema = 1;           // the first schema whose files carry this key
 };
 
 struct ProcessorSpec
@@ -70,6 +87,7 @@ struct ProcessorSpec
     int numParams;
     const StateSpec* state;
     int numState;
+    int sinceSchema = 1;     // the first schema whose files may name this processor
 };
 
 // ── the pinned table: the processors the bundled presets need ────────────────────────
@@ -78,8 +96,11 @@ struct ProcessorSpec
 inline constexpr ParamSpec kLowPassParams[] = {
     { "frequency", "frequency", "Hz", Encoding::identity, 10.0f, 22000.0f },
 };
+// `slope` is Mosh's own (MoshLowPassPlugin.h: "moshFilterSlope", dB/oct, 6..48 in steps of
+// 6). Schema 1 has no such key and its filter is 12 dB/oct; schema 2 requires it.
 inline constexpr StateSpec kLowPassState[] = {
-    { "mode", "mode", StateSpec::Kind::string, "lowpass|highpass" },
+    { "mode",  "mode",            StateSpec::Kind::string,  "lowpass|highpass" },
+    { "slope", "moshFilterSlope", StateSpec::Kind::integer, "", 6.0, 48.0, 6, 2 },
 };
 
 // tracktion_Compressor.cpp:16-47, in the engine's own parameter order.
@@ -111,17 +132,126 @@ inline constexpr ParamSpec kAutoTuneParams[] = {
     { "lookahead", "moshAutoTuneLookahead", "ms",                Encoding::identity,           0.0f,  12.0f },
 };
 
-inline constexpr ProcessorSpec kProcessors[] = {
-    { "lowpass",      kLowPassParams,    1, kLowPassState,    1 },
-    { "compressor",   kCompressorParams, 6, kCompressorState, 1 },
-    { "moshAutoTune", kAutoTuneParams,   9, nullptr,          0 },
+// ── schema 2: the rest of the native effects ────────────────────────────────────────
+// Every id, state property and range below is read from the pinned source, and the native
+// selftest (VOCAL-PRESET TABLE) creates each one from a non-default probe and fails if the
+// linked engine disagrees. The 0-1 values the plugin shows as a percentage are written as
+// "%"; a 0-1 value that is a switch or has no natural unit is written as "0-1".
+
+// tracktion_Equaliser.cpp:71-105, tracktion_Equaliser.h:44-49. The paramIDs really are
+// "Low-pass ..." and "High-pass ..." (the bands are shelves; the ids are historical).
+// `phaseInvert` is a CachedValue, not a parameter.
+inline constexpr ParamSpec kEqParams[] = {
+    { "Low-pass freq",  "loFreq",   "Hz", Encoding::identity,  20.0f, 20000.0f },
+    { "Low-pass gain",  "loGain",   "dB", Encoding::identity, -20.0f,    20.0f },
+    { "Low-pass Q",     "loQ",      "Q",  Encoding::identity,   0.1f,     4.0f },
+    { "Mid freq 1",     "midFreq1", "Hz", Encoding::identity,  20.0f, 20000.0f },
+    { "Mid gain 1",     "midGain1", "dB", Encoding::identity, -20.0f,    20.0f },
+    { "Mid Q 1",        "midQ1",    "Q",  Encoding::identity,   0.1f,     4.0f },
+    { "Mid freq 2",     "midFreq2", "Hz", Encoding::identity,  20.0f, 20000.0f },
+    { "Mid gain 2",     "midGain2", "dB", Encoding::identity, -20.0f,    20.0f },
+    { "Mid Q 2",        "midQ2",    "Q",  Encoding::identity,   0.1f,     4.0f },
+    { "High-pass freq", "hiFreq",   "Hz", Encoding::identity,  20.0f, 20000.0f },
+    { "High-pass gain", "hiGain",   "dB", Encoding::identity, -20.0f,    20.0f },
+    { "High-pass Q",    "hiQ",      "Q",  Encoding::identity,   0.1f,     4.0f },
+};
+inline constexpr StateSpec kEqState[] = {
+    { "phaseInvert", "phaseInvert", StateSpec::Kind::boolean, "", 0.0, 0.0, 1, 2 },
 };
 
-inline const ProcessorSpec* findProcessor (const juce::String& type)
+// tracktion_Reverb.cpp:21-52. `mode` is the freeze switch: on at 0.5 and above.
+inline constexpr ParamSpec kReverbParams[] = {
+    { "room size", "roomSize", "%",   Encoding::percentToFraction, 0.0f, 1.0f },
+    { "damping",   "damp",     "%",   Encoding::percentToFraction, 0.0f, 1.0f },
+    { "wet level", "wet",      "%",   Encoding::percentToFraction, 0.0f, 1.0f },
+    { "dry level", "dry",      "%",   Encoding::percentToFraction, 0.0f, 1.0f },
+    { "width",     "width",    "%",   Encoding::percentToFraction, 0.0f, 1.0f },
+    { "mode",      "mode",     "0-1", Encoding::identity,          0.0f, 1.0f },
+};
+
+// tracktion_Delay.cpp:16-30, tracktion_Delay.h:81 (feedback floor -30 dB). The length is
+// a CachedValue<int> ("length", ms); 1..2000 is set_plugin_state's range (PluginState.h).
+inline constexpr ParamSpec kDelayParams[] = {
+    { "feedback",       "feedback", "dB", Encoding::identity,          -30.0f, 0.0f },
+    { "mix proportion", "mix",      "%",  Encoding::percentToFraction,   0.0f, 1.0f },
+};
+inline constexpr StateSpec kDelayState[] = {
+    { "lengthMs", "length", StateSpec::Kind::integer, "", 1.0, 2000.0, 1, 2 },
+};
+
+// tracktion_Chorus.cpp:18-21 and tracktion_Phaser.cpp:18-20: no parameters at all, only
+// float CachedValues. Tracktion gives them no range; the keys and ranges are
+// set_plugin_state's (PluginState.h kSpecs), and TrackPresetEngine.h static_asserts that
+// the two tables agree.
+inline constexpr StateSpec kChorusState[] = {
+    { "depthMs", "depthMs",       StateSpec::Kind::number, "", 0.1, 20.0, 1, 2 },
+    { "speedHz", "speedHz",       StateSpec::Kind::number, "", 0.1, 10.0, 1, 2 },
+    { "width",   "width",         StateSpec::Kind::number, "", 0.0,  1.0, 1, 2 },
+    { "mix",     "mixProportion", StateSpec::Kind::number, "", 0.0,  1.0, 1, 2 },
+};
+inline constexpr StateSpec kPhaserState[] = {
+    { "depth",    "depth",    StateSpec::Kind::number, "",  0.0,  8.0,  1, 2 },
+    { "rate",     "rate",     StateSpec::Kind::number, "",  0.05, 10.0, 1, 2 },
+    { "feedback", "feedback", StateSpec::Kind::number, "", -0.95, 0.95, 1, 2 },
+};
+
+// tracktion_PitchShift.cpp:127-138, tracktion_PitchShift.h:44 (+-24 semitones). The
+// stretch `mode` and `elastiqueOptions` are not in a preset: Mosh has no control for
+// them, so a preset's shifter runs the engine's default mode. It reports latency.
+inline constexpr ParamSpec kPitchShiftParams[] = {
+    { "semitones up", "semitonesUp", "semitones", Encoding::identity, -24.0f, 24.0f },
+};
+
+// MoshSoftClipPlugin.cpp:13-28.
+inline constexpr ParamSpec kSoftClipParams[] = {
+    { "drive",   "moshSoftClipDrive",   "dB", Encoding::identity,   0.0f, 24.0f },
+    { "ceiling", "moshSoftClipCeiling", "dB", Encoding::identity, -12.0f,  0.0f },
+};
+
+// MoshXFeedbackPlugin.cpp, in the plugin's own parameter order. `max cuts` is a float
+// the DSP rounds (1..4) and `auto suppress` is on at 0.5 and above; both are kept as the
+// number the parameter holds, so a saved chain reads back exactly.
+inline constexpr ParamSpec kXFeedbackParams[] = {
+    { "sensitivity",   "moshXFeedbackSensitivity",  "%",    Encoding::percentToFraction,   0.0f,    1.0f },
+    { "max cuts",      "moshXFeedbackMaxCuts",      "cuts", Encoding::identity,            1.0f,    4.0f },
+    { "max depth",     "moshXFeedbackMaxDepth",     "dB",   Encoding::identity,            3.0f,   36.0f },
+    { "release",       "moshXFeedbackRelease",      "ms",   Encoding::identity,           50.0f, 3000.0f },
+    { "auto suppress", "moshXFeedbackAutoSuppress", "0-1",  Encoding::identity,            0.0f,    1.0f },
+    { "mix",           "moshXFeedbackMix",          "%",    Encoding::percentToFraction,   0.0f,    1.0f },
+    { "output",        "moshXFeedbackOutput",       "dB",   Encoding::identity,          -18.0f,    6.0f },
+};
+
+// Not here yet, on purpose: moshOTT (its parameter set is about to change; a row pinned
+// now would stop parsing the day it does) and moshGate (not built yet).
+inline constexpr ProcessorSpec kProcessors[] = {
+    { "lowpass",       kLowPassParams,     1, kLowPassState,    2, 1 },
+    { "compressor",    kCompressorParams,  6, kCompressorState, 1, 1 },
+    { "moshAutoTune",  kAutoTuneParams,    9, nullptr,          0, 1 },
+    { "4bandEq",       kEqParams,         12, kEqState,         1, 2 },
+    { "reverb",        kReverbParams,      6, nullptr,          0, 2 },
+    { "delay",         kDelayParams,       2, kDelayState,      1, 2 },
+    { "chorus",        nullptr,            0, kChorusState,     4, 2 },
+    { "phaser",        nullptr,            0, kPhaserState,     3, 2 },
+    { "pitchShifter",  kPitchShiftParams,  1, nullptr,          0, 2 },
+    { "softclip",      kSoftClipParams,    2, nullptr,          0, 2 },
+    { "moshXFeedback", kXFeedbackParams,   7, nullptr,          0, 2 },
+};
+
+/** The processor row for `type` as a file of `schema` may name it: a row newer than the
+    file's schema does not exist for that file. */
+inline const ProcessorSpec* findProcessor (const juce::String& type, int schema = kSchema)
 {
     for (auto& p : kProcessors)
         if (type == p.type)
-            return &p;
+            return p.sinceSchema <= schema ? &p : nullptr;
+    return nullptr;
+}
+
+inline const StateSpec* findState (const ProcessorSpec& processor, const juce::String& key)
+{
+    for (int i = 0; i < processor.numState; ++i)
+        if (key == processor.state[i].key)
+            return &processor.state[i];
     return nullptr;
 }
 
@@ -223,7 +353,7 @@ struct ParamValue
 struct StateValue
 {
     const StateSpec* spec = nullptr;
-    juce::var value;          // juce::String or bool, per spec->kind
+    juce::var value;          // juce::String, bool, double or int, per spec->kind
 };
 
 struct Stage
@@ -231,11 +361,22 @@ struct Stage
     const ProcessorSpec* processor = nullptr;
     bool bypassed = false;
     std::vector<ParamValue> params;   // in the processor's own parameter order, complete
-    std::vector<StateValue> state;    // in the processor's own state order, complete
+    std::vector<StateValue> state;    // in the processor's own state order, complete for
+                                      // the preset's schema (a schema-1 filter has no slope)
+
+    /** The stage's value for a state key, or nullptr when its schema has no such key. */
+    const StateValue* findState (const juce::String& key) const
+    {
+        for (auto& s : state)
+            if (key == s.spec->key)
+                return &s;
+        return nullptr;
+    }
 };
 
 struct TrackPreset
 {
+    int schema = kSchema;
     juce::String id;
     int revision = 0;
     juce::String name;
@@ -283,7 +424,7 @@ namespace detail
     }
 }
 
-/** Validate a parsed JSON document as a schema-1 track-chain preset. Pure: no file, no
+/** Validate a parsed JSON document as a track-chain preset (schema 1 or 2). Pure: no file, no
     engine. On failure `error` names the first problem; `preset` is then meaningless. */
 inline ParseResult parseTrackPreset (const juce::var& json)
 {
@@ -299,10 +440,13 @@ inline ParseResult parseTrackPreset (const juce::var& json)
     if (! json["kind"].isString() || json["kind"].toString() != kKind)
         return fail ("not a track-chain preset (kind must be '" + juce::String (kKind) + "')");
     // Compared as a double: a 64-bit integer such as 4294967297 truncates to 1 as an int.
-    if (! isWholeNumber (json["schema"]) || (double) json["schema"] != (double) kSchema)
-        return fail ("unsupported preset schema (this build reads schema " + juce::String (kSchema) + ")");
+    if (! isWholeNumber (json["schema"]) || (double) json["schema"] < (double) kOldestSchema
+        || (double) json["schema"] > (double) kSchema)
+        return fail ("unsupported preset schema (this build reads schema " + juce::String (kOldestSchema)
+                     + " to " + juce::String (kSchema) + ")");
 
     auto& p = out.preset;
+    p.schema = (int) (double) json["schema"];
     p.id = json["id"].isString() ? json["id"].toString() : juce::String();
     if (p.id.isEmpty() || p.id.length() > 64)
         return fail ("preset id must be 1-64 characters");
@@ -346,7 +490,7 @@ inline ParseResult parseTrackPreset (const juce::var& json)
 
         Stage stage;
         const auto type = sv["processor"].isString() ? sv["processor"].toString() : juce::String();
-        stage.processor = findProcessor (type);
+        stage.processor = findProcessor (type, p.schema);
         if (stage.processor == nullptr)
             return fail (where + " uses an unsupported processor: " + (type.isEmpty() ? juce::String ("(none)") : type));
         const auto& spec = *stage.processor;
@@ -356,19 +500,51 @@ inline ParseResult parseTrackPreset (const juce::var& json)
         stage.bypassed = (bool) sv["bypassed"];
 
         // state — exactly the processor's typed non-parameter state, nothing more or less.
+        // A key newer than the file's schema is not part of it: unknown, not optional.
         juce::StringArray stateKeys;
-        for (int i = 0; i < spec.numState; ++i) stateKeys.add (spec.state[i].key);
+        for (int i = 0; i < spec.numState; ++i)
+            if (spec.state[i].sinceSchema <= p.schema)
+                stateKeys.add (spec.state[i].key);
         if (auto e = checkKeys (sv["state"], where + " state", stateKeys); e.isNotEmpty())
             return fail (e);
         for (int i = 0; i < spec.numState; ++i)
         {
             const auto& ss = spec.state[i];
+            if (ss.sinceSchema > p.schema)
+                continue;
             const auto v = sv["state"][ss.key];
+            const juce::String swhere = where + " state '" + ss.key + "'";
             if (ss.kind == StateSpec::Kind::boolean)
             {
                 if (! v.isBool())
                     return fail (where + " state '" + ss.key + "' must be true or false");
                 stage.state.push_back ({ &ss, juce::var ((bool) v) });
+            }
+            else if (ss.kind == StateSpec::Kind::number)
+            {
+                if (! isNumber (v) || ! std::isfinite ((double) v))
+                    return fail (swhere + " must be a number");
+                // As a float: that is what the plugin holds, and it keeps a value read
+                // back from the plugin at the edge of the range (0.1f) inside it.
+                const float f = (float) (double) v;
+                if (! std::isfinite (f) || f < (float) ss.min || f > (float) ss.max)
+                    return fail (swhere + " " + juce::String ((double) v) + " is outside "
+                                 + juce::String (ss.min) + " to " + juce::String (ss.max));
+                stage.state.push_back ({ &ss, juce::var ((double) v) });
+            }
+            else if (ss.kind == StateSpec::Kind::integer)
+            {
+                if (! isNumber (v) || ! isWholeNumber (v))
+                    return fail (swhere + " must be a whole number");
+                const double d = (double) v;
+                if (d < ss.min || d > ss.max)
+                    return fail (swhere + " " + juce::String (d) + " is outside "
+                                 + juce::String (ss.min) + " to " + juce::String (ss.max));
+                const int step = ss.step > 1 ? ss.step : 1;
+                if (((int) d - (int) ss.min) % step != 0)
+                    return fail (swhere + " must be " + juce::String ((int) ss.min) + " plus a multiple of "
+                                 + juce::String (step));
+                stage.state.push_back ({ &ss, juce::var ((int) d) });
             }
             else
             {
@@ -409,11 +585,110 @@ inline ParseResult parseTrackPreset (const juce::var& json)
     return out;
 }
 
+/** The preset as the JSON document parseTrackPreset reads: the same keys in the bundled
+    files' order, every stage complete for the preset's schema, numbers as the doubles
+    the preset holds (write the text with trackPresetToText: JSON's default 15 decimal
+    places does not bring every float-derived value back bit-equal). Pure. It does not validate: a preset built by hand must
+    still go through parseTrackPreset before it is trusted or written. */
+inline juce::var serializeTrackPreset (const TrackPreset& preset)
+{
+    auto object = [] { return new juce::DynamicObject(); };
+
+    juce::Array<juce::var> stages;
+    for (const auto& stage : preset.stages)
+    {
+        auto* state = object();
+        for (const auto& s : stage.state)
+            state->setProperty (s.spec->key, s.value);
+        auto* params = object();
+        for (const auto& p : stage.params)
+        {
+            auto* pv = object();
+            pv->setProperty ("value", p.canonical);
+            pv->setProperty ("unit", juce::String (p.spec->unit));
+            params->setProperty (p.spec->id, juce::var (pv));
+        }
+        auto* so = object();
+        so->setProperty ("processor", juce::String (stage.processor != nullptr ? stage.processor->type : ""));
+        so->setProperty ("state", juce::var (state));
+        so->setProperty ("bypassed", stage.bypassed);
+        so->setProperty ("params", juce::var (params));
+        stages.add (juce::var (so));
+    }
+
+    auto* target = object();
+    target->setProperty ("trackType", preset.targetTrackType);
+
+    auto* doc = object();
+    doc->setProperty ("kind", juce::String (kKind));
+    doc->setProperty ("schema", preset.schema);
+    doc->setProperty ("id", preset.id);
+    doc->setProperty ("revision", preset.revision);
+    doc->setProperty ("name", preset.name);
+    doc->setProperty ("provenance", preset.provenance);
+    doc->setProperty ("validation", preset.validation);
+    doc->setProperty ("target", juce::var (target));
+    doc->setProperty ("stages", stages);
+    return juce::var (doc);
+}
+
+/** serializeTrackPreset as file text, with up to 17 decimal places per number. */
+inline juce::String trackPresetToText (const TrackPreset& preset)
+{
+    return juce::JSON::toString (serializeTrackPreset (preset),
+                                 juce::JSON::FormatOptions().withSpacing (juce::JSON::Spacing::multiLine)
+                                                            .withMaxDecimalPlaces (17));
+}
+
+/** The file-safe slug of a preset's display name: ASCII letters lowercased, every run of
+    anything outside a-z and 0-9 becomes one '-', no '-' at either end, at most 59
+    characters (so "user." + slug fits a preset id's 64). A name with no letter or digit
+    to keep ("!!!", a name written wholly in another script) gets "preset-" and eight hex
+    digits of an FNV-1a hash of its UTF-8 bytes, so it is still saveable and the same
+    name always lands on the same file. Empty only for a name that is empty after trim. */
+inline juce::String slugForName (const juce::String& name)
+{
+    const auto trimmed = name.trim();
+    if (trimmed.isEmpty())
+        return {};
+
+    juce::String slug;
+    bool pendingDash = false;
+    for (auto c : trimmed)
+    {
+        if (c >= 'A' && c <= 'Z')
+            c = (juce::juce_wchar) (c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+        {
+            if (pendingDash && slug.isNotEmpty())
+                slug << '-';
+            pendingDash = false;
+            slug << juce::String::charToString (c);
+        }
+        else
+            pendingDash = true;
+    }
+    slug = slug.substring (0, 59);
+    while (slug.endsWithChar ('-'))
+        slug = slug.dropLastCharacters (1);
+    if (slug.isNotEmpty())
+        return slug;
+
+    juce::uint32 hash = 2166136261u;
+    const auto* utf8 = trimmed.toRawUTF8();
+    for (size_t i = 0, n = trimmed.getNumBytesAsUTF8(); i < n; ++i)
+    {
+        hash ^= (juce::uint8) utf8[i];
+        hash *= 16777619u;
+    }
+    return "preset-" + juce::String::toHexString ((juce::int64) hash).paddedLeft ('0', 8);
+}
+
 namespace detail
 {
     /** Deepest bracket nesting in `text`, ignoring brackets inside strings. JUCE's JSON
         parser recurses once per level with no limit, so a small file of "[[[[…" can
-        exhaust the stack; a schema-1 preset nests five levels. */
+        exhaust the stack; a preset nests five levels. */
     inline int maxNestingDepth (const juce::String& text)
     {
         int depth = 0, deepest = 0;

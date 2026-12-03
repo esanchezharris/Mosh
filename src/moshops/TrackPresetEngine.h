@@ -6,6 +6,7 @@
 #pragma once
 
 #include "TrackPreset.h"
+#include "PluginState.h"
 #include "state/Ids.h"
 #include "plugins/moshfx/MoshLowPassPlugin.h"
 #include <tracktion_engine/tracktion_engine.h>
@@ -14,6 +15,33 @@ namespace te = tracktion::engine;
 
 namespace mosh::trackpreset
 {
+
+// A preset's numeric state uses set_plugin_state's keys and ranges (PluginState.h), so
+// what the rack can set and what a preset can hold cannot drift apart: every number or
+// integer key in the processor table must be a key set_plugin_state has for that type,
+// with the same range and grid.
+namespace detail
+{
+    constexpr bool numericStateMatchesPluginState()
+    {
+        for (const auto& processor : kProcessors)
+            for (int i = 0; i < processor.numState; ++i)
+            {
+                const auto& s = processor.state[i];
+                if (s.kind != StateSpec::Kind::number && s.kind != StateSpec::Kind::integer)
+                    continue;
+                if (pluginstate::minOf (processor.type, s.key) != s.min
+                    || pluginstate::maxOf (processor.type, s.key) != s.max)
+                    return false;
+                const int step = pluginstate::stepOf (processor.type, s.key);
+                if (s.kind == StateSpec::Kind::integer && (step > 1 ? step : 1) != s.step)
+                    return false;
+            }
+        return true;
+    }
+}
+static_assert (detail::numericStateMatchesPluginState(),
+               "TrackPreset.h numeric state must match PluginState.h kSpecs (key, range, step)");
 
 /** One stage as a complete PLUGIN ValueTree, written entirely with a NULL undo manager.
 
@@ -43,7 +71,14 @@ inline juce::ValueTree makeStageState (const TrackPreset& preset, int stageIndex
     v.setProperty (te::IDs::type, juce::String (stage.processor->type), nullptr);
     v.setProperty (te::IDs::enabled, ! stage.bypassed, nullptr);
     for (const auto& s : stage.state)
-        v.setProperty (juce::Identifier (s.spec->stateProp), s.value, nullptr);
+    {
+        // A number goes in as the float the plugin's CachedValue<float> holds, so the
+        // tree is the one the plugin itself would have written.
+        const auto value = s.spec->kind == StateSpec::Kind::number  ? juce::var ((double) (float) (double) s.value)
+                         : s.spec->kind == StateSpec::Kind::integer ? juce::var ((int) s.value)
+                                                                    : s.value;
+        v.setProperty (juce::Identifier (s.spec->stateProp), value, nullptr);
+    }
     for (const auto& p : stage.params)
         v.setProperty (juce::Identifier (p.spec->stateProp), p.native, nullptr);
 
@@ -73,13 +108,31 @@ inline bool nativeMatches (float actual, float wanted)
     return std::abs (actual - wanted) <= 1.0e-5f * juce::jmax (1.0f, std::abs (wanted));
 }
 
+/** What the live plugin holds for one piece of a stage's typed state.
+
+    A number or an integer is read through the plugin's own member (pluginstate::read:
+    the CachedValue the DSP reads, so a setting still at its default, whose property is
+    absent from the tree, reads as that default, and a filter slope reads as the slope
+    the filter runs at). A string or a boolean is the tree property, as before. */
+inline juce::var liveStateValue (te::Plugin& plugin, const Stage& stage, const StateSpec& spec)
+{
+    if (spec.kind == StateSpec::Kind::number || spec.kind == StateSpec::Kind::integer)
+        if (auto* ps = pluginstate::find (stage.processor->type, spec.key))
+            if (const auto v = pluginstate::read (plugin, *ps); ! v.isVoid())
+                return v;
+    return plugin.state.getProperty (juce::Identifier (spec.stateProp));
+}
+
 /** Does the LIVE plugin hold exactly what `stage` says? Reads the parameters the DSP
     reads (getCurrentValue), not the request and not the tree. Empty string == yes.
 
-    Also: a setting Mosh's own plugin adds outside the preset table must hold Tracktion's
-    value. A preset file cannot name a filter slope, so a preset's low/high-pass is
-    12 dB/oct (makeStageState never writes "moshFilterSlope"); one the user steepened is
-    not the preset any more, and re-applying the preset replaces it at 12. */
+    Numeric state is compared the way it is held: a number as a float within
+    nativeMatches' tolerance, an integer exactly.
+
+    The filter slope: a schema-2 stage states it and it is compared like any other
+    integer. A schema-1 stage cannot name one, so its low/high-pass is 12 dB/oct
+    (makeStageState writes no "moshFilterSlope" for it); one the user steepened is not
+    the preset any more, and re-applying the preset replaces it at 12. */
 inline juce::String stageMismatch (te::Plugin& plugin, const Stage& stage)
 {
     if (plugin.getPluginType() != stage.processor->type)
@@ -102,15 +155,24 @@ inline juce::String stageMismatch (te::Plugin& plugin, const Stage& stage)
 
     for (const auto& s : stage.state)
     {
-        const auto actual = plugin.state.getProperty (juce::Identifier (s.spec->stateProp));
-        const bool same = s.spec->kind == StateSpec::Kind::boolean
-                              ? ((bool) actual == (bool) s.value)
-                              : (actual.toString() == s.value.toString());
+        const auto actual = liveStateValue (plugin, stage, *s.spec);
+        bool same = false;
+        switch (s.spec->kind)
+        {
+            case StateSpec::Kind::boolean: same = (bool) actual == (bool) s.value; break;
+            case StateSpec::Kind::string:  same = actual.toString() == s.value.toString(); break;
+            case StateSpec::Kind::integer: same = ! actual.isVoid() && (int) actual == (int) s.value; break;
+            case StateSpec::Kind::number:
+                same = ! actual.isVoid() && nativeMatches ((float) (double) actual, (float) (double) s.value);
+                break;
+        }
         if (! same)
-            return juce::String (s.spec->key) + " is '" + actual.toString() + "'";
+            return juce::String (s.spec->key) + " is '" + actual.toString() + "'"
+                 + (s.spec->kind == StateSpec::Kind::number || s.spec->kind == StateSpec::Kind::integer
+                        ? " (wanted " + s.value.toString() + ")" : juce::String());
     }
 
-    if (auto* filter = dynamic_cast<MoshLowPassPlugin*> (&plugin))
+    if (auto* filter = dynamic_cast<MoshLowPassPlugin*> (&plugin); filter != nullptr && stage.findState ("slope") == nullptr)
         if (filter->getSlope() != moshfx::filterdesign::kDefaultSlope)
             return "slope is " + juce::String (filter->getSlope()) + " dB/oct (the preset's filter is "
                  + juce::String (moshfx::filterdesign::kDefaultSlope) + " dB/oct)";
@@ -119,8 +181,8 @@ inline juce::String stageMismatch (te::Plugin& plugin, const Stage& stage)
 
 /** The readback a result reports for one stage: every value taken from the live plugin
     and converted to the preset's unit, alongside the engine's own display string. A
-    low/high-pass stage also reports the slope it runs at (`state.slope`, dB/oct), which
-    a preset cannot set but stageMismatch requires to be 12. */
+    low/high-pass stage always reports the slope it runs at (`state.slope`, dB/oct): a
+    schema-2 preset states it, and a schema-1 preset cannot but stageMismatch requires 12. */
 inline juce::var stageReadback (te::Plugin& plugin, const Stage& stage, int listIndex)
 {
     auto* o = new juce::DynamicObject();
@@ -131,9 +193,14 @@ inline juce::var stageReadback (te::Plugin& plugin, const Stage& stage, int list
     auto* state = new juce::DynamicObject();
     for (const auto& s : stage.state)
     {
-        const auto actual = plugin.state.getProperty (juce::Identifier (s.spec->stateProp));
-        state->setProperty (s.spec->key, s.spec->kind == StateSpec::Kind::boolean ? juce::var ((bool) actual)
-                                                                                 : juce::var (actual.toString()));
+        const auto actual = liveStateValue (plugin, stage, *s.spec);
+        switch (s.spec->kind)
+        {
+            case StateSpec::Kind::boolean: state->setProperty (s.spec->key, (bool) actual); break;
+            case StateSpec::Kind::string:  state->setProperty (s.spec->key, actual.toString()); break;
+            case StateSpec::Kind::integer: state->setProperty (s.spec->key, (int) actual); break;
+            case StateSpec::Kind::number:  state->setProperty (s.spec->key, (double) actual); break;
+        }
     }
     if (auto* filter = dynamic_cast<MoshLowPassPlugin*> (&plugin))
         state->setProperty ("slope", filter->getSlope());

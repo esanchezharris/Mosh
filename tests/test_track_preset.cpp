@@ -180,10 +180,18 @@ TEST_CASE ("schema 1 is strict: every malformed or unsupported document is rejec
     }
     SECTION ("a newer schema is refused rather than half-read")
     {
-        auto d = validDoc(); obj (d).setProperty ("schema", 2);
-        const auto r = parseTrackPreset (d);
+        // Re-specified 2026-12: this build reads schema 2 (TrackPreset.h, "TWO SCHEMAS"),
+        // so the first schema it must refuse is 3. Schema 0 is refused too.
+        auto d = validDoc(); obj (d).setProperty ("schema", 3);
+        auto r = parseTrackPreset (d);
         CHECK_FALSE (r.ok);
         CHECK (r.error.contains ("schema"));
+        d = validDoc(); obj (d).setProperty ("schema", 0);
+        r = parseTrackPreset (d);
+        CHECK_FALSE (r.ok);
+        CHECK (r.error.contains ("schema"));
+        d = validDoc(); obj (d).setProperty ("schema", 2.5);
+        CHECK_FALSE (parseTrackPreset (d).ok);
 
         // 2^32 + 1 truncates to 1 as a 32-bit int; it must not pass as schema 1.
         CHECK_FALSE (parseTrackPresetText (juce::JSON::toString (validDoc())
@@ -515,4 +523,432 @@ TEST_CASE ("the bundled Mosh Tuned Lead v0 preset is AutoTune ahead of the Clean
 
     CHECK (tuned.preset.provenance["origin"].toString() == "original");
     CHECK (tuned.preset.validation["listening"].toString() == "not-run");
+}
+
+// ── schema 2 (2026-12): the rest of the native effects, numeric state, a stated slope ──
+namespace
+{
+    // One stage of every processor a schema-2 file may name, each value legal.
+    const char* const kSchema2Stages[] = {
+        R"json({ "processor": "lowpass", "state": { "mode": "lowpass", "slope": 24 }, "bypassed": false,
+                 "params": { "frequency": { "value": 9000, "unit": "Hz" } } })json",
+        R"json({ "processor": "compressor", "state": { "sidechainTrigger": false }, "bypassed": false,
+                 "params": {
+                   "threshold":   { "value": -18, "unit": "dB" }, "ratio":      { "value": 3,   "unit": ":1" },
+                   "attack":      { "value": 10,  "unit": "ms" }, "release":    { "value": 120, "unit": "ms" },
+                   "output gain": { "value": 2,   "unit": "dB" }, "input gain": { "value": 0,   "unit": "dB" } } })json",
+        R"json({ "processor": "moshAutoTune", "state": {}, "bypassed": false,
+                 "params": {
+                   "root":   { "value": 9,   "unit": "semitones above C" }, "scale":  { "value": 2,  "unit": "scale index" },
+                   "retune": { "value": 20,  "unit": "ms" },                "amount": { "value": 80, "unit": "%" },
+                   "range":  { "value": 100, "unit": "cents" },             "mix":    { "value": 100, "unit": "%" },
+                   "output": { "value": 0,   "unit": "dB" },                "glide":  { "value": 25, "unit": "%" },
+                   "lookahead": { "value": 0, "unit": "ms" } } })json",
+        R"json({ "processor": "4bandEq", "state": { "phaseInvert": true }, "bypassed": false,
+                 "params": {
+                   "Low-pass freq":  { "value": 120,   "unit": "Hz" }, "Low-pass gain":  { "value": -3,  "unit": "dB" }, "Low-pass Q":  { "value": 0.7, "unit": "Q" },
+                   "Mid freq 1":     { "value": 400,   "unit": "Hz" }, "Mid gain 1":     { "value": -2,  "unit": "dB" }, "Mid Q 1":     { "value": 1.2, "unit": "Q" },
+                   "Mid freq 2":     { "value": 3500,  "unit": "Hz" }, "Mid gain 2":     { "value": 2.5, "unit": "dB" }, "Mid Q 2":     { "value": 0.9, "unit": "Q" },
+                   "High-pass freq": { "value": 12000, "unit": "Hz" }, "High-pass gain": { "value": 4,   "unit": "dB" }, "High-pass Q": { "value": 0.5, "unit": "Q" } } })json",
+        R"json({ "processor": "reverb", "state": {}, "bypassed": true,
+                 "params": {
+                   "room size": { "value": 45, "unit": "%" }, "damping":   { "value": 60, "unit": "%" },
+                   "wet level": { "value": 20, "unit": "%" }, "dry level": { "value": 50, "unit": "%" },
+                   "width":     { "value": 90, "unit": "%" }, "mode":      { "value": 0,  "unit": "0-1" } } })json",
+        R"json({ "processor": "delay", "state": { "lengthMs": 375 }, "bypassed": false,
+                 "params": { "feedback": { "value": -12, "unit": "dB" }, "mix proportion": { "value": 25, "unit": "%" } } })json",
+        R"json({ "processor": "chorus", "state": { "depthMs": 2.5, "speedHz": 0.8, "width": 0.6, "mix": 0.35 },
+                 "bypassed": false, "params": {} })json",
+        R"json({ "processor": "phaser", "state": { "depth": 4.5, "rate": 0.3, "feedback": -0.5 },
+                 "bypassed": false, "params": {} })json",
+        R"json({ "processor": "pitchShifter", "state": {}, "bypassed": false,
+                 "params": { "semitones up": { "value": -5, "unit": "semitones" } } })json",
+        R"json({ "processor": "softclip", "state": {}, "bypassed": false,
+                 "params": { "drive": { "value": 9, "unit": "dB" }, "ceiling": { "value": -1, "unit": "dB" } } })json",
+        R"json({ "processor": "moshXFeedback", "state": {}, "bypassed": false,
+                 "params": {
+                   "sensitivity": { "value": 70, "unit": "%" },    "max cuts": { "value": 3, "unit": "cuts" },
+                   "max depth":   { "value": 12, "unit": "dB" },   "release":  { "value": 800, "unit": "ms" },
+                   "auto suppress": { "value": 1, "unit": "0-1" }, "mix":      { "value": 100, "unit": "%" },
+                   "output":      { "value": -2, "unit": "dB" } } })json",
+    };
+
+    juce::var schema2Doc (std::initializer_list<int> stageIndices)
+    {
+        auto d = juce::JSON::parse (R"json({
+          "kind": "mosh.track-chain", "schema": 2,
+          "id": "user.test-chain", "revision": 1, "name": "Test Chain 2",
+          "provenance": { "source": "user" }, "validation": { "listening": "not reviewed" },
+          "target": { "trackType": "audio" }, "stages": [] })json");
+        juce::Array<juce::var> stages;
+        for (int i : stageIndices)
+        {
+            auto s = juce::JSON::parse (kSchema2Stages[i]);
+            REQUIRE (s.getDynamicObject() != nullptr);
+            stages.add (s);
+        }
+        obj (d).setProperty ("stages", stages);
+        return d;
+    }
+
+    juce::var oneStage (int index)   { return schema2Doc ({ index }); }
+}
+
+TEST_CASE ("the fixture has one schema-2 stage for every processor in the table", "[track-preset][schema2]")
+{
+    // If a row is added to kProcessors without a stage here, the cases below would
+    // silently skip it.
+    REQUIRE (std::size (kSchema2Stages) == std::size (kProcessors));
+    for (size_t i = 0; i < std::size (kProcessors); ++i)
+        CHECK (juce::JSON::parse (kSchema2Stages[i])["processor"].toString() == kProcessors[i].type);
+    // The table must not carry OTT or Gate until their parameter sets have landed.
+    CHECK (findProcessor ("moshOTT") == nullptr);
+    CHECK (findProcessor ("moshGate") == nullptr);
+}
+
+TEST_CASE ("schema 2 accepts every native processor, alone, with its values resolved", "[track-preset][schema2]")
+{
+    for (int i = 0; i < (int) std::size (kSchema2Stages); ++i)
+    {
+        const auto r = parseTrackPreset (oneStage (i));
+        INFO (kProcessors[i].type << ": " << r.error);
+        REQUIRE (r.ok);
+        CHECK (r.preset.schema == 2);
+        REQUIRE (r.preset.stages.size() == 1);
+        const auto& st = r.preset.stages[0];
+        CHECK (st.processor == &kProcessors[i]);
+        CHECK ((int) st.params.size() == kProcessors[i].numParams);
+        CHECK ((int) st.state.size() == kProcessors[i].numState);
+    }
+
+    // Spot values, so "parses" also means "means what it says".
+    auto r = parseTrackPreset (oneStage (0));
+    REQUIRE (r.ok);
+    REQUIRE (r.preset.stages[0].findState ("slope") != nullptr);
+    CHECK (r.preset.stages[0].findState ("slope")->value.isInt());
+    CHECK ((int) r.preset.stages[0].findState ("slope")->value == 24);
+
+    r = parseTrackPreset (oneStage (4));   // reverb: percentages become fractions
+    REQUIRE (r.ok);
+    CHECK (r.preset.stages[0].bypassed);
+    CHECK (r.preset.stages[0].params[0].native == Approx (0.45f));
+    CHECK (r.preset.stages[0].params[2].native == Approx (0.20f));
+
+    r = parseTrackPreset (oneStage (5));   // delay: the length is an integer in ms
+    REQUIRE (r.ok);
+    CHECK (r.preset.stages[0].state[0].value.isInt());
+    CHECK ((int) r.preset.stages[0].state[0].value == 375);
+    CHECK (r.preset.stages[0].params[1].native == Approx (0.25f));
+
+    r = parseTrackPreset (oneStage (6));   // chorus: no parameters, four numbers
+    REQUIRE (r.ok);
+    CHECK (r.preset.stages[0].params.empty());
+    CHECK (r.preset.stages[0].state[3].value.isDouble());
+    CHECK ((double) r.preset.stages[0].state[3].value == 0.35);
+    CHECK (juce::String (r.preset.stages[0].state[3].spec->stateProp) == "mixProportion");
+
+    r = parseTrackPreset (oneStage (3));   // EQ: phase invert is typed state
+    REQUIRE (r.ok);
+    CHECK ((bool) r.preset.stages[0].state[0].value);
+}
+
+TEST_CASE ("schema 2 holds a full eight-stage chain", "[track-preset][schema2]")
+{
+    const auto r = parseTrackPreset (schema2Doc ({ 0, 3, 1, 9, 6, 7, 5, 4 }));
+    INFO (r.error);
+    REQUIRE (r.ok);
+    REQUIRE (r.preset.stages.size() == 8);
+    CHECK (juce::String (r.preset.stages[7].processor->type) == "reverb");
+    CHECK_FALSE (parseTrackPreset (schema2Doc ({ 0, 3, 1, 9, 6, 7, 5, 4, 8 })).ok);   // nine
+}
+
+TEST_CASE ("schema 2 REQUIRES the filter slope; schema 1 still cannot name one", "[track-preset][schema2]")
+{
+    // Missing under schema 2.
+    auto d = oneStage (0); obj (stage (d, 0)["state"]).removeProperty ("slope");
+    auto r = parseTrackPreset (d);
+    CHECK_FALSE (r.ok);
+    CHECK (r.error.contains ("slope"));
+
+    // A valid schema-1 document relabelled as schema 2 is refused for exactly that.
+    d = validDoc(); obj (d).setProperty ("schema", 2);
+    r = parseTrackPreset (d);
+    CHECK_FALSE (r.ok);
+    CHECK (r.error.contains ("slope"));
+
+    // Every slope on the grid is accepted and nothing else is; nothing is snapped.
+    for (int slope : { 6, 12, 18, 24, 30, 36, 42, 48 })
+    {
+        d = oneStage (0); obj (stage (d, 0)["state"]).setProperty ("slope", slope);
+        INFO (slope);
+        CHECK (parseTrackPreset (d).ok);
+    }
+    for (juce::var bad : { juce::var (0), juce::var (7), juce::var (25), juce::var (54), juce::var (12.5),
+                           juce::var ("24"), juce::var (true), juce::var (-6) })
+    {
+        d = oneStage (0); obj (stage (d, 0)["state"]).setProperty ("slope", bad);
+        r = parseTrackPreset (d);
+        INFO (bad.toString());
+        CHECK_FALSE (r.ok);
+        CHECK (r.error.contains ("slope"));
+    }
+    d = oneStage (0); obj (stage (d, 0)["state"]).setProperty ("slope", 24.0);   // a whole-number double is 24
+    CHECK (parseTrackPreset (d).ok);
+
+    // Schema 1: the key is unknown, and a parsed schema-1 filter stage has no slope.
+    d = validDoc(); obj (stage (d, 0)["state"]).setProperty ("slope", 12);
+    r = parseTrackPreset (d);
+    CHECK_FALSE (r.ok);
+    CHECK (r.error.contains ("slope"));
+    r = parseTrackPreset (validDoc());
+    REQUIRE (r.ok);
+    CHECK (r.preset.schema == 1);
+    CHECK (r.preset.stages[0].state.size() == 1);
+    CHECK (r.preset.stages[0].findState ("slope") == nullptr);
+}
+
+TEST_CASE ("schema 1 still refuses every schema-2 processor", "[track-preset][schema2]")
+{
+    for (int i = 0; i < (int) std::size (kProcessors); ++i)
+    {
+        if (kProcessors[i].sinceSchema <= 1)
+            continue;
+        auto d = oneStage (i); obj (d).setProperty ("schema", 1);
+        const auto r = parseTrackPreset (d);
+        INFO (kProcessors[i].type);
+        CHECK_FALSE (r.ok);
+        CHECK (r.error.contains ("unsupported processor"));
+        CHECK (findProcessor (kProcessors[i].type, 1) == nullptr);
+        CHECK (findProcessor (kProcessors[i].type, 2) == &kProcessors[i]);
+    }
+    CHECK (findProcessor ("compressor", 1) != nullptr);
+}
+
+TEST_CASE ("schema 2 numeric state is strict: a number in range, an integer on its grid", "[track-preset][schema2]")
+{
+    auto chorus = [] (const char* key, juce::var v)
+    {
+        auto d = oneStage (6); obj (stage (d, 0)["state"]).setProperty (key, v);
+        return parseTrackPreset (d);
+    };
+    CHECK (chorus ("depthMs", 0.1).ok);      // both ends are inside
+    CHECK (chorus ("depthMs", 20).ok);       // an integer literal is a number
+    CHECK (chorus ("depthMs", (double) 0.1f).ok);   // what a float 0.1 reads back as
+    auto r = chorus ("depthMs", 0.05);
+    CHECK_FALSE (r.ok);
+    CHECK (r.error.contains ("depthMs"));
+    CHECK_FALSE (chorus ("depthMs", 20.5).ok);
+    CHECK_FALSE (chorus ("mix", 1.01).ok);
+    CHECK_FALSE (chorus ("mix", -0.01).ok);
+    CHECK_FALSE (chorus ("mix", "0.5").ok);
+    CHECK_FALSE (chorus ("mix", true).ok);
+    CHECK_FALSE (chorus ("mix", std::numeric_limits<double>::quiet_NaN()).ok);
+    CHECK_FALSE (chorus ("mix", std::numeric_limits<double>::infinity()).ok);
+
+    auto d = oneStage (6); obj (stage (d, 0)["state"]).removeProperty ("width");
+    CHECK_FALSE (parseTrackPreset (d).ok);                       // every key is required
+    d = oneStage (6); obj (stage (d, 0)["state"]).setProperty ("mixProportion", 0.5);
+    CHECK_FALSE (parseTrackPreset (d).ok);                       // the property name is not the key
+    d = oneStage (6); obj (stage (d, 0)["params"]).setProperty ("depth", 1);
+    CHECK_FALSE (parseTrackPreset (d).ok);                       // a chorus has no parameters
+
+    auto phaser = [] (const char* key, juce::var v)
+    {
+        auto d2 = oneStage (7); obj (stage (d2, 0)["state"]).setProperty (key, v);
+        return parseTrackPreset (d2).ok;
+    };
+    CHECK (phaser ("feedback", -0.95));
+    CHECK (phaser ("feedback", (double) 0.95f));
+    CHECK_FALSE (phaser ("feedback", 0.96));
+    CHECK_FALSE (phaser ("rate", 0.04));
+    CHECK_FALSE (phaser ("depth", 8.1));
+
+    auto delay = [] (juce::var v)
+    {
+        auto d2 = oneStage (5); obj (stage (d2, 0)["state"]).setProperty ("lengthMs", v);
+        return parseTrackPreset (d2).ok;
+    };
+    CHECK (delay (1));
+    CHECK (delay (2000));
+    CHECK_FALSE (delay (0));
+    CHECK_FALSE (delay (2001));
+    CHECK_FALSE (delay (150.5));
+    CHECK_FALSE (delay ("150"));
+
+    // Parameters of the new rows keep the rule the old ones have: range, unit, all present.
+    d = oneStage (5); obj (stage (d, 0)["params"]["feedback"]).setProperty ("value", -31);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (8); obj (stage (d, 0)["params"]["semitones up"]).setProperty ("value", 24.5);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (9); obj (stage (d, 0)["params"]["ceiling"]).setProperty ("value", 0.5);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (4); obj (stage (d, 0)["params"]["wet level"]).setProperty ("unit", "dB");
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (3); obj (stage (d, 0)["params"]).removeProperty ("Mid Q 2");
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (3); obj (stage (d, 0)["state"]).setProperty ("phaseInvert", 1);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (10); obj (stage (d, 0)["params"]["max cuts"]).setProperty ("value", 5);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+}
+
+namespace
+{
+    // Two parsed presets say the same thing: same header, same stages, bit-equal values.
+    void requireSamePreset (const TrackPreset& a, const TrackPreset& b)
+    {
+        CHECK (a.schema == b.schema);
+        CHECK (a.id == b.id);
+        CHECK (a.revision == b.revision);
+        CHECK (a.name == b.name);
+        CHECK (a.targetTrackType == b.targetTrackType);
+        CHECK (juce::JSON::toString (a.provenance) == juce::JSON::toString (b.provenance));
+        CHECK (juce::JSON::toString (a.validation) == juce::JSON::toString (b.validation));
+        REQUIRE (a.stages.size() == b.stages.size());
+        for (size_t si = 0; si < a.stages.size(); ++si)
+        {
+            const auto& x = a.stages[si]; const auto& y = b.stages[si];
+            INFO ("stage " << si << " " << x.processor->type);
+            CHECK (x.processor == y.processor);
+            CHECK (x.bypassed == y.bypassed);
+            REQUIRE (x.params.size() == y.params.size());
+            for (size_t i = 0; i < x.params.size(); ++i)
+            {
+                INFO (x.params[i].spec->id);
+                CHECK (x.params[i].spec == y.params[i].spec);
+                CHECK (x.params[i].canonical == y.params[i].canonical);   // exact, not Approx
+                CHECK (x.params[i].native == y.params[i].native);
+            }
+            REQUIRE (x.state.size() == y.state.size());
+            for (size_t i = 0; i < x.state.size(); ++i)
+            {
+                INFO (x.state[i].spec->key);
+                CHECK (x.state[i].spec == y.state[i].spec);
+                CHECK (x.state[i].value.isDouble() == y.state[i].value.isDouble());
+                CHECK (x.state[i].value.isInt() == y.state[i].value.isInt());
+                CHECK (x.state[i].value.isBool() == y.state[i].value.isBool());
+                CHECK (x.state[i].value.equalsWithSameType (y.state[i].value));
+            }
+        }
+    }
+}
+
+TEST_CASE ("serialise then parse is the identity for every processor, as a document and as file text", "[track-preset][schema2][serialize]")
+{
+    for (int i = 0; i < (int) std::size (kSchema2Stages); ++i)
+    {
+        const auto first = parseTrackPreset (oneStage (i));
+        INFO (kProcessors[i].type << ": " << first.error);
+        REQUIRE (first.ok);
+
+        const auto again = parseTrackPreset (serializeTrackPreset (first.preset));
+        INFO (again.error);
+        REQUIRE (again.ok);
+        requireSamePreset (first.preset, again.preset);
+
+        const auto fromText = parseTrackPresetText (trackPresetToText (first.preset));
+        INFO (fromText.error);
+        REQUIRE (fromText.ok);
+        requireSamePreset (first.preset, fromText.preset);
+    }
+
+    // A schema-1 preset serialises as schema 1 (no slope appears from nowhere).
+    const auto one = parseTrackPreset (validDoc());
+    REQUIRE (one.ok);
+    const auto doc = serializeTrackPreset (one.preset);
+    CHECK ((int) doc["schema"] == 1);
+    CHECK_FALSE (doc["stages"][0]["state"].hasProperty ("slope"));
+    const auto oneAgain = parseTrackPreset (doc);
+    REQUIRE (oneAgain.ok);
+    requireSamePreset (one.preset, oneAgain.preset);
+}
+
+TEST_CASE ("file text keeps awkward values exactly: what a float parameter reads back as survives the file", "[track-preset][schema2][serialize]")
+{
+    // The values a save captures are floats widened to double (0.1f is 0.100000001490116...),
+    // and a dB or ratio conversion of one (20*log10 of a float). 15 decimal places would
+    // not bring every one of these back bit-equal.
+    auto parsed = parseTrackPreset (schema2Doc ({ 1, 6, 9 }));
+    REQUIRE (parsed.ok);
+    auto preset = parsed.preset;
+    const float gain = 0.0316228f;
+    preset.stages[0].params[0].canonical = 20.0 * std::log10 ((double) gain);      // threshold, dB
+    preset.stages[0].params[1].canonical = 1.0 / (double) 0.3f;                    // ratio
+    preset.stages[0].params[2].canonical = (double) 12.3456789f;                   // attack, ms
+    preset.stages[1].state[0].value = (double) 0.1f;                               // chorus depth
+    preset.stages[1].state[3].value = (double) (1.0f / 3.0f);                      // chorus mix
+    preset.stages[2].params[1].canonical = (double) -0.7f;                         // ceiling, dB
+
+    const auto text = trackPresetToText (preset);
+    const auto back = parseTrackPresetText (text);
+    INFO (back.error);
+    INFO (text);
+    REQUIRE (back.ok);
+    CHECK (back.preset.stages[0].params[0].canonical == preset.stages[0].params[0].canonical);
+    CHECK (back.preset.stages[0].params[1].canonical == preset.stages[0].params[1].canonical);
+    CHECK (back.preset.stages[0].params[2].canonical == preset.stages[0].params[2].canonical);
+    CHECK ((double) back.preset.stages[1].state[0].value == (double) 0.1f);
+    CHECK ((double) back.preset.stages[1].state[3].value == (double) (1.0f / 3.0f));
+    CHECK (back.preset.stages[2].params[1].canonical == (double) -0.7f);
+    // And the value the engine would hold is the float the save read.
+    CHECK (back.preset.stages[0].params[0].native == Approx (gain).epsilon (1.0e-6));
+    CHECK (back.preset.stages[0].params[1].native == Approx (0.3f).epsilon (1.0e-6));
+
+    // The document's key order is the bundled files' order.
+    const auto doc = serializeTrackPreset (preset);
+    juce::StringArray keys;
+    for (auto& p : doc.getDynamicObject()->getProperties()) keys.add (p.name.toString());
+    CHECK (keys.joinIntoString (",") == "kind,schema,id,revision,name,provenance,validation,target,stages");
+}
+
+TEST_CASE ("slugForName: lowercase a-z 0-9, runs of anything else become one dash", "[track-preset][schema2][slug]")
+{
+    CHECK (slugForName ("My Vox") == "my-vox");
+    CHECK (slugForName ("  My   Vox!  ") == "my-vox");
+    CHECK (slugForName ("My Vox!") == slugForName ("my vox"));       // these two collide, by design
+    CHECK (slugForName ("Lead #2 (bright)") == "lead-2-bright");
+    CHECK (slugForName ("--a--b--") == "a-b");
+    CHECK (slugForName ("ABC123") == "abc123");
+    CHECK (slugForName ("../../etc/passwd") == "etc-passwd");
+    CHECK (slugForName (juce::String::fromUTF8 ("Se\xc3\xb1orita")) == "se-orita");
+    CHECK (slugForName ("") == "");
+    CHECK (slugForName ("   ") == "");
+
+    // At most 59 characters, never ending on a dash, so "user." + slug is a legal id.
+    const auto longSlug = slugForName (juce::String::repeatedString ("abcdefghi ", 10));
+    CHECK (longSlug.length() == 59);
+    CHECK_FALSE (longSlug.endsWithChar ('-'));
+    CHECK (slugForName (juce::String::repeatedString ("a", 58) + " bcd") == juce::String::repeatedString ("a", 58));
+    CHECK (slugForName (juce::String::repeatedString ("x", 64)).length() == 59);
+
+    // Every slug is made only of id characters.
+    for (auto name : { "My Vox", "a_b.c", "Tab\tNew\nLine", "100%", "preset-deadbeef" })
+        for (auto c : slugForName (name))
+            CHECK (((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'));
+}
+
+TEST_CASE ("slugForName: a name with nothing to keep gets a stable hash slug", "[track-preset][schema2][slug]")
+{
+    const auto bangs = slugForName ("!!!");
+    CHECK (bangs.startsWith ("preset-"));
+    CHECK (bangs.length() == 15);
+    CHECK (bangs == slugForName ("  !!!  "));      // trimmed first, so the same name
+    CHECK (bangs != slugForName ("???"));
+    // FNV-1a 32 of the UTF-8 bytes, pinned so the mock can compute the same file name.
+    CHECK (slugForName ("!!!") == "preset-2d53a722");
+    CHECK (slugForName ("a") == "a");               // not hashed when anything is kept
+    const auto kana = slugForName (juce::String::fromUTF8 ("\xe3\x83\x9c\xe3\x83\xbc\xe3\x82\xab\xe3\x83\xab"));
+    CHECK (kana.startsWith ("preset-"));
+    CHECK (kana.length() == 15);
+    CHECK (kana != bangs);
+    for (auto c : kana.substring (7))
+        CHECK (((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9')));
+
+    // A parsed preset accepts "user." + any slug as its id.
+    for (auto name : { "My Vox", "!!!", "Lead #2 (bright)" })
+    {
+        auto d = oneStage (0);
+        obj (d).setProperty ("id", "user." + slugForName (name));
+        CHECK (parseTrackPreset (d).ok);
+    }
 }
