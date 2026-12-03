@@ -459,10 +459,10 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
     // ── PRESET-SAVE ──────────────────────────────────────────────────────────────────
     section ("PRESET-SAVE: a saved chain re-applies exactly (schema 2, every native processor)");
     {
-        // Two chains cover the table's eleven rows (a preset holds eight stages).
+        // Two chains cover the table's twelve rows (a preset holds eight stages).
         const std::vector<std::vector<const char*>> chains {
             { "highpass", "compressor", "moshAutoTune", "4bandEq", "reverb", "delay", "chorus", "phaser" },
-            { "lowpass", "pitchShifter", "softclip", "moshXFeedback" },
+            { "lowpass", "pitchShifter", "softclip", "moshXFeedback", "moshGate" },
         };
         juce::StringArray covered;
         int chainNumber = 0;

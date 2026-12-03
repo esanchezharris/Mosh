@@ -71,6 +71,7 @@ namespace
             || dynamic_cast<MoshOTTPlugin*> (&plugin) != nullptr
             || dynamic_cast<MoshSoftClipPlugin*> (&plugin) != nullptr
             || dynamic_cast<MoshXFeedbackPlugin*> (&plugin) != nullptr
+            || dynamic_cast<MoshGatePlugin*> (&plugin) != nullptr
             || dynamic_cast<MoshAutoTunePlugin*> (&plugin) != nullptr)
             return parameter.getValueRange();
 

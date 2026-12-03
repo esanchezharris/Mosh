@@ -430,13 +430,16 @@ export type MoshFxCut = {
 };
 
 export type MoshFxReadout = {
-  kind: "autotune" | "ott" | "feedback" | "softclip";
+  kind: "autotune" | "ott" | "feedback" | "softclip" | "gate";
   inputHz?: number;
   targetHz?: number;
   correctionCents?: number;
   confidence?: number;
   amount?: number;
   timeMs?: number;
+  /** Mosh Gate ("gate"): its threshold (dBFS) and the gain of the closed gate (dB). */
+  thresholdDb?: number;
+  rangeDb?: number;
   candidates?: MoshFxCut[];
   activeCuts?: MoshFxCut[];
 };
@@ -532,6 +535,10 @@ export type DynamicsMeter = PluginMeterBase & { grDb: number; inDb: number; outD
  *  change (dB; positive lifts, negative cuts; the band's static trim is NOT included), and
  *  whether the output clamp engaged. */
 export type OttMeter = PluginMeterBase & { bands: { levelDb: number; gainDb: number }[]; clipped: boolean };
+/** Mosh Gate: the input's sample peak since the previous frame (dBFS, the louder channel,
+ *  floored at -100), the gate's gain (dB, 0 when fully open, down to its Range) and whether
+ *  it is open, both where the last block ended. */
+export type GateMeter = PluginMeterBase & { levelDb: number; gainDb: number; open: boolean };
 /** Mosh X-FDBK: ring candidates and the notches it is cutting right now. */
 export type FeedbackMeter = PluginMeterBase & {
   candidates: { hz: number; score: number }[];
@@ -545,7 +552,7 @@ export type FourOscMeter = PluginMeterBase & { outDb: number; held: number[]; st
  *  note; the panel's own auditions included), the signal the sampler ADDED (out − in) as a
  *  peak in dBFS, and the keys held down. */
 export type SamplerMeter = PluginMeterBase & { outDb: number; held: number[]; hits: { note: number; vel: number }[] };
-export type PluginMeterReading = DynamicsMeter | OttMeter | FeedbackMeter | FourOscMeter | SamplerMeter;
+export type PluginMeterReading = DynamicsMeter | OttMeter | GateMeter | FeedbackMeter | FourOscMeter | SamplerMeter;
 
 export type AvailablePlugin = {
   id: string;

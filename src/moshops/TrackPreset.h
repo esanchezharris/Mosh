@@ -221,8 +221,17 @@ inline constexpr ParamSpec kXFeedbackParams[] = {
     { "output",        "moshXFeedbackOutput",       "dB",   Encoding::identity,          -18.0f,    6.0f },
 };
 
+// MoshGatePlugin.cpp, in the plugin's own parameter order. Zero latency.
+inline constexpr ParamSpec kGateParams[] = {
+    { "threshold", "moshGateThreshold", "dB", Encoding::identity, -80.0f,    0.0f },
+    { "attack",    "moshGateAttack",    "ms", Encoding::identity,   0.1f,  100.0f },
+    { "hold",      "moshGateHold",      "ms", Encoding::identity,   0.0f, 1000.0f },
+    { "release",   "moshGateRelease",   "ms", Encoding::identity,   5.0f, 2000.0f },
+    { "range",     "moshGateRange",     "dB", Encoding::identity, -80.0f,    0.0f },
+};
+
 // Not here yet, on purpose: moshOTT (its parameter set is about to change; a row pinned
-// now would stop parsing the day it does) and moshGate (not built yet).
+// now would stop parsing the day it does).
 inline constexpr ProcessorSpec kProcessors[] = {
     { "lowpass",       kLowPassParams,     1, kLowPassState,    2, 1 },
     { "compressor",    kCompressorParams,  6, kCompressorState, 1, 1 },
@@ -235,6 +244,7 @@ inline constexpr ProcessorSpec kProcessors[] = {
     { "pitchShifter",  kPitchShiftParams,  1, nullptr,          0, 2 },
     { "softclip",      kSoftClipParams,    2, nullptr,          0, 2 },
     { "moshXFeedback", kXFeedbackParams,   7, nullptr,          0, 2 },
+    { "moshGate",      kGateParams,        5, nullptr,          0, 2 },
 };
 
 /** The processor row for `type` as a file of `schema` may name it: a row newer than the

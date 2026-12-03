@@ -54,6 +54,62 @@ private:
     float highEnv = 0.0f;
 };
 
+// Mosh Gate: a noise gate for a vocal or a drum mic. Zero latency: no lookahead, so the
+// very start of a sound passes through the Attack ramp rather than ahead of it.
+//
+//   Detector  the sample peak |x|, the largest over the channels (stereo-linked: one gain
+//             for every channel, so the image never shifts).
+//   Opens     when the detector reaches Threshold.
+//   Closes    once the detector has stayed under Threshold - kGateHysteresisDb for
+//             kGateDetectorWindowMs + Hold. The fixed window is what stops the gate
+//             reading a waveform's own zero crossings as silence (it covers a half cycle
+//             down to 25 Hz), so with Hold at 0 the gate still waits that long.
+//   Gain      moves in a straight line in dB between 0 dB (open) and Range (closed):
+//             Attack is the time to open all the way from Range, Release the time to
+//             close all the way to it. A gate that is fully open multiplies by exactly 1.
+struct GateSettings
+{
+    float thresholdDb = -45.0f;   // -80..0 dBFS
+    float attackMs = 1.0f;        // 0.1..100
+    float holdMs = 80.0f;         // 0..1000
+    float releaseMs = 150.0f;     // 5..2000
+    float rangeDb = -80.0f;       // -80..0: the gain of a closed gate (0 = the gate does nothing)
+};
+
+inline constexpr float kGateHysteresisDb = 3.0f;
+inline constexpr float kGateDetectorWindowMs = 20.0f;
+
+class GateCore
+{
+public:
+    static constexpr int kMaxChannels = 8;
+
+    void prepare (double newSampleRate);
+    /** Closed, at the floor of whatever Range the next block brings. */
+    void reset();
+    /** In place, every channel with the same gain. Channels past kMaxChannels are left
+        untouched. No allocation, no locks; the result does not depend on the block size. */
+    void processBlock (float* const* channels, int numChannels, int numSamples, const GateSettings& settings);
+
+    // What the last processBlock did, for the live meter.
+    struct BlockMeter
+    {
+        float peak = 0.0f;      // the largest detector value in the block (linear)
+        float gainDb = 0.0f;    // the gain where the block ended (<= 0)
+        bool open = false;      // the gate's state where the block ended
+    };
+    const BlockMeter& lastBlockMeter() const noexcept { return meter; }
+
+private:
+    BlockMeter meter;
+    double sampleRate = 48000.0;
+    bool open = false;
+    bool primed = false;        // false until the first block sets the gain to its floor
+    float gainDb = 0.0f;
+    float gainLin = 1.0f;
+    int sinceAbove = 0;         // samples since the detector was last at or over the close level
+};
+
 struct FeedbackCandidate
 {
     double frequencyHz = 0.0;

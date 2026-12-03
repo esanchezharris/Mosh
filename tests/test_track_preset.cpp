@@ -571,6 +571,11 @@ namespace
                    "max depth":   { "value": 12, "unit": "dB" },   "release":  { "value": 800, "unit": "ms" },
                    "auto suppress": { "value": 1, "unit": "0-1" }, "mix":      { "value": 100, "unit": "%" },
                    "output":      { "value": -2, "unit": "dB" } } })json",
+        R"json({ "processor": "moshGate", "state": {}, "bypassed": false,
+                 "params": {
+                   "threshold": { "value": -38, "unit": "dB" },  "attack":  { "value": 2.5, "unit": "ms" },
+                   "hold":      { "value": 120, "unit": "ms" },  "release": { "value": 300, "unit": "ms" },
+                   "range":     { "value": -24, "unit": "dB" } } })json",
     };
 
     juce::var schema2Doc (std::initializer_list<int> stageIndices)
@@ -601,9 +606,12 @@ TEST_CASE ("the fixture has one schema-2 stage for every processor in the table"
     REQUIRE (std::size (kSchema2Stages) == std::size (kProcessors));
     for (size_t i = 0; i < std::size (kProcessors); ++i)
         CHECK (juce::JSON::parse (kSchema2Stages[i])["processor"].toString() == kProcessors[i].type);
-    // The table must not carry OTT or Gate until their parameter sets have landed.
+    // The table must not carry OTT until its new parameter set has landed.
     CHECK (findProcessor ("moshOTT") == nullptr);
-    CHECK (findProcessor ("moshGate") == nullptr);
+    // The Gate joined with its five parameters, schema 2 only.
+    REQUIRE (findProcessor ("moshGate") != nullptr);
+    CHECK (findProcessor ("moshGate")->numParams == 5);
+    CHECK (findProcessor ("moshGate", 1) == nullptr);
 }
 
 TEST_CASE ("schema 2 accepts every native processor, alone, with its values resolved", "[track-preset][schema2]")
@@ -789,6 +797,19 @@ TEST_CASE ("schema 2 numeric state is strict: a number in range, an integer on i
     d = oneStage (3); obj (stage (d, 0)["state"]).setProperty ("phaseInvert", 1);
     CHECK_FALSE (parseTrackPreset (d).ok);
     d = oneStage (10); obj (stage (d, 0)["params"]["max cuts"]).setProperty ("value", 5);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+
+    // The Gate: its five, in range, and nothing a later version might add.
+    REQUIRE (parseTrackPreset (oneStage (11)).ok);
+    d = oneStage (11); obj (stage (d, 0)["params"]["threshold"]).setProperty ("value", 0.5);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (11); obj (stage (d, 0)["params"]["range"]).setProperty ("value", -81);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (11); obj (stage (d, 0)["params"]["attack"]).setProperty ("value", 0.05);
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (11); obj (stage (d, 0)["params"]).removeProperty ("hold");
+    CHECK_FALSE (parseTrackPreset (d).ok);
+    d = oneStage (11); obj (stage (d, 0)["params"]).setProperty ("hysteresis", juce::JSON::parse (R"({ "value": 3, "unit": "dB" })"));
     CHECK_FALSE (parseTrackPreset (d).ok);
 }
 

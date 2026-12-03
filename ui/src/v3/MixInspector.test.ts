@@ -457,7 +457,7 @@ describe("v3 Mix inspector", () => {
       // The flag is the rule (decision 10): these are the panels that use set_plugin_state,
       // the plugin-meter / tuner rail, or the sampler's track commands today.
       const marked = Object.entries(PANELS).filter(([, d]) => d?.needsTrack).map(([type]) => type).sort();
-      expect(marked).toEqual(["4osc", "chorus", "compressor", "delay", "highpass", "lowpass", "moshAutoTune", "moshOTT",
+      expect(marked).toEqual(["4osc", "chorus", "compressor", "delay", "highpass", "lowpass", "moshAutoTune", "moshGate", "moshOTT",
         "moshXFeedback", "phaser", "sampler", "softclip"].sort());
     });
   });

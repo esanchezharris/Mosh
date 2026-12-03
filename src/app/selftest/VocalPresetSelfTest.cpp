@@ -318,8 +318,8 @@ const char* const kProbePresetJson = R"json({
 
 /** The processors that promise zero latency (live monitoring through them adds none).
     Named, not derived: AutoTune and the pitch shifter report latency, and the rest of
-    the table makes no promise this guard should hold them to. OTT and the Gate are
-    listed ahead of their rows so the promise is asserted the day they join the table. */
+    the table makes no promise this guard should hold them to. The Gate's row is in the
+    table; OTT is listed ahead of its row so the promise is asserted the day it joins. */
 bool isZeroLatencyProcessor (const String& type)
 {
     for (auto* t : { "lowpass", "compressor", "softclip", "moshOTT", "moshGate" })
@@ -579,9 +579,11 @@ void runVocalPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSel
         }
         check (rowsProbed == (int) std::size (kProcessors),
                "every one of the table's " + String ((int) std::size (kProcessors)) + " processors was probed (" + String (rowsProbed) + ")");
-        // Held out until their parameter sets have landed (a row pinned early would stop
+        // Held out until its parameter set has landed (a row pinned early would stop
         // parsing saved presets the day the plugin changes).
         check (findProcessor ("moshOTT") == nullptr, "moshOTT is not in the preset table yet");
+        check (findProcessor ("moshGate") != nullptr && findProcessor ("moshGate")->numParams == 5 && findProcessor ("moshGate", 1) == nullptr,
+               "moshGate is in the table with its five parameters, for schema 2 only");
 
         // The filter slope: a schema-2 stage states it and the filter runs at it; a
         // schema-1 stage cannot, and a filter that is not at 12 dB/oct is not that preset.

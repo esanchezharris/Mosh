@@ -3,6 +3,7 @@
 #include "selftest/RecordingTargetSelfTest.h"
 #include "selftest/StartFlowSelfTest.h"
 #include "selftest/UserPresetSelfTest.h"
+#include "selftest/MoshGateSelfTest.h"
 #include "selftest/TunedLeadPresetSelfTest.h"
 #include "selftest/VocalPresetSelfTest.h"
 #include "plugins/hosting/SidechainBuses.h"
@@ -3725,8 +3726,8 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         auto lb = cmd (ops, "list_builtins");
         check (ok (lb), "list_builtins ok");
         const int nB = lb["data"].getProperty ("plugins", var()).size();
-        check (nB >= 15, "built-in palette has the full catalog plus Mosh FX");
-        bool sawComp = false, sawSynth = false, sawAutoTune = false, sawOTT = false, sawXFeedback = false;
+        check (nB >= 16, "built-in palette has the full catalog plus Mosh FX and the Gate (" + String (nB) + ")");
+        bool sawComp = false, sawSynth = false, sawAutoTune = false, sawOTT = false, sawXFeedback = false, sawGate = false;
         if (auto* arr = lb["data"].getProperty ("plugins", var()).getArray())
             for (auto& p : *arr)
             {
@@ -3736,12 +3737,15 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 if (p.getProperty ("type", var()).toString() == "moshAutoTune") sawAutoTune = true;
                 if (p.getProperty ("type", var()).toString() == "moshOTT") sawOTT = true;
                 if (p.getProperty ("type", var()).toString() == "moshXFeedback") sawXFeedback = true;
+                if (p.getProperty ("type", var()).toString() == "moshGate"
+                    && p.getProperty ("name", var()).toString() == "Mosh Gate") sawGate = true;
             }
         check (sawComp, "catalog includes compressor (effect)");
         check (sawSynth, "catalog includes 4osc (instrument)");
         check (sawAutoTune, "catalog includes Mosh AutoTune");
         check (sawOTT, "catalog includes Mosh OTT");
         check (sawXFeedback, "catalog includes Mosh X-FDBK");
+        check (sawGate, "catalog includes Mosh Gate");
 
         auto bt = cmd (ops, "create_track", args1 ("name", "Built-ins"))["data"].getProperty ("trackId", var()).toString();
 
@@ -19989,6 +19993,14 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // left open and then opens template projects of its own; every section after it opens
     // its own project.
     runUserPresetSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Mosh Gate: catalog, insert/undo, the snapshot's five parameters, zero latency,
+    // save/reload, the live meter, and an offline render (closed, open, floor). Opens its
+    // own project, so it sits here with the other project-opening sections.
+    runMoshGateSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });

@@ -16,6 +16,7 @@
 
 import { scalePitchClasses } from "./ui/tuner";
 import { ottGainDb } from "./v3/panels/ott";
+import { gateNextOpen } from "./v3/panels/gate";
 import { xfMaxCuts, xfThreshold } from "./v3/panels/xfeedback";
 import type { OutputRoute, AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
 import type { MicrophonePermissionResult, MicrophonePermissionStatus, RemoteResult, RemoteStatus } from "./bridge";
@@ -1180,13 +1181,15 @@ const pendingAuditions = new Map<string, Map<number, number>>();     // per samp
 const synthTail = new Map<string, MeterRing>();                     // per 4OSC: the release after its last key
 let idleMeterTimer: ReturnType<typeof setInterval> | null = null;
 const meterKeyOf = (trackId: string, pl: Plugin): string => pl.itemId ?? `${trackId}:${pl.index}`;
+/** Each mock Mosh Gate's open/closed state between meter frames (its 3 dB hysteresis needs it). */
+const mockGateOpen = new Map<string, boolean>();
 function nextMeterSeq(key: string): number {
   const n = (meterSeq.get(key) ?? 0) + 1;
   meterSeq.set(key, n);
   return n;
 }
 function resetMockMeters(): void {
-  meterSeq.clear(); samplerRing.clear(); pendingAuditions.clear(); synthTail.clear();
+  meterSeq.clear(); samplerRing.clear(); pendingAuditions.clear(); synthTail.clear(); mockGateOpen.clear();
   lastMeterPos = null; hadMockMeters = false;
   if (idleMeterTimer) { clearInterval(idleMeterTimer); idleMeterTimer = null; }
 }
@@ -1300,6 +1303,15 @@ function emitPluginMeters(frames: { track: Track; inDb: number }[], pos: number)
       });
       return [{ ...base, seq: seq(), bands, clipped: false }];
     }
+    if (pl.type === "moshGate") {
+      // The engine's open/close rule (MoshGateDsp.cpp, mirrored in panels/gate.ts) on the
+      // track's level; the gain is where the gate settles, 0 dB open or its Range closed
+      // (the mock has no attack or release ramp).
+      const key = meterKeyOf(track.id, pl);
+      const open = gateNextOpen(mockGateOpen.get(key) ?? false, inDb, phys(pl, 0, -80, 0));
+      mockGateOpen.set(key, open);
+      return [{ ...base, seq: seq(), levelDb: Math.max(-100, inDb), gainDb: open ? 0 : phys(pl, 4, -80, 0), open }];
+    }
     if (pl.type === "moshXFeedback") {
       // As the engine's detector reports them: only bins at or above the Sensitivity
       // threshold are candidates, strongest first, at most Max Cuts of them; cuts exist
@@ -1385,7 +1397,7 @@ function stopPlayback() {
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
   emitTuner(false);
   // Stopping sends all-notes-off: nothing an instrument was sounding rings on.
-  samplerRing.clear(); synthTail.clear(); pendingAuditions.clear(); lastMeterPos = null;
+  samplerRing.clear(); synthTail.clear(); pendingAuditions.clear(); mockGateOpen.clear(); lastMeterPos = null;
   emitPluginMeters([], 0);
   emit("spectrum", { bands: Array(8).fill(0), level: 0, flux: 0 }); // calm on stop
   // Drop the meters to the floor when the transport stops.
@@ -1527,7 +1539,7 @@ const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows
  *  low-pass in its other mode). Mosh OTT joins when its new parameter set lands. */
 const MOCK_PRESET_TYPES = new Set([
   "lowpass", "highpass", "compressor", "moshAutoTune", "4bandEq", "reverb", "delay",
-  "chorus", "phaser", "pitchShifter", "softclip", "moshXFeedback",
+  "chorus", "phaser", "pitchShifter", "softclip", "moshXFeedback", "moshGate",
 ]);
 const MOCK_MAX_PRESET_STAGES = 8;
 

@@ -1,0 +1,43 @@
+/* Mosh Gate panel (panels/GatePanel.tsx): the live strip (open light, level against the
+   threshold and close ticks over the gain bar, gain read-out) over one row of five dials.
+   Tokens only; the dials, bars and captions are the shared ones in shell.css. */
+.v3-shell .insp .pr .pp-gate { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.v3-shell .insp .pr .pp-gate-live { display: flex; align-items: flex-end; gap: 8px; min-width: 0; }
+.v3-shell .insp .pr .pp-gate-stat { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+  gap: 1px; width: 46px; }
+.v3-shell .insp .pr .pp-gate-stat .nm, .v3-shell .insp .pr .pp-gate-read .nm { font-size: var(--pp-fs-cap); color: var(--muted); white-space: nowrap; }
+/* Idle: the words sit in the value slot (caption-sized, on the value line). */
+.v3-shell .insp .pr .pp-gate-stat .v.none { font-size: var(--pp-fs-cap); line-height: 14px; color: var(--muted); white-space: nowrap; }
+/* The open light: an LED, not a button. */
+.v3-shell .insp .pr .pp-gate-led { display: block; width: 7px; height: 7px; margin: 4px 0 3px; border-radius: 50%;
+  background: color-mix(in srgb, var(--text) 22%, transparent); }
+.v3-shell .insp .pr .pp-gate-led.on { background: var(--accent); box-shadow: 0 0 4px var(--accent); }
+
+/* Level (top) and gain (under it) share one -80..0 dB axis. */
+.v3-shell .insp .pr .pp-gate-bars { flex: 1 1 auto; display: flex; flex-direction: column; gap: 3px; min-width: 0; padding-bottom: 3px; }
+.v3-shell .insp .pr .pp-gate-level { position: relative; height: 8px; border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 10%, transparent); }
+.v3-shell .insp .pr .pp-gate-level .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 62%, transparent); }
+.v3-shell .insp .pr .pp-gate-level .thr, .v3-shell .insp .pr .pp-gate-level .cls { position: absolute; top: -2px; bottom: -2px; width: 1px; }
+.v3-shell .insp .pr .pp-gate-level .thr { background: var(--warn); }
+.v3-shell .insp .pr .pp-gate-level .cls { background: color-mix(in srgb, var(--warn) 45%, transparent); }
+.v3-shell .insp .pr .pp-gate-bars .pp-bar { width: 100%; min-width: 0; }
+.v3-shell .insp .pr .pp-gate-live.idle .pp-gate-level, .v3-shell .insp .pr .pp-gate.off .pp-gate-bars { opacity: .55; }
+
+.v3-shell .insp .pr .pp-gate-read { flex: 0 0 auto; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; width: 54px; }
+.v3-shell .insp .pr .pp-gate-read .v { font-family: var(--mono); font-size: var(--pp-fs-val); font-variant-numeric: tabular-nums;
+  color: var(--text); white-space: nowrap; }
+.v3-shell .insp .pr .pp-gate-read .v.dn { color: var(--warn); }
+.v3-shell .insp .pr .pp-gate-read .v.none { color: var(--muted); }
+
+/* Fixed widths sized for the widest read-outs ("-80.0 dB", "1.00 s", "100 ms"), so a
+   read-out gaining a digit mid-drag does not move the dials. */
+.v3-shell .insp .pr .pp-gate-dials { display: flex; justify-content: space-between; min-width: 0; }
+.v3-shell .insp .pr .pp-gate-dials .pp-dial { flex: 0 0 auto; min-width: 0; width: 46px; }
+.v3-shell .insp .pr .pp-gate-dials .pp-dial:first-child, .v3-shell .insp .pr .pp-gate-dials .pp-dial:last-child { width: 56px; }
+.v3-shell .insp .pr .pp-gate-note { font-size: var(--pp-fs-cap); color: var(--muted); }
+
+/* Minimized row: a tiny live gain bar filling the 44 px thumbnail slot. */
+.v3-shell .insp .pr .pp-gate.mini { display: inline-flex; align-items: center; flex: 0 0 auto; width: 44px; }
+.v3-shell .insp .pr .pp-gate.mini .pp-bar { width: 100%; min-width: 0; }

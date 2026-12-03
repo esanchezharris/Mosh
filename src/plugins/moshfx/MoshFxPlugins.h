@@ -182,6 +182,46 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshSoftClipPlugin)
 };
 
+// Mosh Gate: a noise gate (moshfx::GateCore, MoshFxDsp.h). Five AutomatableParameters, in
+// this order: threshold (dBFS), attack (ms), hold (ms), release (ms), range (dB). The
+// hysteresis is fixed at 3 dB, the channels share one gain, and there is no lookahead:
+// it reports no latency, so it can sit on a live-monitored vocal.
+class MoshGatePlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered
+{
+public:
+    static const char* xmlTypeName;
+    static const char* getPluginName() { return "Mosh Gate"; }
+
+    explicit MoshGatePlugin (te::PluginCreationInfo);
+    ~MoshGatePlugin() override;
+
+    juce::String getName() const override { return getPluginName(); }
+    juce::String getPluginType() override { return xmlTypeName; }
+    juce::String getSelectableDescription() override { return getName(); }
+
+    void initialise (const te::PluginInitialisationInfo&) override;
+    void deinitialise() override;
+    void applyToBuffer (const te::PluginRenderContext&) override;
+    int getNumOutputChannelsGivenInputs (int n) override { return n; }
+    void restorePluginStateFromValueTree (const juce::ValueTree&) override;
+    juce::var describeMoshFx() const override;
+    /** `{ levelDb, gainDb, open }`: the input's sample peak since the previous frame
+        (dBFS, the louder channel), the gate's gain (dB, <= 0) and whether it is open,
+        both where the last block ended. See MoshLiveMetered. */
+    juce::var takeLiveMeters() override;
+
+    static constexpr int kNumParams = 5;
+
+private:
+    juce::CachedValue<float> thresholdValue, attackValue, holdValue, releaseValue, rangeValue;
+    te::AutomatableParameter::Ptr thresholdParam, attackParam, holdParam, releaseParam, rangeParam;
+    moshfx::GateCore core;
+    // maxima: input peak (linear). latest: gain (dB), open (0/1).
+    moshfx::LiveMeterLatch<1, 2> meter;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshGatePlugin)
+};
+
 class MoshXFeedbackPlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered
 {
 public:

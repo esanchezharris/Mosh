@@ -27,6 +27,7 @@ export const BUILTINS = [
   { type: "moshXFeedback", name: "Mosh X-FDBK", category: "Mosh FX", isInstrument: false, builtin: true as const },
   { type: "highpass", name: "High-Pass", category: "Effects", isInstrument: false, builtin: true as const },
   { type: "softclip", name: "Mosh Soft Clipper", category: "Effects", isInstrument: false, builtin: true as const },
+  { type: "moshGate", name: "Mosh Gate", category: "Dynamics", isInstrument: false, builtin: true as const },
 ];
 
 // Mosh AutoTune's controls as the engine describes them (MoshAutoTunePlugin.cpp): the key
@@ -115,6 +116,14 @@ const NATIVE: Record<string, NativeParam[]> = {
   softclip: [
     { name: "Drive", min: 0, max: 24, def: 6, fmt: num3, minmax: true },
     { name: "Ceiling", min: -12, max: 0, def: -0.5, fmt: num3, minmax: true },
+  ],
+  // MoshGatePlugin.cpp: threshold, attack, hold, release, range, in that order.
+  moshGate: [
+    { name: "Threshold", min: -80, max: 0, def: -45, fmt: num3, minmax: true },
+    { name: "Attack", min: 0.1, max: 100, def: 1, fmt: num3, minmax: true },
+    { name: "Hold", min: 0, max: 1000, def: 80, fmt: num3, minmax: true },
+    { name: "Release", min: 5, max: 2000, def: 150, fmt: num3, minmax: true },
+    { name: "Range", min: -80, max: 0, def: -80, fmt: num3, minmax: true },
   ],
   moshOTT: [
     { name: "Amount", min: 0, max: 1, def: 0.12, fmt: num3, minmax: true },
@@ -226,6 +235,7 @@ export function mkMoshFx(type: string): MoshFxReadout | undefined {
   if (type === "moshAutoTune") return { kind: "autotune", inputHz: 449.0, targetHz: 440.0, correctionCents: -34.4, confidence: 0.91 };
   if (type === "moshOTT") return { kind: "ott", amount: 0.12, timeMs: 120.0 };
   if (type === "softclip") return { kind: "softclip" };
+  if (type === "moshGate") return { kind: "gate", thresholdDb: -45, rangeDb: -80 };
   if (type !== "moshXFeedback") return undefined;
   return {
     kind: "feedback",

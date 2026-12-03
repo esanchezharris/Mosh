@@ -286,6 +286,7 @@ if (MOSH_BUILD_APP)
         src/app/selftest/TunedLeadPresetSelfTest.cpp
         src/app/selftest/StartFlowSelfTest.cpp
         src/app/selftest/UserPresetSelfTest.cpp
+        src/app/selftest/MoshGateSelfTest.cpp
         src/app/selftest/RecordingTargetSelfTest.cpp
         src/app/selftest/PluginPanelsSelfTest.cpp
         src/multiplayer/AudioRefValidation.cpp
@@ -376,6 +377,9 @@ if (MOSH_BUILD_APP)
         src/plugins/moshfx/MoshSamplerPlugin.cpp
         src/plugins/moshfx/MoshOTTDsp.cpp
         src/plugins/moshfx/MoshOTTPlugin.cpp
+        # Mosh Gate: a zero-latency noise gate (GateCore is the pure DSP, shared with MoshTests).
+        src/plugins/moshfx/MoshGateDsp.cpp
+        src/plugins/moshfx/MoshGatePlugin.cpp
         # R3.3 — plain tanh soft clip built-in (no separate DSP TU; it's stateless math).
         src/plugins/moshfx/MoshSoftClipPlugin.cpp
         src/plugins/moshfx/MoshXFeedbackDsp.cpp

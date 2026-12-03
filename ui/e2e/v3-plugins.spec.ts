@@ -143,6 +143,78 @@ test("drag a plugin's header above or below another row to reorder the chain; un
   await expect(rows).toHaveCount(first + 2);
 });
 
+// Mosh Gate: a native noise gate with five controls. Plumbing only: that it gates is the
+// engine's selftest (MOSH-GATE RENDER), and how it sounds on a voice is the owner's ear.
+test("inserts Mosh Gate and shows its panel", async ({ page }) => {
+  await bootV3(page);
+  await page.getByTestId("v3-add-audio").click();
+  const newTrack = page.getByTestId("v3-track").last();
+  await newTrack.getByRole("button", { name: /^Select track/ }).click();
+  const inspector = page.getByTestId("v3-inspector");
+  await expect(inspector).toHaveAttribute("data-track-id", (await newTrack.getAttribute("data-track-id"))!);
+  const rows = inspector.getByTestId("v3-plugin");
+  const rowsBefore = await rows.count();
+  await expect(inspector.getByTestId("v3-gate")).toHaveCount(0);            // anti-vacuity baseline
+
+  await page.getByTestId("v3-add-plugin").click();
+  const dock = page.getByTestId("v2-plugin-dock");
+  await expect(dock).toBeVisible();
+  await dock.getByTestId("v2-pb-search").fill("Mosh Gate");
+  await expect(dock.getByTestId("v2-pb-row")).toHaveCount(1);
+  await dock.getByTestId("v2-pb-row").first().click();
+  await expect(rows).toHaveCount(rowsBefore + 1);
+  const gate = rows.last();
+  await expect(gate).toHaveAttribute("data-plugin-type", "moshGate");
+  await expect(gate).toContainText("Gate");
+  await expect(gate).not.toHaveAttribute("data-plain", "");                 // its own panel, not the plain list
+  const panel = gate.getByTestId("v3-gate");
+  await expect(panel).toBeVisible();
+
+  // Five controls, each one a slider with its value in real units; no sixth.
+  const names = ["Threshold", "Attack", "Hold", "Release", "Range"];
+  for (const name of names)
+    await expect(panel.getByRole("slider", { name, exact: true })).toHaveCount(1);
+  await expect(panel.getByRole("slider")).toHaveCount(names.length);
+  const value = (testId: string) => panel.getByTestId(testId).locator(".v");
+  await expect(value("v3-gate-threshold")).toHaveText("-45.0 dB");
+  await expect(value("v3-gate-attack")).toHaveText("1.0 ms");
+  await expect(value("v3-gate-hold")).toHaveText("80 ms");
+  await expect(value("v3-gate-release")).toHaveText("150 ms");
+  await expect(value("v3-gate-range")).toHaveText("-80.0 dB");
+  // Stopped, nothing is metered: the strip says so rather than showing a stale light.
+  await expect(panel.getByTestId("v3-gate-status")).toContainText("no signal");
+  await expect(panel.getByTestId("v3-gate-open")).toHaveCount(0);
+
+  // A control reaches the engine and reads back: Range to its top (0 dB, the gate changes
+  // nothing), which the panel says in words.
+  const range = panel.getByRole("slider", { name: "Range", exact: true });
+  await range.focus();
+  await page.keyboard.press("End");
+  await expect(value("v3-gate-range")).toHaveText("0.0 dB");
+  await expect(panel.getByTestId("v3-gate-note")).toHaveText("Range 0 dB: the gate changes nothing.");
+  const snapRange = () => page.evaluate(() => {
+    type Snap = { tracks: { plugins?: { type: string; params: { index: number; value: number }[] }[] }[] };
+    const st = (window as unknown as { __moshStore: { getState: () => { snapshot: Snap } } }).__moshStore.getState();
+    const t = st.snapshot.tracks[st.snapshot.tracks.length - 1]!;
+    return t.plugins!.find((p) => p.type === "moshGate")!.params.find((q) => q.index === 4)!.value;
+  });
+  await expect.poll(snapRange).toBe(1);
+
+  // Minimized, the row says what the gate is set to.
+  await gate.getByTestId("v3-plugin-minimize").click();
+  await expect(gate.getByTestId("v3-plugin-summary")).toHaveText("range 0: no cut");
+  await expect(gate.getByTestId("v3-gate-mini")).toBeVisible();
+  await gate.getByTestId("v3-plugin-minimize").click();
+  await expect(panel).toBeVisible();
+
+  // One undo for the Range move, one for the insert.
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(value("v3-gate-range")).toHaveText("-80.0 dB");
+  await expect(panel.getByTestId("v3-gate-note")).toHaveCount(0);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(rows).toHaveCount(rowsBefore);
+});
+
 // The same moves without a drag, plus Remove: right-click a plugin's HEADER for its menu.
 // Move up / Move down are disabled where there is nowhere to go; each item is one undo step.
 test("right-click a plugin's header: Move up, Move down and Remove, each undone by one undo", async ({ page }) => {
