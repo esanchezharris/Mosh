@@ -107,6 +107,7 @@ option(MOSH_ENABLE_DEMO_COMPACT_MELODY "Demo-only: bypass the agent loop for in-
 option(MOSH_BUILD_TESTS "Build the Catch2 + command-surface test target" ON)
 option(MOSH_BUILD_PLUGIN_FIXTURES "Build deterministic in-repo VST3 fixtures for plugin-host smoke tests" OFF)
 option(MOSH_BUILD_RETUNE_CLI "Build MoshRetuneCli, the offline AutoTune renderer for listening tests" OFF)
+option(MOSH_BUILD_OTT_MEASURE "Build MoshOttMeasure, the developer tool that measures an installed Xfer OTT (never in the gate, CI or the package)" OFF)
 option(MOSH_BUILD_REIMAGINE_PLUGIN "Build the owner-local Mosh Re-Imagine VST3" ${APPLE})
 # Linux audio backend: ALSA is JUCE's Linux default and is always on. JACK is opt-in
 # (needs libjack-dev); it is additive — the ALSA path is unchanged when this is OFF.
@@ -797,6 +798,10 @@ endif()
 
 if (MOSH_BUILD_RETUNE_CLI)
     add_subdirectory(tools/retune-cli)
+endif()
+
+if (MOSH_BUILD_OTT_MEASURE)
+    add_subdirectory(tools/ott-measure)
 endif()
 
 if (MOSH_BUILD_PLUGIN_FIXTURES)
