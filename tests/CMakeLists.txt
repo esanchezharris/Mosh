@@ -39,6 +39,14 @@ target_sources(MoshTests PRIVATE
     test_lowpass_design.cpp
     # Offline tempo estimate behind detect_clip_bpm (src/audio/BpmEstimate.h, header-only).
     test_bpm_estimate.cpp
+    # Offline key estimate behind detect_clip_analysis (src/audio/KeyEstimate.h, header-only).
+    test_key_estimate.cpp
+    # The file half of detect_clip_analysis (src/audio/ClipAnalysis.h, header-only,
+    # juce_audio_formats): one decode, then tempo and key, on any thread.
+    test_clip_analysis.cpp
+    # The WebView's worker hop for detect_clip_analysis (src/webview/ClipAnalysisHop.h,
+    # header-only, juce_core): lookup, worker, answer, against fakes.
+    test_clip_analysis_hop.cpp
     # Native AutoTune engine (docs/AUTOTUNE-SCOPE-2026-10-01.md). Header-only and
     # JUCE-free under src/plugins/moshfx/retune/.
     test_retune_shifter.cpp

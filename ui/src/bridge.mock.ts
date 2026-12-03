@@ -221,6 +221,14 @@ const MOCK_FRESH = MOCK_SEED === "fresh";
 //       detect_clip_bpm answers the engine's "cannot estimate BPM (unreadable or no pulse)".
 //   bpm-half
 //       detect_clip_bpm answers HALF the clip's true tempo, with confidence 0.2.
+//   Both also reach detect_clip_analysis, in ITS shape: a beat with no pulse is not an
+//   error there, it is ok with bpm 0 (bpm-fail); bpm-half is half the tempo, bpmConfidence 0.2.
+//   key-fail
+//       detect_clip_analysis hears no key (unpitched drums): ok, with key null.
+//   analysis-slow
+//       detect_clip_analysis answers 1.5 s late. Native listens on a worker (about 0.2 s for
+//       a four-minute file) while the app stays usable; a refusal still answers at once,
+//       because the clip is resolved before the worker starts.
 //   pairing-fail
 //       Starting phone pairing fails like native when the port is taken
 //       (RemoteCompanionServer.cpp): ok:false, and store.startRemotePairing puts the error
@@ -306,7 +314,9 @@ function defaultSeed(): Snapshot {
       recentProjects: [],
       audioEnabled: true, bitDepth: 24, bufferSize: 512,
       availableCores: 8, audioThreads: 8, audioThreadsAuto: true,
-      key: { tonic: "A", mode: "minor" },
+      // `explicit` (additive) is false until set_key names a tonic: the A minor here is a
+      // default nobody chose (projectSettingsToVar, MoshOps.TempoProject.cpp).
+      key: { tonic: "A", mode: "minor", explicit: false },
       // Dev/e2e boot fixture (no engine side — the failed-open state is HARDWARE):
       // ?mockAudioDead=1 seeds the DEGRADED session, so the Settings recovery
       // pickers + banner-clear flow are exercisable end-to-end. list_audio_devices
@@ -770,6 +780,7 @@ const listeners = new Map<string, Set<Listener>>();
 // Mock command log (drives the CommandLog panel). Read-only commands don't log.
 const cmdLog: { command: string; ok: boolean; undoable: boolean; ts: number; txn: string }[] = [];
 const READONLY = new Set(["get_snapshot", "get_clip_peaks", "file_peaks", "audition_file", "stop_audition", "get_command_log", "list_plugins", "list_builtins", "list_colors", "list_loras", "list_rave_models", "list_audio_devices", "list_wave_inputs", "list_midi_inputs", "list_track_outputs", "list_takes", "list_training_sources", "training_job_status",
+  "detect_clip_analysis",  // native writes no log line for it: the first-beat dialog's read must not look like an edit
   "agent_memory_read"]);   // AGT-MEM — reads are never logged, same posture as get_lyric_corpus_stats/get_rhymes
 /** set_transport's loop fields, as MoshOps::cmdSetTransport applies them: `loop` sets the flag,
  *  and loopStart/loopEnd set the range whenever BOTH are present, independently of the flag.
@@ -1539,6 +1550,22 @@ const MOCK_BEAT_BARS = 8;
  *  sourceBpm while warp is on. */
 const mockClipTempo = new Map<string, number>();
 
+/** The key each imported clip's audio is really in (what detect_clip_analysis hears), keyed
+ *  by clip id like mockClipTempo. No audio to listen to in the mock, so a key written in the
+ *  file name stands in for it ("drill Gmin 140bpm.wav"); every other file, the fixture beat
+ *  included, is in F minor. Tonics are spelt as the engine spells them: sharps, never flats. */
+export interface MockClipKey { tonic: string; mode: "major" | "minor" }
+export const MOCK_BEAT_KEY: MockClipKey = { tonic: "F", mode: "minor" };
+const mockClipKey = new Map<string, MockClipKey>();
+const MOCK_SHARP_TONICS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const MOCK_NATURAL_PC: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+function mockKeyFromName(name: string): MockClipKey | null {
+  const m = /(?:^|[^A-Za-z0-9#])([A-G])([#b]?)[ _-]?([Mm]inor|[Mm]ajor|[Mm]in|[Mm]aj|m)(?![A-Za-z])/.exec(name);
+  if (!m) return null;
+  const pc = (MOCK_NATURAL_PC[m[1]] + (m[2] === "#" ? 1 : m[2] === "b" ? 11 : 0)) % 12;
+  return { tonic: MOCK_SHARP_TONICS[pc], mode: /^maj/i.test(m[3]) ? "major" : "minor" };
+}
+
 /** importTargetError (MoshOps.Clips.cpp): the strict target check import_clip and
  *  import_clip_data both run before anything is written. Null when the target is fine. */
 function mockImportTargetError(trackId: string, newTrack: boolean): string | null {
@@ -1569,6 +1596,7 @@ function mockImportWave(command: string, file: string, name: string, trackId: st
   const length = tempo ? (MOCK_BEAT_BARS * 4 * 60) / tempo : 4;
   const c = waveClip(clipName, Math.max(0, startSeconds), length);
   if (tempo) mockClipTempo.set(c.id, tempo);
+  mockClipKey.set(c.id, mockKeyFromName(name) ?? MOCK_BEAT_KEY);
   t.clips.push(c);
   invalidate();
   return ok(command, { clipId: c.id, trackId: t.id, file, createdTrack });
@@ -4082,6 +4110,22 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (mockFault("bpm-half")) return ok(command, { clipId: f.clip.id, bpm: bpm / 2, confidence: 0.2 });
       return ok(command, { clipId: f.clip.id, bpm, confidence: 0.8 });
     }
+    // Read-only tempo AND key of a clip, for the first-beat dialog (cmdDetectClipAnalysis +
+    // MoshOps::clipAnalysisResult). Unlike detect_clip_bpm, "nothing heard" is an answer,
+    // not an error: bpm 0 for no pulse, key null for no pitch. No undo step, no log line,
+    // no event. Not in MOCK_TXN_READS: TransactionSafe.h classes it async, so an open agent
+    // transaction refuses it, here as there.
+    case "detect_clip_analysis": {
+      const f = findClip(str(args.clipId));
+      if (!f || f.clip.type !== "wave") return err(command, "no wave clip: " + str(args.clipId));
+      const heard = mockClipTempo.get(f.clip.id) ?? (num(f.clip.sourceBpm, 120) || 120);
+      const tempo = mockFault("bpm-fail") ? { bpm: 0, bpmConfidence: 0 }
+        : mockFault("bpm-half") ? { bpm: heard / 2, bpmConfidence: 0.2 }
+          : { bpm: heard, bpmConfidence: 0.8 };
+      const inKey = mockClipKey.get(f.clip.id) ?? mockKeyFromName(f.clip.name) ?? MOCK_BEAT_KEY;
+      const key = mockFault("key-fail") ? null : { tonic: inKey.tonic, mode: inKey.mode, confidence: 0.78, margin: 0.12 };
+      return ok(command, { clipId: f.clip.id, ...tempo, key });
+    }
 
     // ── recording transport + take lanes (comp tree) ─────────────────────────
     // No audio I/O in the browser dev mock, so "recording" is simulated against
@@ -4306,7 +4350,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     }
     // A preference, NOT undoable (native set_key logs undoable:false and opens no
     // transaction), so no pushUndo here.
-    case "set_key": { snapshot.session.key = { tonic: str(args.tonic, snapshot.session.key?.tonic ?? "A"), mode: str(args.mode, snapshot.session.key?.mode ?? "minor") }; invalidate(); return ok(command); }
+    // `explicit` turns true once a tonic has been stored, and stays true (native: the project
+    // node holds ids::musicalTonic). A set_key that names only a mode stores no tonic.
+    case "set_key": { snapshot.session.key = { tonic: str(args.tonic, snapshot.session.key?.tonic ?? "A"), mode: str(args.mode, snapshot.session.key?.mode ?? "minor"), explicit: "tonic" in args || snapshot.session.key?.explicit === true }; invalidate(); return ok(command); }
     case "set_count_in": {
       const bars = num(args.bars, snapshot.session.countInBars ?? 0);
       if (![0, 1, 2].includes(bars)) return err(command, "bars must be 0 (off), 1 (one bar), or 2 (two bars)");
@@ -6832,8 +6878,16 @@ function mockTxnPreDispatch(
   return null;   // admitted
 }
 
+/** ?mockFault=analysis-slow: how late detect_clip_analysis answers. */
+export const MOCK_ANALYSIS_SLOW_MS = 1500;
+
 export function mockExecute<T = unknown>(command: unknown): Promise<T> {
-  return Promise.resolve(mockExecuteSync(command) as unknown as T);
+  const result = mockExecuteSync(command);
+  // The clip is resolved (and a refusal answered) at once; only the listening is late.
+  if (result.ok && (command as { command?: unknown } | null)?.command === "detect_clip_analysis" && mockFault("analysis-slow")) {
+    return new Promise((resolve) => { setTimeout(() => resolve(result as unknown as T), MOCK_ANALYSIS_SLOW_MS); });
+  }
+  return Promise.resolve(result as unknown as T);
 }
 
 function mockExecuteSync(command: unknown): CommandResult {
@@ -6967,6 +7021,7 @@ export function __resetMockForTests(): void {
   mockPendingMonitor.clear();   // 2026-09-24 finding c — stale against a session now gone
   mockRemoteReset();
   mockClipTempo.clear();
+  mockClipKey.clear();
   mockMicPermission = seedMicPermission();
   Object.assign(mockAudioSel, seedAudioSel());
   mockIntendedOutput = "";

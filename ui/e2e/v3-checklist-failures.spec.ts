@@ -10,9 +10,9 @@ import { bootV3Start, commandTrace } from "./helpers";
 // nothing there turns mp.active on, so it is not covered here.
 
 type Snap = {
-  session: { tempo: number };
+  session: { tempo: number; key: { tonic: string; mode: string; explicit?: boolean } };
   tracks: { id: string; name: string; armed?: boolean; monitor?: string;
-    plugins?: { index: number; type: string; preset?: { id: string } }[] }[];
+    plugins?: { index: number; type: string; preset?: { id: string }; params?: { index: number; value: number }[] }[] }[];
   loop?: { engaged: boolean; leadTrackId?: string; takesTrackId?: string; phoneConnected?: boolean };
 };
 const snap = (page: Page): Promise<Snap> =>
@@ -214,7 +214,7 @@ test("the track header's HEAR switch used on headphones does not switch the guar
   await expect(hear).toHaveAttribute("aria-pressed", "false");
 });
 
-// ── the tempo ───────────────────────────────────────────────────────────────────────
+// ── the tempo and the key ───────────────────────────────────────────────────────────────────────
 
 test("bpm-fail: Couldn't hear the tempo, the field still works, and 92 confirmed sets the session to 92", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh", fault: "bpm-fail" });
@@ -227,10 +227,15 @@ test("bpm-fail: Couldn't hear the tempo, the field still works, and 92 confirmed
   await expect(bpm).toBeEnabled();
   await bpm.fill("92");
   const confirm = page.getByTestId("v3-check-bpm-confirm");
-  await expect(confirm).toHaveText("Use 92 BPM");
+  // No pulse is not no key: the key was still heard, and the button says it will be used.
+  await expect(line).toContainText("The key sounds like F minor");
+  await expect(line).not.toContainText("120");
+  await expect(confirm).toHaveText("Use 92 BPM, F minor");
   await confirm.click();
   await expect(page.getByTestId("v3-check-item-beat")).toHaveAttribute("data-state", "done");
-  expect((await snap(page)).session.tempo).toBe(92);
+  const s = await snap(page);
+  expect(s.session.tempo).toBe(92);
+  expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
 });
 
 test("bpm-half: a low-confidence half-tempo guess reads Not sure, and ×2 brings it to 88", async ({ page }) => {
@@ -243,8 +248,30 @@ test("bpm-half: a low-confidence half-tempo guess reads Not sure, and ×2 brings
   await expect(bpm).toHaveValue("44");
   await page.getByTestId("v3-check-bpm-double").click();
   await expect(bpm).toHaveValue("88");
+  await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, F minor");
   await page.getByTestId("v3-check-bpm-confirm").click();
+  await expect(page.getByTestId("v3-check-item-beat")).toHaveAttribute("data-state", "done");
   expect((await snap(page)).session.tempo).toBe(88);
+});
+
+test("key-fail: no key heard (drums only) says so, offers the tempo alone, and Use leaves the key and the tuner as they were", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh", fault: "key-fail" });
+  const tunerParams = (s: Snap) => (leadOf(s)?.plugins ?? []).find((p) => p.type === "moshAutoTune")?.params
+    ?.filter((p) => p.index <= 1).map((p) => p.value);
+  const before = await snap(page);
+  expect(tunerParams(before)).toHaveLength(2);
+  await page.getByTestId("v3-check-choose").click();
+  await expect(page.getByTestId("v3-check-tempo-line")).toHaveText("Suggested: 88 BPM. Couldn't hear a key.");
+  await expect(page.getByTestId("v3-check-beat-scale")).toHaveValue("none");
+  const confirm = page.getByTestId("v3-check-bpm-confirm");
+  await expect(confirm).toHaveText("Use 88 BPM");
+  await confirm.click();
+  await expect(page.getByTestId("v3-check-item-beat")).toHaveAttribute("data-state", "done");
+  const s = await snap(page);
+  expect(s.session.tempo).toBe(88);
+  expect(s.session.key).toEqual(before.session.key);
+  expect(s.session.key.explicit).toBe(false);
+  expect(tunerParams(s)).toEqual(tunerParams(before));
 });
 
 // ── the phone ───────────────────────────────────────────────────────────────────────

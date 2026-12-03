@@ -14,7 +14,8 @@ import { SketchBeatboxDialog } from "./SketchBeatboxDialog";
 import { aiToolsOf } from "../aiTools";
 import { AddSampleFolderButton, SamplePlaces } from "./SampleBrowserPlaces";
 import { SampleThumb } from "./SampleThumb";
-import { importTargetForSelection } from "../v3/fileDrop";
+import { importedClip, importTargetForSelection } from "../v3/fileDrop";
+import { notifyAudioImported, offerToBeatStep } from "../v3/beatSuggestStore";
 
 const baseName = (p: string) => p.split("/").pop() ?? p;
 
@@ -59,15 +60,26 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
   // Stop any preview when the browser closes (unmounts).
   useEffect(() => () => { void exec("stop_audition"); }, [exec]);
 
-  const onImport = async (file: string) => {
+  const onImport = async (file: string, offerAsBeat = true) => {
+    // While the checklist's Beat step is open, the file is the song's beat: it goes on the
+    // Beat track and the step proposes its tempo and key (no pop-up beside it).
+    if (offerAsBeat && await offerToBeatStep(file, baseName(file))) {
+      setRecents(addRecentSample(file));
+      return;
+    }
     // The selected track when it can take audio, else a new audio track: never a MIDI or
     // instrument track, and never "whichever audio track is first" (the workspace's drop
     // rule, v3/fileDrop.ts).
+    const before = useStore.getState().snapshot;
     const result = await exec("import_clip", { file, ...importTargetForSelection() });
     if (!result?.ok) useStore.getState().setLastError(`${baseName(file)} wasn't added: ${result?.error ?? "the import failed"}`);
     const imported = importedFilePath(result);
     if (imported) setRecents(addRecentSample(imported));
     await refresh();
+    // The song's first beat gets the tempo-and-key suggestion, whichever way it came in
+    // (v3/beatSuggestStore.ts). Each chosen file is announced in turn; the first that is a beat raises it.
+    const landed = importedClip(result);
+    if (landed) void notifyAudioImported({ ...landed, fileName: baseName(file), before });
   };
 
   const chooseFiles = async () => {
@@ -77,7 +89,8 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
       title: "Choose audio files",
     });
     if (!picked.ok) return;
-    for (const file of picked.files) await onImport(file);
+    // Of several files only the first can be the checklist's beat; the rest are ordinary imports.
+    for (const [i, file] of picked.files.entries()) await onImport(file, i === 0);
   };
 
   const toggleAudition = (path: string) => async () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CommandResult } from "../types";
 import {
-  BPM_SURE, bpmFromName, clampBpm, confirmTempo, detectBpm, doubleBpm, formatBpm, halveBpm, importBeat,
+  BPM_SURE, bpmFromName, clampBpm, doubleBpm, formatBpm, halveBpm, importBeat, loopBeat,
   looksLikeAudioName, MAX_BPM, MIN_BPM, proposeTempo, type Exec,
 } from "./beatImport";
 
@@ -205,54 +205,19 @@ describe("importBeat", () => {
   });
 });
 
-describe("detectBpm", () => {
-  it("returns the detected tempo and confidence", async () => {
-    const f = fakeExec({ detect_clip_bpm: { ok: true, command: "detect_clip_bpm", data: { bpm: 88.2, confidence: 0.7 } } });
-    expect(await detectBpm(f.exec, "c1")).toEqual({ bpm: 88.2, confidence: 0.7 });
-    expect(f.calls).toEqual([{ command: "detect_clip_bpm", args: { clipId: "c1" } }]);
-  });
-  it("treats a missing confidence as 0", async () => {
-    const f = fakeExec({ detect_clip_bpm: { ok: true, command: "detect_clip_bpm", data: { bpm: 90 } } });
-    expect(await detectBpm(f.exec, "c1")).toEqual({ bpm: 90, confidence: 0 });
-  });
-  it("is null for a refusal, no answer, a zero or non-numeric bpm, or a throw", async () => {
-    expect(await detectBpm(fakeExec({ detect_clip_bpm: { ok: false, command: "d", data: { bpm: 90 } } }).exec, "c")).toBeNull();
-    expect(await detectBpm(fakeExec({ detect_clip_bpm: null }).exec, "c")).toBeNull();
-    expect(await detectBpm(fakeExec({ detect_clip_bpm: { ok: true, command: "d", data: { bpm: 0, confidence: 1 } } }).exec, "c"))
-      .toBeNull();
-    expect(await detectBpm(fakeExec({ detect_clip_bpm: { ok: true, command: "d", data: { bpm: "90" } } }).exec, "c")).toBeNull();
-    const throwing = fakeExec({ detect_clip_bpm: () => { throw new Error("bridge gone"); } });
-    expect(await detectBpm(throwing.exec, "c")).toBeNull();
-  });
-});
+// Listening to the beat is beatSuggest.ts's analyseBeat (detect_clip_analysis), and "Use N
+// BPM, <key>" is its acceptSuggestion; both are tested in beatSuggest.test.ts.
 
-describe("confirmTempo", () => {
-  it("sets the tempo, then loops the clip, in that order", async () => {
+describe("loopBeat", () => {
+  it("loops the clip end to end and touches nothing else", async () => {
     const f = fakeExec();
-    expect(await confirmTempo(f.exec, 88, { start: 2, length: 10.5 })).toBeNull();
-    expect(f.calls).toEqual([
-      { command: "set_tempo", args: { bpm: 88 } },
-      { command: "set_transport", args: { loop: true, loopStart: 2, loopEnd: 12.5 } },
-    ]);
+    expect(await loopBeat(f.exec, { start: 2, length: 10.5 })).toBeNull();
+    expect(f.calls).toEqual([{ command: "set_transport", args: { loop: true, loopStart: 2, loopEnd: 12.5 } }]);
   });
 
-  it("clamps the tempo it writes", async () => {
-    const f = fakeExec();
-    await confirmTempo(f.exec, 500, { start: 0, length: 4 });
-    expect(f.calls[0]).toEqual({ command: "set_tempo", args: { bpm: MAX_BPM } });
-  });
-
-  it("stops at a refused tempo without touching the loop", async () => {
-    const f = fakeExec({ set_tempo: { ok: false, command: "set_tempo", error: "tempo locked" } });
-    expect(await confirmTempo(f.exec, 88, { start: 0, length: 4 })).toBe("tempo locked");
-    expect(f.commands()).toEqual(["set_tempo"]);
-    expect(await confirmTempo(fakeExec({ set_tempo: null }).exec, 88, { start: 0, length: 4 })).toBe("Couldn't set the tempo");
-  });
-
-  it("reports a refused loop", async () => {
+  it("reports a refused loop in the engine's words, and a dead bridge in ours", async () => {
     const f = fakeExec({ set_transport: { ok: false, command: "set_transport", error: "bad range" } });
-    expect(await confirmTempo(f.exec, 88, { start: 0, length: 4 })).toBe("bad range");
-    expect(f.commands()).toEqual(["set_tempo", "set_transport"]);
-    expect(await confirmTempo(fakeExec({ set_transport: null }).exec, 88, { start: 0, length: 4 })).toBe("Couldn't loop the beat");
+    expect(await loopBeat(f.exec, { start: 0, length: 4 })).toBe("bad range");
+    expect(await loopBeat(fakeExec({ set_transport: null }).exec, { start: 0, length: 4 })).toBe("Couldn't loop the beat");
   });
 });

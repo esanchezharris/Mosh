@@ -625,6 +625,10 @@ juce::var MoshOps::projectSettingsToVar()
     auto* key = new DynamicObject();
     key->setProperty ("tonic", tonic);
     key->setProperty ("mode", keyMode);
+    // Additive: true once someone (or the first-beat dialog) has chosen a key. The A minor
+    // above is otherwise indistinguishable from "nobody has said", and the Tuned Lead card
+    // must not seed AutoTune from a default nobody picked.
+    key->setProperty ("explicit", node.hasProperty (ids::musicalTonic));
 
     // G2b — count-in / pre-roll bars, ALWAYS present (default 0/off) so the UI
     // never sees a missing field, mirroring the key default above.

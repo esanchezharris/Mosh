@@ -110,6 +110,8 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
 
   // ── read-only media plumbing — presentation data the model can't use ──────────
   get_clip_peaks: "waveform peak arrays for canvas drawing — meaningless to the model",
+  detect_clip_analysis:
+    "read-only tempo and key of a dropped beat, for the first-beat dialog that offers them; the agent keeps detect_clip_bpm (no AI feature in the friends build)",
   file_peaks: "waveform peak arrays for the file browser — meaningless to the model",
   audition_file: "pre-import audition is a listening affordance; the agent can't hear it",
   promote_lora_checkpoint: "the LoRA Lab's Keep verb — it makes one auditioned checkpoint permanent. The decision it records is a listening judgement the agent cannot make (the round that motivated the Lab found a 25-epoch adapter with better character than a 44-epoch one scoring 0.14 higher), and it is the one action in the Lab that is NOT disposable: it writes into the producer's library, outside the edit, where undo does not reach",
@@ -215,6 +217,7 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
 /** Deliberately not a UI control — the shape has no sensible direct affordance. */
 export const AGENT_ONLY_COMMANDS: Readonly<Record<string, string>> = {
   write_automation_curve: "writes a whole curve in one call — the UI's story is drawing points on the automation canvas, which is a different (and better) gesture",
+  detect_clip_bpm: "the agent's read-only tempo estimate (the warp skills use it); the checklist's Beat step and the first-beat dialog listen with detect_clip_analysis, which answers tempo and key in one read",
   list_takes: "a read-only re-read of data every wave clip ALREADY carries in the snapshot — cmdListTakes and clipToVar run the identical getTakeDescriptions()/getCurrentTake() pair into the identical shape, so the Inspector's Takes tab enumerates and switches takes with no command call at all",
 };
 

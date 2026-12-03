@@ -35,6 +35,7 @@ import { ContextMenu } from "./ContextMenu";
 import { StartChecklist } from "./StartChecklist";
 import { RecordingSetup } from "./RecordingSetup";
 import { useV3FileDrop } from "./fileDrop";
+import { BeatSuggestModal } from "./BeatSuggestModal";
 import "./shell.css";
 
 export function AppV3() {
@@ -110,6 +111,8 @@ export function AppV3() {
       )}
       <HistoryFlyout />
       {snapshot && <SettingsModal snapshot={snapshot} />}
+      {/* The first beat's tempo and key, once per song (beatSuggestStore.ts). */}
+      {snapshot && <BeatSuggestModal snapshot={snapshot} />}
       <MultiplayerLauncher />
       <PhoneLauncher />
       <TrainingLauncher />

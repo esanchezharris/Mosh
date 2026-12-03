@@ -198,7 +198,7 @@ export function portfolioSeed(base: Snapshot): Snapshot {
       timeSigNumerator: 4, timeSigDenominator: 4,
       length: fixtureStemDuration("beat"),
       editFile: "/mock/greg.mosh",
-      key: { tonic: "A", mode: "minor" },
+      key: { tonic: "A", mode: "minor", explicit: false },
       countInBars: 1,
     },
     tracks,

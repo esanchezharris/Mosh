@@ -610,6 +610,9 @@ TEST_CASE ("txnsafe: every rejection class refuses with a legible reason", "[age
 
     // A pure analysis/read is classified Async too (it spawns the service).
     REQUIRE (mosh::txnsafe::classify ("detect_clip_bpm", reason) == Class::Async);
+    // The tempo-and-key read behind the first-beat dialog is the same kind of read.
+    REQUIRE (mosh::txnsafe::classify ("detect_clip_analysis", reason) == Class::Async);
+    REQUIRE (reason.contains ("detect_clip_analysis"));
 
     REQUIRE (mosh::txnsafe::classify ("open_project", reason) == Class::Lifecycle);
     REQUIRE (mosh::txnsafe::classify ("undo", reason) == Class::Lifecycle);

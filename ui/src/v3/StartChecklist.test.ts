@@ -19,6 +19,7 @@ import { useV3 } from "./shellState";
 import { StartChecklist } from "./StartChecklist";
 import { RecordingSetup, __resetLaunchForTests } from "./RecordingSetup";
 import { PROGRESS_KEY, __resetStartMemoryForTests, useStartMemory } from "./startMemory";
+import { __resetBeatSuggestForTests, __setBeatListenForTests, offerToBeatStep } from "./beatSuggestStore";
 import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests } from "./speakerGuard";
 import { toggleHearTrack } from "./Arrangement";
 
@@ -46,6 +47,8 @@ interface EngineOpts {
   blockReason?: string;
   /** snapshot.aiTools, when the test needs a Mac with or without the optional tools. */
   aiTools?: AiToolsSnapshot;
+  /** What detect_clip_analysis hears in an imported beat (default: 88 BPM, F minor, sure). */
+  analysis?: { bpm?: number; bpmConfidence?: number; key?: { tonic: string; mode: string; confidence: number; margin: number } | null };
   /** Return an error string to refuse a call. */
   refuse?: (call: Call) => string | null;
   /** Return a promise to hold a call (logged at once) until the test settles it. */
@@ -196,8 +199,14 @@ function makeEngine(opts: EngineOpts = {}) {
         t.clips = [...t.clips, clip] as Track["clips"];
         return ok(command, { clipId: clip.id, trackId: t.id });
       }
-      case "detect_clip_bpm":
-        return ok(command, { bpm: 88, confidence: 0.8 });
+      // The Beat step listens ONCE, for tempo and key. detect_clip_bpm is deliberately not
+      // handled: a checklist that fell back to it would get "unhandled" and propose nothing.
+      case "detect_clip_analysis":
+        return ok(command, {
+          clipId: a.clipId, bpm: 88, bpmConfidence: 0.8,
+          key: { tonic: "F", mode: "minor", confidence: 0.8, margin: 0.2 },
+          ...opts.analysis,
+        });
       case "set_tempo":
         save();
         state.tempo = Number(a.bpm);
@@ -242,7 +251,9 @@ function makeEngine(opts: EngineOpts = {}) {
 
   const snapshot = (): Snapshot => ({
     schemaVersion: 1,
-    session: { sampleRate: 48000, tempo: state.tempo, length: 16, editFile: "", metronome: state.metronome },
+    // As native: A minor until somebody chooses a key, and `explicit` says which it is.
+    session: { sampleRate: 48000, tempo: state.tempo, length: 16, editFile: "", metronome: state.metronome,
+      key: state.key ? { ...state.key, explicit: true } : { tonic: "A", mode: "minor", explicit: false } },
     tracks: JSON.parse(JSON.stringify(state.tracks)) as Track[],
     transport: { ...state.transport },
     loop: {
@@ -314,11 +325,15 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     await settle();
   };
   const commands = (from = 0) => engine.calls.slice(from).map((c) => c.command);
+  /** What Use ran: the Voice step it opens next looks its presets up, which is not Use's doing. */
+  const useCommands = (from: number) => commands(from).filter((c) => c !== "list_presets");
   const argsOf = (command: string, from = 0) => engine.calls.slice(from).filter((c) => c.command === command).map((c) => c.args);
   const presetIds = (t: Track | undefined) => (t?.plugins ?? []).map((p) => p.preset?.id);
 
   async function boot(opts: EngineOpts = {}) {
     engine = makeEngine(opts);
+    // The listening read goes straight over the bridge in the app; here, to the fake engine.
+    __setBeatListenForTests((command, args) => engine.exec(command, args ?? {}));
     useStore.setState({
       snapshot: engine.snapshot(),
       exec: engine.exec as unknown as typeof initialStore.exec,
@@ -352,6 +367,7 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     vi.mocked(pickFiles).mockReset().mockResolvedValue({ ok: false, files: [] });
     window.localStorage.removeItem(PROGRESS_KEY);
     __resetStartMemoryForTests();
+    __resetBeatSuggestForTests();
     __resetLaunchForTests();
     __resetSpeakerGuardForTests();
     useSettings.getState().reset();
@@ -425,24 +441,172 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
   });
 
   // ── beat ────────────────────────────────────────────────────────────────────────────
-  it("Beat: a chosen file lands on the Beat track at bar 1, the tempo is proposed, ÷2 and ×2 nudge it, and Use sets tempo and loop", async () => {
+  it("Beat: a chosen file lands on the Beat track at bar 1, tempo and key are proposed, ÷2 and ×2 nudge it, and Use writes tempo, tuner key, song key and loop", async () => {
     await boot();
     vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/my beat.wav"] });
-    const from = engine.calls.length;
+    let from = engine.calls.length;
     await click("v3-check-choose");
     expect(argsOf("import_clip", from)).toEqual([{ file: "/music/my beat.wav", trackId: song().beat.id, startSeconds: 0 }]);
     expect(song().beat.clips).toHaveLength(1);
     expect(song().lead.clips).toHaveLength(0);
-    expect(must("v3-check-tempo-line").textContent).toContain("88");
+    // One listen, and it is a read: nothing between the import and the proposal edits the song.
+    expect(argsOf("detect_clip_analysis", from)).toEqual([{ clipId: song().beat.clips[0]!.id }]);
+    expect(commands(from)).not.toContain("detect_clip_bpm");
+    expect(must("v3-check-tempo-line").textContent).toBe("Suggested: 88 BPM, F minor.");
+    expect(must<HTMLSelectElement>("v3-check-beat-key").value).toBe("F");
+    expect(must<HTMLSelectElement>("v3-check-beat-scale").value).toBe("Minor");
     await click("v3-check-bpm-half");
     expect(must<HTMLInputElement>("v3-check-bpm").value).toBe("44");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 44 BPM, F minor");
     await click("v3-check-bpm-double");
     expect(must<HTMLInputElement>("v3-check-bpm").value).toBe("88");
+    // The button names everything it writes.
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM, F minor");
+    expect(engine.state.tempo).toBe(120);
+    expect(engine.state.key).toBeNull();
+
+    from = engine.calls.length;
     await click("v3-check-bpm-confirm");
+    const takesId = engine.byName("Lead vocal · Takes")!.id;
+    // Tempo and the tuner on Lead and Takes inside ONE batch (one ⌘Z), then the song's key
+    // (a preference), then the loop (machine state).
+    expect(useCommands(from)).toEqual([
+      "batch_begin", "set_tempo",
+      "set_plugin_param", "set_plugin_param", "set_plugin_param", "set_plugin_param",
+      "batch_end", "set_key", "set_transport",
+    ]);
+    expect(argsOf("batch_begin", from)).toEqual([{ name: "Beat tempo and key" }]);
+    const params = argsOf("set_plugin_param", from);
+    expect(params.map((a) => [a.trackId, a.paramIndex])).toEqual([[song().lead.id, 0], [song().lead.id, 1], [takesId, 0], [takesId, 1]]);
+    for (const i of [0, 2]) expect(params[i]!.value).toBeCloseTo(5 / 11, 6);   // F
+    for (const i of [1, 3]) expect(params[i]!.value).toBe(1);                  // Minor
+    expect(argsOf("set_key", from)).toEqual([{ tonic: "F", mode: "minor" }]);
     expect(engine.state.tempo).toBe(88);
+    expect(engine.state.key).toEqual({ tonic: "F", mode: "minor" });
     expect(engine.state.transport.loopEnd).toBeCloseTo(BEAT_SECONDS, 3);
     expect(stateOf("beat")).toBe("done");
     expect(currentItem()).toBe("voice");
+    // Back on the Beat step: what the song now holds, and no button left to press.
+    await click("v3-check-item-beat");
+    expect(must("v3-check-tempo-line").textContent).toBe("Your beat is at 88 BPM. The song's key is F minor.");
+    expect(el("v3-check-bpm-confirm")).toBeNull();
+  });
+
+  it("Beat: an edited key is what Use writes, and No key writes the tempo alone", async () => {
+    await boot();
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    await choose("v3-check-beat-key", "G#/Ab");
+    await choose("v3-check-beat-scale", "Major");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM, G#/Ab major");
+    await choose("v3-check-beat-scale", "none");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM");
+    expect(must<HTMLSelectElement>("v3-check-beat-key").disabled).toBe(true);
+    const from = engine.calls.length;
+    await click("v3-check-bpm-confirm");
+    expect(useCommands(from)).toEqual(["batch_begin", "set_tempo", "batch_end", "set_transport"]);
+    expect(engine.state.key).toBeNull();
+    expect(stateOf("beat")).toBe("done");
+  });
+
+  it("Beat: the key chosen in the menus reaches the tuner and the song", async () => {
+    await boot();
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    await choose("v3-check-beat-key", "G#/Ab");
+    await choose("v3-check-beat-scale", "Major");
+    const from = engine.calls.length;
+    await click("v3-check-bpm-confirm");
+    const params = argsOf("set_plugin_param", from);
+    expect(params).toHaveLength(4);
+    for (const i of [0, 2]) expect(params[i]!.value).toBeCloseTo(8 / 11, 6);   // G#/Ab
+    for (const i of [1, 3]) expect(params[i]!.value).toBe(0.5);                // Major
+    expect(argsOf("set_key", from)).toEqual([{ tonic: "G#", mode: "major" }]);
+  });
+
+  it("Beat: no key heard (drums only) proposes the tempo alone and says so", async () => {
+    await boot({ analysis: { key: null } });
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/drums.wav"] });
+    await click("v3-check-choose");
+    expect(must("v3-check-tempo-line").textContent).toBe("Suggested: 88 BPM. Couldn't hear a key.");
+    expect(must<HTMLSelectElement>("v3-check-beat-scale").value).toBe("none");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM");
+    const from = engine.calls.length;
+    await click("v3-check-bpm-confirm");
+    expect(useCommands(from)).toEqual(["batch_begin", "set_tempo", "batch_end", "set_transport"]);
+  });
+
+  it("Beat: a key the engine was not sure of is asked, not told, and still pre-selected", async () => {
+    await boot({ analysis: { key: { tonic: "D", mode: "major", confidence: 0.4, margin: 0.03 } } });
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    expect(must("v3-check-tempo-line").textContent).toBe("Suggested: 88 BPM. Not sure about the key. Sounds like D major?");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM, D major");
+  });
+
+  it("Beat: a key that was nearly a coin toss (margin under 0.02) is named in the line but the form starts on No key", async () => {
+    await boot({ analysis: { key: { tonic: "D", mode: "major", confidence: 0.4, margin: 0.01 } } });
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    expect(must("v3-check-tempo-line").textContent).toBe("Suggested: 88 BPM. Not sure about the key. Sounds like D major?");
+    expect(must<HTMLSelectElement>("v3-check-beat-scale").value).toBe("none");
+    expect(must<HTMLSelectElement>("v3-check-beat-key").value).toBe("D");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM");
+    const from = engine.calls.length;
+    await click("v3-check-bpm-confirm");
+    expect(useCommands(from)).not.toContain("set_key");
+    expect(useCommands(from)).not.toContain("set_plugin_param");
+  });
+
+  it("Beat: a beat that could not be listened to at all still takes a typed tempo", async () => {
+    await boot({ refuse: (c) => (c.command === "detect_clip_analysis" ? "cannot read the audio file" : null) });
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    expect(must("v3-check-tempo-line").textContent).toBe("Couldn't hear the tempo. Type it; it's often in the file name. Couldn't hear a key.");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 120 BPM");
+  });
+
+  it("Beat: after Hear it with the click the tempo is already its own undo step, so Use holds only the tuner key", async () => {
+    await boot();
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    let from = engine.calls.length;
+    await click("v3-check-preview");
+    // The preview's set_tempo is a plain command: no batch around it.
+    expect(commands(from)).toEqual(["set_tempo", "set_transport", "set_metronome", "set_transport"]);
+    expect(engine.state.tempo).toBe(88);
+    from = engine.calls.length;
+    await click("v3-check-bpm-confirm");
+    const inBatch = commands(from).slice(commands(from).indexOf("batch_begin") + 1, commands(from).indexOf("batch_end"));
+    expect(inBatch).toEqual(["set_plugin_param", "set_plugin_param", "set_plugin_param", "set_plugin_param"]);
+    expect(commands(from)).not.toContain("set_tempo");
+    expect(argsOf("set_key", from)).toEqual([{ tonic: "F", mode: "minor" }]);
+    expect(stateOf("beat")).toBe("done");
+  });
+
+  it("Beat: with the step open, the sample browser's Import and a dragged row are the beat too", async () => {
+    await boot();
+    expect(must("v3-checklist").dataset.current).toBe("beat");
+    const from = engine.calls.length;
+    let taken = false;
+    await act(async () => { taken = await offerToBeatStep("/samples/dark loop.wav", "dark loop.wav"); });
+    await settle();
+    expect(taken).toBe(true);
+    // On the Beat track at bar 1, whatever was selected, and listened to once: the inline form.
+    expect(argsOf("import_clip", from)).toEqual([{ file: "/samples/dark loop.wav", trackId: song().beat.id, startSeconds: 0 }]);
+    expect(song().beat.clips).toHaveLength(1);
+    expect(argsOf("detect_clip_analysis", from)).toEqual([{ clipId: song().beat.clips[0]!.id }]);
+    expect(must("v3-check-tempo-line").textContent).toBe("Suggested: 88 BPM, F minor.");
+    expect(must("v3-check-bpm-confirm").textContent).toBe("Use 88 BPM, F minor");
+    // Use settles the step, so the checklist never keeps asking for a beat that is in the song.
+    await click("v3-check-bpm-confirm");
+    expect(useStartMemory.getState().progress.beat).toBe("done");
+    expect(engine.state.tempo).toBe(88);
+    // The step is closed now: the next file is nobody's beat, it is an ordinary import.
+    expect(must("v3-checklist").dataset.current).not.toBe("beat");
+    await act(async () => { taken = await offerToBeatStep("/samples/other.wav", "other.wav"); });
+    expect(taken).toBe(false);
+    expect(song().beat.clips).toHaveLength(1);
   });
 
   it("Beat: a second beat replaces the first instead of stacking on it", async () => {
@@ -538,6 +702,22 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     expect(engine.state.key).toEqual({ tonic: "A", mode: "minor" });
     expect(commands(from).filter((c) => c === "batch_begin" || c === "batch_end")).toEqual(["batch_begin", "batch_end"]);
     expect(presetIds(song().lead)).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
+  });
+
+  it("Voice: the Tuned card starts from the key the beat set for the song, and from nothing while the key is only the default", async () => {
+    await boot();
+    await click("v3-check-item-voice");
+    await click("v3-check-tuned");
+    // A minor is the engine's default, not a choice: it seeds nothing.
+    expect(must<HTMLSelectElement>("v3-check-key-root").value).toBe("loose");
+    await click("v3-check-item-beat");
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    await click("v3-check-bpm-confirm");
+    expect(currentItem()).toBe("voice");
+    await click("v3-check-tuned");
+    expect(must<HTMLSelectElement>("v3-check-key-root").value).toBe("F");
+    expect(must<HTMLSelectElement>("v3-check-key-scale").value).toBe("Minor");
   });
 
   it("Voice: Hear myself on laptop speakers is the rapper's call, and the guard then stands down", async () => {
