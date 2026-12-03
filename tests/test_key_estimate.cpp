@@ -513,6 +513,9 @@ TEST_CASE ("key estimate: a bass far louder than the chords does not turn a majo
     // than the third the chord really plays, so the tonic chord loses it; the key must
     // still read major from the rest. A dull bass is the hard case: it has almost no fifth
     // partial of its own, so everything the discount takes is the chord's.
+    // (Measured 2026-12-02: it does, with room to spare. Even with the fifth partial
+    // discounted in full, and on a one-chord vamp, root and fifth alone read major. So no
+    // change to the discount share makes this case fail; it guards the mode itself.)
     for (const auto timbre : { Timbre::bright, Timbre::dull })
         for (const int bassMidi : { 24, 36 })
             for (const double db : { 12.0, 18.0 })
