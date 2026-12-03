@@ -34,6 +34,7 @@ target_sources(MoshTests PRIVATE
     test_track_preset.cpp
     test_plugin_scan_progress.cpp
     test_moshfx_dsp.cpp
+    test_moshfx_ott.cpp
     # Low/high-pass slope: the Butterworth cascade MoshLowPassPlugin runs
     # (plugins/moshfx/MoshFilterDesign.h, header-only, juce_audio_basics).
     test_lowpass_design.cpp

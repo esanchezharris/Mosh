@@ -1,12 +1,16 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { builtinPlugin } from "../../mock/builtins";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { OTT_NEW_INSERT_DEPTH, applyNewInsertDefaults, builtinPlugin } from "../../mock/builtins";
 import { useStore } from "../../store";
 import type { OttMeter, Plugin } from "../../types";
 import { OTT_CLIP_HOLD_MS, ottPanelDef } from "./OttPanel";
 import {
-  OTT_LEVEL_AXIS, fmtAmount, ottBandView, ottGainDb, ottMeterOf, ottOutputOnly, ottSettings, ottSummary, ottTaus, OTT_SUMMARY_CHARS,
+  OTT_LAW, OTT_LEVEL_AXIS, fmtAmount, ottBandView, ottDynamicGainDb, ottGainDb, ottMakeupDb, ottMeterOf, ottOutputOnly, ottPreGainDb,
+  ottSettings, ottSummary, ottTaus, OTT_SUMMARY_CHARS,
 } from "./ott";
 import type { PanelProps } from "./types";
 
@@ -16,6 +20,83 @@ function ott(norms: Record<number, number> = {}): Plugin {
   const p = builtinPlugin("moshOTT", 0)!;
   return { ...p, params: p.params.map((q) => (q.index in norms ? { ...q, value: norms[q.index] } : q)) };
 }
+
+// The measured law. Both languages are held to the same committed points: MoshTests reads
+// tests/fixtures/ott/law-points.json ([moshfx][ott][reference]) and so does this.
+describe("Mosh OTT measured law (MoshOTTDsp.cpp ottDynamicGainDb)", () => {
+  type LawFile = { model: Record<string, number | number[] | string>; points: { columns: string[]; rows: number[][] } };
+  const file = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../tests/fixtures/ott/law-points.json");
+  const law = JSON.parse(readFileSync(file, "utf8")) as LawFile;
+
+  it("equals every committed law point", () => {
+    expect(law.points.columns).toEqual(["band", "depthPct", "upPct", "dnPct", "threshPct", "detectorLevelDb", "dynamicGainDb"]);
+    expect(law.points.rows.length).toBe(690);
+    let worst = 0;
+    for (const [band, depthPct, upPct, dnPct, threshPct, level, want] of law.points.rows) {
+      // The measured plugin's Thresh knob moves both thresholds 0.24 dB per % from 100.
+      const got = ottDynamicGainDb(band, level, depthPct / 100, upPct / 100, dnPct / 100, 0.24 * (threshPct - 100));
+      worst = Math.max(worst, Math.abs(got - want));
+    }
+    expect(worst).toBeLessThan(0.01);
+  });
+
+  it("carries the fitted model's constants", () => {
+    const m = law.model as Record<string, number & number[]>;
+    expect(OTT_LAW.crossoverHz[0]).toBeCloseTo(m.f1, 1);
+    expect(OTT_LAW.crossoverHz[1]).toBeCloseTo(m.f2, 1);
+    expect(OTT_LAW.preDb).toBeCloseTo(m.preDb, 2);
+    for (const b of [0, 1, 2]) {
+      expect(OTT_LAW.makeupDb[b]).toBeCloseTo(m.makeupDb[b], 2);
+      expect(OTT_LAW.upThresholdDb[b]).toBeCloseTo(m.upThr[b], 2);
+      expect(OTT_LAW.downThresholdDb[b]).toBeCloseTo(m.dnThr[b], 2);
+      expect(OTT_LAW.downSlope[b]).toBeCloseTo(m.dnSlope[b], 3);
+      expect(OTT_LAW.upSlope).toBeCloseTo(m.upSlope[b], 3);
+    }
+    expect(OTT_LAW.ceilDb).toBe(m.ceilDb);
+    expect(OTT_LAW.floorDb).toBe(m.floorDb);
+  });
+
+  it("has hard knees, a dead zone between the thresholds, and a ceiling applied after Depth", () => {
+    expect(ottDynamicGainDb(1, -36, 1)).toBe(0);                      // between -41.8 and -30.2
+    expect(ottDynamicGainDb(1, -51.8, 1)).toBeCloseTo(7.5, 6);        // 10 dB under: 0.75 dB per dB
+    expect(ottDynamicGainDb(1, -20.2, 1)).toBeCloseTo(-9.9, 6);       // 10 dB over: 0.99 dB per dB
+    expect(ottDynamicGainDb(1, -51.8, 1, 2)).toBeCloseTo(15, 6);      // Upward 200 %
+    expect(ottDynamicGainDb(1, -20.2, 1, 1, 2)).toBeCloseTo(-9.9, 6); // Downward past 100 % adds nothing
+    expect(ottDynamicGainDb(1, -51.8, 0.5)).toBeCloseTo(3.75, 6);     // Depth scales the dB
+    expect(ottDynamicGainDb(1, -200, 1)).toBe(36);
+    expect(ottDynamicGainDb(1, 40, 1)).toBe(-40);
+    expect(ottDynamicGainDb(1, -200, 0.25)).toBeCloseTo(0.25 * 0.75 * 158.2, 6);
+    expect(ottDynamicGainDb(1, -46.8, 1, 1, 1, 5)).toBeCloseTo(7.5, 6); // a threshold offset moves both knees
+    expect(ottDynamicGainDb(1, -31, 1, 1, 1, 5)).toBe(0);
+    expect(ottDynamicGainDb(1, -50, 0)).toBe(0);
+  });
+
+  it("blends the pre gain and the makeup in amplitude with Depth", () => {
+    expect(ottPreGainDb(0)).toBe(0);
+    expect(ottPreGainDb(1)).toBeCloseTo(3.637, 6);
+    expect(ottPreGainDb(0.12)).toBeCloseTo(0.526, 3);
+    expect(ottMakeupDb(1, 1)).toBeCloseTo(5.7, 6);
+    expect(ottMakeupDb(0, 0.12)).toBeCloseTo(2.095, 3);
+    expect(ottMakeupDb(2, 0)).toBe(0);
+  });
+
+  it("the mock sends a new insert at Depth 100 % with thirteen ranged parameters", () => {
+    const fresh = builtinPlugin("moshOTT", 0)!;
+    expect(fresh.params.map((p) => p.name)).toEqual(["Depth", "Time", "Low Gain", "Mid Gain", "High Gain", "Mix", "Output",
+      "In Gain", "Upward", "Downward", "Low Threshold", "Mid Threshold", "High Threshold"]);
+    expect(fresh.params.every((p) => typeof p.min === "number" && typeof p.max === "number")).toBe(true);
+    expect(fresh.params[0].value).toBeCloseTo(0.12, 6);                // the state-less default
+    expect(fresh.params[8]).toMatchObject({ min: 0, max: 2, value: 0.5 });
+    expect(fresh.moshFx).toMatchObject({ kind: "ott", amount: 0.12, timeMs: 120, depth: 0.12, timePct: 100, upward: 1, downward: 1 });
+    const inserted = applyNewInsertDefaults(builtinPlugin("moshOTT", 0)!);
+    expect(inserted.params[0].value).toBe(OTT_NEW_INSERT_DEPTH);
+    expect(inserted.moshFx).toMatchObject({ amount: 1, depth: 1 });
+    expect(OTT_NEW_INSERT_DEPTH).toBe(1);
+    // nothing else is a new-insert special case
+    const gate = builtinPlugin("moshGate", 0)!;
+    expect(applyNewInsertDefaults(structuredClone(gate))).toEqual(gate);
+  });
+});
 
 describe("Mosh OTT maths (MoshOTTDsp.cpp ottGainDb)", () => {
   it("cuts 5.25·Amount dB at a 0 dBFS envelope (4:1 above -20, weighted 0.35)", () => {

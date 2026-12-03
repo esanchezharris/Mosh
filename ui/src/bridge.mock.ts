@@ -15,7 +15,7 @@
 // appear (the swappable seam holds on the web side too).
 
 import { scalePitchClasses } from "./ui/tuner";
-import { ottGainDb } from "./v3/panels/ott";
+import { OTT_AMOUNT_EPS, ottDynamicGainDb, ottPreGainDb } from "./v3/panels/ott";
 import { gateNextOpen } from "./v3/panels/gate";
 import { xfMaxCuts, xfThreshold } from "./v3/panels/xfeedback";
 import type { OutputRoute, AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
@@ -26,7 +26,7 @@ import { TRACK_ICONS, isTrackIconName } from "./trackIconNames";
 import { stepBeats } from "./ui/drumGrid";
 import { transformVelocities, splitmix64 } from "./midi/velocityTransform";
 import { transformNotes, type NoteTransformMode } from "./midi/noteTransform";
-import { BUILTINS, mkParams, builtinParamDisplay, mkBuiltinPlugin, mkBuiltinState, nextMockItemId, STATE_SPECS } from "./mock/builtins";
+import { BUILTINS, mkParams, builtinParamDisplay, mkBuiltinPlugin, mkBuiltinState, nextMockItemId, STATE_SPECS, applyNewInsertDefaults } from "./mock/builtins";
 import { FOUR_OSC_PARAMS, FOUR_OSC_PRESETS, applyFourOscPreset, coerceSetting, fourOscFrom0to1, fourOscSetNorm } from "./mock/fourosc";
 import {
   DEFAULT_KIT, MOCK_KITS, applyDrumLaneGains, importedPathFor, loadKitInto, mockFilePeaks, newSound,
@@ -1294,12 +1294,16 @@ function emitPluginMeters(frames: { track: Track; inDb: number }[], pos: number)
       return [{ ...base, seq: seq(), grDb: Math.max(0, driven - outDb), inDb, outDb }];
     }
     if (pl.type === "moshOTT") {
-      // The engine's exact band law (MoshOTTDsp.cpp, mirrored in panels/ott.ts); gainDb is
-      // the dynamic movement only, without the band's static trim (contract).
-      const amount = phys(pl, 0, 0, 1);
+      // The engine's band law (MoshOTTDsp.cpp ottDynamicGainDb, mirrored in panels/ott.ts
+      // and pinned to tests/fixtures/ott/law-points.json); gainDb is the dynamic movement
+      // only, after Depth, without pre gain, makeup or the band gain (contract). The level
+      // is the band detector's, which sits after In Gain and the Depth-blended pre gain.
+      const depth = phys(pl, 0, 0, 1), inGain = phys(pl, 7, -24, 24), up = phys(pl, 8, 0, 2), down = phys(pl, 9, 0, 1);
       const bands = [-4, -2, -9].map((offset, b) => {
-        const levelDb = Math.max(-100, inDb + offset + 3 * Math.sin(pos * (2 + b)));
-        return { levelDb, gainDb: ottGainDb(levelDb, amount) };
+        const levelDb = Math.max(-100, inDb + inGain + ottPreGainDb(depth) + offset + 3 * Math.sin(pos * (2 + b)));
+        // As the engine: at Depth 0 nothing moves the bands, and the meter shows no level.
+        if (depth <= OTT_AMOUNT_EPS) return { levelDb: -100, gainDb: 0 };
+        return { levelDb, gainDb: ottDynamicGainDb(b, levelDb, depth, up, down, phys(pl, 10 + b, -24, 24)) };
       });
       return [{ ...base, seq: seq(), bands, clipped: false }];
     }
@@ -5484,7 +5488,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const t = findTrack(str(args.trackId)); if (!t) return err(command, "track not found");
       const b = BUILTINS.find((x) => x.type === str(args.type)); if (!b) return err(command, "unknown builtin");
       pushUndo(); t.plugins = t.plugins ?? [];
-      t.plugins.push(mkBuiltinPlugin(b, t.plugins.length));
+      t.plugins.push(applyNewInsertDefaults(mkBuiltinPlugin(b, t.plugins.length)));
       invalidate(); return ok(command);
     }
     case "load_plugin": {
@@ -5597,7 +5601,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // As the engine (masterBusFull): four visible plugins, refused before any undo step.
       if (masterPlugins().length >= MASTER_PLUGIN_CAP) return err(command, "master bus is full");
       pushUndo(); const list = masterPlugins();
-      list.push(mkBuiltinPlugin(b, list.length));
+      list.push(applyNewInsertDefaults(mkBuiltinPlugin(b, list.length)));
       invalidate(); return ok(command, { index: list.length - 1 });
     }
     case "load_master_plugin": {

@@ -437,6 +437,12 @@ export type MoshFxReadout = {
   confidence?: number;
   amount?: number;
   timeMs?: number;
+  /** Mosh OTT ("ott"), additive: Depth 0-1 (the same number as `amount`), Time as a
+   *  percentage of 120 ms, and the upward (0-2) and downward (0-1) strengths. */
+  depth?: number;
+  timePct?: number;
+  upward?: number;
+  downward?: number;
   /** Mosh Gate ("gate"): its threshold (dBFS) and the gain of the closed gate (dB). */
   thresholdDb?: number;
   rangeDb?: number;

@@ -288,6 +288,7 @@ if (MOSH_BUILD_APP)
         src/app/selftest/StartFlowSelfTest.cpp
         src/app/selftest/UserPresetSelfTest.cpp
         src/app/selftest/MoshGateSelfTest.cpp
+        src/app/selftest/MoshOttSelfTest.cpp
         src/app/selftest/RecordingTargetSelfTest.cpp
         src/app/selftest/PluginPanelsSelfTest.cpp
         src/multiplayer/AudioRefValidation.cpp

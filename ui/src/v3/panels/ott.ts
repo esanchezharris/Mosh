@@ -58,6 +58,52 @@ export function ottGainDb(levelDb: number, amount: number, trimDb = 0): number {
   return g;
 }
 
+// ── The measured law (MoshFxDsp.h / MoshOTTDsp.cpp) ──────────────────────────────────
+// The engine's DSP is held to measurements of the plugin it clones (tools/ott-measure,
+// tests/fixtures/ott). These mirror its constants and its gain law; ott.test.ts pins the
+// law to the same law-points.json the engine's tests read. The panel still draws the
+// older picture above (ottGainDb, OTT_THRESHOLD_DB, the 120 Hz / 3.5 kHz labels) until it
+// is rebuilt on these.
+/** Bands are 0 low, 1 mid, 2 high. Thresholds are detector levels in dBFS. */
+export const OTT_LAW = {
+  crossoverHz: [88.31, 2500.18],
+  preDb: 3.637,
+  makeupDb: [10.3, 5.7, 10.3],
+  upThresholdDb: [-40.8, -41.8, -40.8],
+  downThresholdDb: [-33.8, -30.2, -35.5],
+  upSlope: 0.75,
+  downSlope: [0.999, 0.99, 0.99],
+  ceilDb: 36,
+  floorDb: -40,
+  /** Mosh's Time (ms) that is the measured plugin's 100 %. */
+  timeRefMs: 120,
+} as const;
+
+const clampTo = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** The band's dynamic gain (dB) for a detector level: upward below the up threshold,
+ *  downward above the down threshold, hard knees, the sum scaled by Depth and THEN held
+ *  inside the floor and the ceiling. Without pre gain, makeup or the band gain: this is
+ *  the meter's gainDb. `upward` is 0-2, `downward` 0-1 (more changes nothing), and
+ *  `thresholdDb` moves both of the band's thresholds. */
+export function ottDynamicGainDb(band: number, levelDb: number, depth: number, upward = 1, downward = 1, thresholdDb = 0): number {
+  const b = clampTo(Math.trunc(band), 0, 2);
+  const up = Math.max(0, upward) * OTT_LAW.upSlope * Math.max(0, OTT_LAW.upThresholdDb[b] + thresholdDb - levelDb);
+  const down = clampTo(downward, 0, 1) * OTT_LAW.downSlope[b] * Math.max(0, levelDb - (OTT_LAW.downThresholdDb[b] + thresholdDb));
+  return clampTo(clampTo(depth, 0, 1) * (up - down), OTT_LAW.floorDb, OTT_LAW.ceilDb);
+}
+
+/** The pre gain ahead of the detector at a Depth, in dB: an amplitude blend,
+ *  1 + depth·(10^(3.637/20) − 1). */
+export function ottPreGainDb(depth: number): number {
+  return 20 * Math.log10(1 + clampTo(depth, 0, 1) * (10 ** (OTT_LAW.preDb / 20) - 1));
+}
+
+/** The band's makeup at a Depth, in dB (the same kind of blend). */
+export function ottMakeupDb(band: number, depth: number): number {
+  return 20 * Math.log10(1 + clampTo(depth, 0, 1) * (10 ** (OTT_LAW.makeupDb[clampTo(Math.trunc(band), 0, 2)] / 20) - 1));
+}
+
 /** The envelope's time constants (ms) for a Time setting: release = Time, attack =
  *  0.18 × Time, each at least 1 ms (MoshOTTDsp.cpp:68-70). */
 export function ottTaus(timeMs: number): { attackMs: number; releaseMs: number } {

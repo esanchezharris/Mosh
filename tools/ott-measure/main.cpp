@@ -272,24 +272,24 @@ private:
     std::unique_ptr<juce::AudioPluginInstance> instance;
 };
 
-// Mosh's native OTT as it stands, driven by the same knobs.
+// Mosh's native OTT, driven by the same knobs.
 //   Depth %          -> amount 0..1
 //   Time %           -> timeMs = 120 * Time / 100
-//   Upwd/Dnwd %      -> the shipped constants (0.25 / 0.35) scaled by strength / 100, so the
-//                       plugin's defaults map onto what Mosh OTT does today
+//   Upwd/Dnwd %      -> upward / downward = strength / 100 (0 when all three bands' bypass is on)
+//   Thresh %         -> that band's threshold offset, 0.24 dB per % from 100
 //   band Gain        -> lowGainDb / midGainDb / highGainDb
-//   Out Gain         -> outputDb
-//   In Gain          -> a plain gain ahead of the core (the core has no input gain yet)
-//   Thresh, Clean XOV-> not modelled
-// The core is driven directly, so values outside the Mosh plugin's own parameter ranges
-// (a band gain at minimum, Time at 1000 %) reach it unclamped: the measurements need them.
+//   In / Out Gain    -> inGainDb / outputDb
+//   Clean XOV        -> not modelled
+// One core for both channels, as in the plugin. The core is driven directly, so values
+// outside the Mosh plugin's own parameter ranges (a band gain at minimum, Time at 1000 %)
+// reach it unclamped: the measurements need them. Mosh OTT has no latency; `compare`
+// aligns the two for the null.
 class NativeDut final : public Dut
 {
 public:
     bool start (const Knobs& k) override
     {
-        for (auto& c : cores)
-            c.prepare (kRate);
+        core.prepare (kRate);
         change (k);
         return true;
     }
@@ -299,15 +299,20 @@ public:
         knobs = k;
         settings = {};
         settings.amount = (float) (k.depthPct / 100.0);
-        settings.timeMs = (float) (120.0 * k.timePct / 100.0);
+        settings.timeMs = (float) (mosh::moshfx::kOttTimeRefMs * k.timePct / 100.0);
         const bool upOff = k.bypassUp[0] && k.bypassUp[1] && k.bypassUp[2];
         const bool dnOff = k.bypassDn[0] && k.bypassDn[1] && k.bypassDn[2];
-        settings.upward = upOff ? 0.0f : (float) (0.25 * k.upPct / 100.0);
-        settings.downward = dnOff ? 0.0f : (float) (0.35 * k.dnPct / 100.0);
+        settings.upward = upOff ? 0.0f : (float) (k.upPct / 100.0);
+        settings.downward = dnOff ? 0.0f : (float) (k.dnPct / 100.0);
         settings.lowGainDb = (float) k.gainDb[0];
         settings.midGainDb = (float) k.gainDb[1];
         settings.highGainDb = (float) k.gainDb[2];
+        settings.lowThresholdDb = (float) (0.24 * (k.threshPct[0] - 100.0));
+        settings.midThresholdDb = (float) (0.24 * (k.threshPct[1] - 100.0));
+        settings.highThresholdDb = (float) (0.24 * (k.threshPct[2] - 100.0));
         settings.mix = 1.0f;
+        settings.sanityClamp = false;   // the reference passes +14 dBFS tones; Mosh's fault guard sits at +12
+        settings.inGainDb = (float) k.inGainDb;
         settings.outputDb = (float) k.outGainDb;
     }
 
@@ -315,14 +320,11 @@ public:
     {
         if (knobs.bypass)
             return;
-        const auto in = (float) dbToAmp (knobs.inGainDb);
-        for (auto& s : io.l) s *= in;
-        for (auto& s : io.r) s *= in;
         for (std::size_t pos = 0; pos < io.size(); pos += (std::size_t) kBlock)
         {
             const int n = (int) std::min<std::size_t> ((std::size_t) kBlock, io.size() - pos);
-            cores[0].processBlock (io.l.data() + pos, n, settings);
-            cores[1].processBlock (io.r.data() + pos, n, settings);
+            float* channels[2] = { io.l.data() + pos, io.r.data() + pos };
+            core.processBlock (channels, 2, n, settings);
         }
     }
 
@@ -331,7 +333,7 @@ public:
 private:
     Knobs knobs;
     mosh::moshfx::OTTSettings settings;
-    std::array<mosh::moshfx::OTTCore, 2> cores;
+    mosh::moshfx::OTTCore core;
 };
 
 // ── Stimuli and analysis ──────────────────────────────────────────────────────

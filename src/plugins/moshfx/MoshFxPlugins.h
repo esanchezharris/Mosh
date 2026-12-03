@@ -136,11 +136,19 @@ public:
     /** `{ bands: [{levelDb, gainDb}] x3 (low, mid, high), clipped }` — see MoshLiveMetered. */
     juce::var takeLiveMeters() override;
 
+    /** Parameters, in snapshot order. 0-6 are the original seven (ids, state properties and
+        ranges unchanged, so stored projects and automation still mean what they meant);
+        7-12 arrived with the measured DSP. The snapshot publishes at most 16 per plugin. */
+    static constexpr int kNumParams = 13;
+
 private:
-    juce::CachedValue<float> amountValue, timeValue, lowGainValue, midGainValue, highGainValue, mixValue, outputValue;
-    te::AutomatableParameter::Ptr amountParam, timeParam, lowGainParam, midGainParam, highGainParam, mixParam, outputParam;
-    std::array<moshfx::OTTCore, 8> cores;
-    // maxima: band envelope peaks (low, mid, high; linear), clipped (0/1).
+    juce::CachedValue<float> amountValue, timeValue, lowGainValue, midGainValue, highGainValue, mixValue, outputValue,
+                             inGainValue, upwardValue, downwardValue, lowThresholdValue, midThresholdValue, highThresholdValue;
+    te::AutomatableParameter::Ptr amountParam, timeParam, lowGainParam, midGainParam, highGainParam, mixParam, outputParam,
+                                  inGainParam, upwardParam, downwardParam, lowThresholdParam, midThresholdParam, highThresholdParam;
+    // One core for every channel: the bands' detectors are shared (stereo-linked).
+    moshfx::OTTCore core;
+    // maxima: band detector peaks (low, mid, high; linear), clipped (0/1).
     // latest: band gain change in dB (low, mid, high), dynamics ran (0/1).
     moshfx::LiveMeterLatch<4, 4> meter;
 

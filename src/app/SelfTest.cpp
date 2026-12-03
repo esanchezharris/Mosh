@@ -4,6 +4,7 @@
 #include "selftest/StartFlowSelfTest.h"
 #include "selftest/UserPresetSelfTest.h"
 #include "selftest/MoshGateSelfTest.h"
+#include "selftest/MoshOttSelfTest.h"
 #include "selftest/TunedLeadPresetSelfTest.h"
 #include "selftest/VocalPresetSelfTest.h"
 #include "plugins/hosting/SidechainBuses.h"
@@ -20001,6 +20002,14 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // save/reload, the live meter, and an offline render (closed, open, floor). Opens its
     // own project, so it sits here with the other project-opening sections.
     runMoshGateSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Mosh OTT: thirteen parameters, the new-insert Depth, old projects' state, zero
+    // latency, save/reload, the level rise at the old defaults, and an offline render
+    // against the reference's static curves. Opens its own project.
+    runMoshOttSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });

@@ -20,6 +20,7 @@
 #include "PluginState.h"
 #include "plugins/hosting/SidechainBuses.h"
 #include "plugins/moshfx/MoshDelayLinePlugins.h"
+#include "plugins/moshfx/MoshFxPlugins.h"
 #include "ScanProgress.h"
 #include "state/Ids.h"
 #include "files/ImportCopy.h"
@@ -285,6 +286,18 @@ juce::var MoshOps::cmdListBuiltins (const juce::var&)
     return okResult ("list_builtins", var (data));
 }
 
+// A NEWLY inserted Mosh OTT starts at the Depth the plugin it is measured from starts at
+// (100 %), where the plugin's own state-less default is the old, mild 0.12 that stored
+// projects were saved against. Called between beginTxn and insertPlugin, so the write is
+// part of the insert's one undo step; setParameter writes the parameter AND its attached
+// CachedValue (see the highpass note in cmdLoadBuiltin).
+static void applyNewInsertDefaults (te::Plugin& plugin, const juce::String& type)
+{
+    if (type == MoshOTTPlugin::xmlTypeName)
+        if (auto depth = plugin.getAutomatableParameterByID ("amount"))
+            depth->setParameter (moshfx::kOttNewInsertDepth, juce::sendNotification);
+}
+
 juce::var MoshOps::cmdLoadBuiltin (const juce::var& args)
 {
     eng.saveIfDirty();   // A2 — pre-risky-op save (recovery point if instantiation crashes)
@@ -320,6 +333,7 @@ juce::var MoshOps::cmdLoadBuiltin (const juce::var& args)
             lp->frequency->setParameter (180.0f, juce::sendNotification);
         }
     }
+    applyNewInsertDefaults (*plugin, type);
 
     int index = (int) args.getProperty ("index", -1);
     if (index < 0) index = track->pluginList.getPlugins().size();   // append
@@ -1346,6 +1360,7 @@ juce::var MoshOps::cmdLoadMasterBuiltin (const juce::var& args)
             lp->frequency->setParameter (180.0f, juce::sendNotification);
         }
     }
+    applyNewInsertDefaults (*plugin, type);
 
     auto& list = eng.edit().getMasterPluginList();
     const int boundary = masterVisibleBoundary();
