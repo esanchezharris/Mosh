@@ -160,7 +160,12 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         const auto tracks = ops.snapshot().getProperty ("tracks", var());
         for (int i = 0; i < tracks.size(); ++i)
             if (tracks[i].getProperty ("id", var()).toString() == tid)
-                return tracks[i].getProperty ("plugins", var())[index];
+            {
+                const var plugins = tracks[i].getProperty ("plugins", var());   // a copy: never index a temporary
+                if (auto* list = plugins.getArray(); list != nullptr && index >= 0 && index < list->size())
+                    return list->getReference (index);
+                return {};
+            }
         return {};
     };
     auto sandboxVar = [&] (int index) { return pluginVar (index).getProperty ("sandbox", var()); };
@@ -255,7 +260,9 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         inst->getStateInformation (got);
         check (got.toString().contains ("trim=0.5") && got.toString().contains ("gain=0.25"),
                "the new helper holds the chunk and the parameter value (" + got.toString() + ")");
-        check (std::abs ((double) pluginVar (index).getProperty ("params", var())[0].getProperty ("value", -1.0) - 0.25) < 1.0e-6,
+        const var params = pluginVar (index).getProperty ("params", var());
+        const var gain = params.size() > 0 ? params[0] : var();
+        check (std::abs ((double) gain.getProperty ("value", -1.0) - 0.25) < 1.0e-6,
                "the snapshot still reads gain 0.25");
     }
     check (undoSteps() == steps, "a restart adds no undo step (" + String (undoSteps() - steps) + ")");
