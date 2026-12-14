@@ -1,124 +1,133 @@
-# DAWN Companion Design System
+# Moshi phone pad design contract (V3)
 
-## 1. Atmosphere & Identity
+The pad served at `/pad` wears the V3 look: the compact dark studio of the desktop
+shell, on a phone. It replaced the warm-paper DAWN companion look on 2026-12-03. Only
+the stylesheet and the `theme-color` changed; every id, label, `data-id`, command and
+policy is what it was (`view.ts` binds by id and sets `body[data-state]`, nothing else).
 
-A pocket hardware controller resting on warm studio paper. The signature is the
-contrast between a dark recessed chassis and five tactile, color-coded pads; lime
-light communicates position, focus, and current pending material.
+## 1. Identity
 
-## 2. Color
+Flat dark surfaces, 1px lines, lime for the primary action, red for recording. No
+paper, no gradients, no shadows. The state is always written in the banner; colour
+only repeats it.
 
-| Role | Token | Value | Usage |
+## 2. Colour
+
+The values are copies of `ui/src/v3/tokens.css` (the first `.v3-shell { … }` block),
+written as literals in `src/styles.css`. The pad is a separate single-file bundle:
+`tokens.css` is scoped to `.v3-shell`, and a file outside `ui/src/phonepad/` is not an
+input to the staging freshness check (`cmake/BuildCompanion.cmake`), so it is not
+imported. `tests/v3Parity.test.ts` fails when a copy drifts: **change `tokens.css` and
+the pad together.**
+
+| Pad token | Value | V3 source | Used for |
 |---|---|---|---|
-| Ground | `--page`, `--page-deep` | `#efe6d5`, `#ded1bb` | Warm page gradient |
-| Chassis | `--surface`, `--surface-2`, `--sunken` | `#18181a`, `#232327`, `#0e0e10` | Banner, pad, navigator |
-| Text | `--text`, `--dim`, `--faint` | Existing warm-white ramp | Primary, secondary, marker text |
-| Accent | `--accent`, `--accent-ink`, `--accent-soft` | Lime ramp | Pending, playhead, focus |
-| Recording | `--rec` | Red | Recording state and disabled-recording navigator |
-| Warning | `--warn` | Amber | Blocked state and persistent reason |
-| Archive | `--region-archive-high`, `--region-archive-low` | Slate blue ramp | Accepted navigator regions |
-| Pending | `--region-pending-high`, `--region-pending-low` | Lime ramp | Current pending navigator region |
-| Navigator state | `--region-pending-stripe`, `--region-pending-border`, `--disabled-chip`, `--rec-line`, `--warn-line` | Semantic overlays | Region texture and disabled badge |
-| Ground warning | `--blocked-ground` | Dark amber | Persistent blocked reason on paper |
+| `--bg` | `#0B0C0C` | `--bg` | Page, `html`, `theme-color` |
+| `--surface` | `#161A1A` | `--surface` | Banner; disabled tiles and controls |
+| `--surface2` | `#1E2424` | `--surface2` | Enabled tiles, fields, small buttons |
+| `--sunken` | `#0E1010` | `--rail` | The pad well behind the tiles |
+| `--text` | `#F2EEE6` | `--text` | Labels, state, `#status` |
+| `--muted` | `#8E928E` | `--muted` | `#entry`, `#sub`, `#connection`, disabled ink |
+| `--fog-label` | `#6E7270` | `--fog-label` | The 10px tile marker |
+| `--fog-line` | `#2A2E2E` | `--fog-line` | Quiet borders |
+| `--line` | `#3A4040` | `--line` | Field and Stop borders |
+| `--accent` | `#C6F542` | `--accent` | Keep fill, focus outline, PLAY state |
+| `--accent-ink` | `#0B0C0C` | `--v2-accent-ink` | Ink on the Keep fill |
+| `--record` | `#E0342C` | `--record` | REC banner and state, the Record tile while recording |
+| `--record-ink` | `#FF8B7A` | `--v2-rec` | Small red text (the idle Record marker) |
+| `--warn` | `#E8C15A` | `--warn` | Again border and label |
+| `--mono` | V3 stack | `--mono` | State, tiles, fields |
+| `--ease-out` | `cubic-bezier(0.23, 1, 0.32, 1)` | `--ease-out` | Press |
 
-Colors carry state. Pending and archive regions must remain distinguishable
-without relying on position; blocked/recording state never uses opacity alone.
+`--rec-idle` `#3A2020` and `--rec-idle-line` `#5A2A26` are the desktop transport's idle
+record button (`ui/src/v3/shell.css`, `.tp .rec`); they are literals there too, so the
+parity test does not cover them.
 
-## 3. Typography
+**Dark only, lime only.** V3 has no light theme, so the pad ignores
+`prefers-color-scheme`. The desktop's four colorways are not mirrored: the phone cannot
+learn the desktop's choice without a new field in `/api/state`. This is an explicit
+exemption from "honor all four colorways" in `ui/src/v3/DESIGN.md`.
 
-| Level | Size | Weight | Usage |
+No `color-mix()` (it needs iOS 16.2 and the bundle does not downlevel CSS).
+
+## 3. Type
+
+| Level | Size | Weight | Use |
 |---|---:|---:|---|
-| State | 21px | 900 | Banner state |
-| Pad label | 20px | 900 | Primary action |
-| Compact pad label | 15px | 900 | Record/stop |
-| Subtitle | 12px | 400 | Pad explanation and banner metadata |
-| Marker | 10px | 400 | Pad action marker |
+| State | 21px | 900 | Banner |
+| Tile label | 20px (17px on short screens) | 900 | Keep, Again, Play All |
+| Record label | 19px on every screen | 900 | Put Me In |
+| Stop label | 17px | 900 | Stop |
+| Field | 16px | 400 | Select and number inputs (Safari zooms the page when a focused field is under 16px) |
+| Small button | 13px | 600 | Start, Go, Set, Review |
+| Small | 12px | 400 | Sub-labels, context, status |
+| Marker | 10px | 400 | Tile marker |
 
-Primary UI uses the system sans stack; controller labels and state use
-`ui-monospace, "SF Mono", Menlo, monospace`. Small type is reserved for terse,
-high-contrast metadata, never instructions or the only expression of state.
+No tile label is under 17px. Mono is the V3 stack verbatim. The body font is
+`-apple-system, "SF Pro Text", system-ui, Arial, sans-serif`, which differs from V3's
+(`"SF Pro Text", Inter, system-ui, …`) on purpose: on an iPhone the system font is the
+right face, and the pad loads no web font.
 
-## 4. Spacing & Layout
+## 4. Layout
 
-The base unit is 4px. Existing 8/12/16px clusters define the vertical rhythm;
-10px is the compact hardware-grid gutter. The shell is capped at 430px and
-centered at larger viewports. The two-column pad grid, header, edit bar, and
-navigator must stay fully visible at 375x812, 768x1024, and 1280x900.
+One column capped at 430px, centred on larger screens. The pad grid fills the rest of
+the dynamic viewport with a 340px minimum. All four safe-area insets are padded
+(`viewport-fit=cover`). Below 720px of height (roughly what Safari leaves with its
+toolbars showing) the page scrolls instead of squeezing and tile labels step down to
+their floors. Tiles are at least 64px tall; every other control is at least 48px.
+Radius is 8px for the banner, pad and tiles, 6px for fields and small buttons.
 
-## 5. Components
+## 5. Buttons
 
-### Status banner
-- **Structure**: state label plus beat/bar and host subtitle.
-- **States**: paused, playing, recording, busy, blocked, disconnected, pending.
-- **Accessibility**: state text is explicit and never color-only.
+| Tile | Enabled | Desktop analogue |
+|---|---|---|
+| Keep | `--accent` fill, `--accent-ink` label | `.btn.pri` |
+| Again | `--surface2`, `--warn` border and label | `.btn` with the warning colour |
+| Play All | `--surface2`, `--fog-line` border, `--text` label | `.btn` |
+| Put Me In (Record) | `--rec-idle` fill, `--rec-idle-line` border, `--text` label | transport record, idle |
+| Stop | `--surface2`, `--line` border, `--text` label | `.btn` |
 
-### Pad tile
-- **Structure**: semantic button, action marker, label, optional subtitle.
-- **Variants**: keep, again, hear, record, stop; the MARKER action exists only in Mosh mode.
-- **States**: default, active, focus-visible, busy-disabled, edit, dragging.
-- **Accessibility**: native button semantics and visible lime focus ring.
+- **Disabled** (any tile): `--surface` fill on the `--sunken` well, `--fog-line` border,
+  `--muted` label. Never opacity alone. With every tile disabled (PAIR PHONE, SETUP
+  NEEDED, DISCONNECTED) the five tiles are still visible as tiles.
+- **Record while recording**: the pad's policy disables Record during a take, and the
+  disabled tile is then filled `--record` with a white label
+  (`body[data-state="REC"] .tile.rec:disabled`). It is a status light, like the desktop
+  transport's record button when it is on; it is not pressable.
+- **Press**: `scale(.97)` over 160ms `--ease-out`; nothing under reduced motion.
+- **Focus**: `outline: 2px solid var(--accent); outline-offset: 2px`, the same rule as
+  the desktop.
+- The desktop Quick record strip and the Booth show the same actions with `.btn`,
+  `.btn.pri` and `.btn.recb`; their colours are theirs and are not changed from here.
 
-### Timeline navigator
-- **Structure**: labelled region, typed region spans, ticks, playhead.
-- **Variants**: Mosh generic regions; Ableton pending and archive regions.
-- **States**: enabled, recording-disabled, blocked-disabled.
-- **Accessibility**: `role="slider"`, an explicit label, beat/second value text,
-  typed region descriptions in an external `aria-describedby` sibling, visible
-  disabled treatment, and Arrow/Home/End keyboard seeking while enabled.
+`#status` is `--text`, not muted: refusals and pairing instructions appear only there.
 
-### Persistent status message
-- **Structure**: live status line below the controller.
-- **States**: transient action feedback or persistent blocked reason.
-- **Accessibility**: `role="status"`; blocking reasons remain present at rest.
+## 6. Accepted debt
 
-## 6. Motion & Interaction
+| Item | Why accepted | Exit |
+|---|---|---|
+| White on `--record` is about 4.47:1 (hand-calculated), just under 4.5 | The Record label is 19px at weight 900, which counts as large text (3:1). The 12px sub-label and the marker on that fill do not pass; they repeat what the banner says in words | Revisit if PHONE-look fails |
+| The 10px tile marker is below AA (4.5:1): `--fog-label` is 3.23:1 on `--surface2` (enabled Again, Play All, Stop) and 3.60:1 on `--surface` (any disabled tile); the 85 % white marker on the `--record` fill is 3.60:1 | On Keep, Again, Play All and Stop it repeats the label. On the Record tile it does not: the marker says RECORD and the label says PUT ME IN, so there the word is carried by the sub-label ("record at cursor": `--text` when enabled, `--muted` on `--surface` at 5.56:1 when disabled, white on `--record` at 4.47:1 during a take) and by the banner | Raise the marker to `--muted`, or drop it |
+| A disabled tile's fill is 1.09:1 against the pad well (`--surface` on `--sunken`); its 1px `--fog-line` border, at 1.39:1, is what draws the tile | V3's own quiet-border values; the tiles show as outlined boxes in every Chrome screenshot. A dim phone screen was not checked. `tests/visual.spec.ts` holds the border to at least 1.3:1 against the well | PHONE-look at low brightness; if the tiles vanish, use `--line` (1.81:1) for the disabled border |
+| 12px sub-labels and status | Terse, redundant with the large labels | Revisit if PHONE-look fails |
 
-Pad press uses the existing 140-150ms transform/filter response; edit reordering
-uses the existing drag controller. The navigator playhead follows pointer input
-immediately; ArrowLeft/ArrowRight step one beat or second, while Home/End seek to
-the timeline boundaries. State styling is static. Reduced-motion disables
-nonessential pad and edit-button transitions.
+## 7. Not in this look
 
-## 7. Depth & Surface
+- The `/web` companion (`ui/src/companion`, DAWN Bridge / legacy Mosh mode) keeps its
+  paper look. It is a different page and was left alone on purpose.
+- The inert fallback page a build without a staged pad serves
+  (`RemoteCompanionServer.cpp`) is unchanged.
+- No `-webkit-touch-callout`, `user-select` or `color-scheme` meta was added.
+- The stylesheet does carry `color-scheme: dark` on `:root`. The paper pad had
+  `color-scheme: light` in the same place; the value was flipped so that what Safari
+  draws itself (the Recordings menu's arrow and picker, the number fields, scrollbars)
+  is drawn for a dark page. No test asserts it and Chrome cannot show what Safari does
+  with it, so those native controls are part of PHONE-look.
 
-Mixed tonal shift, fine borders, inset highlights, and one warm page shadow make
-the controller read as hardware. Semantic navigator treatments live inside the
-existing recessed track and must not add floating-card depth.
+## 8. Verification boundary
 
-## 8. Accessibility Constraints & Accepted Debt
-
-Target WCAG 2.2 AA for state text and controls, with visible focus and no
-color-only state distinctions. Pointer-disabled navigator state must also expose
-ARIA state and plain-language text. The disabled slider remains focusable so its
-lock reason is discoverable, but pointer and keyboard seek commands are ignored.
-
-| Item | Location | Why accepted | Owner / Exit |
-|---|---|---|---|
-| Compact mono metadata remains below 14px | Pad markers and short subtitles | Fixed phone controller with redundant large labels; this round raises the smallest text and contrast | Revisit if physical iPhone legibility gate fails |
-
-## Moshi phone adaptation
-
-This port retains DAWN's warm paper, recessed chassis, color ramps, two-column
-five-pad hierarchy and system-mono labels. The reference is the owner's
-`ready-375x812.png` archived 2026-08-23. This is a functional port, not an exact
-pixel clone: desktop-only editing is removed; explicit phase, target, entry,
-preserved-take selection and stopped bar navigation replace the old navigator.
-The cap stays 430px. The header gains a labelled metadata row. The pad fills the
-remaining dynamic viewport with a 340px minimum so short screens scroll safely.
-All touch controls have a 44px minimum hit target, native focus and a 2px lime
-focus ring. Disabled pads desaturate but keep readable labels and explicit status.
-
-New primitives: metadata strip (12px mono); labelled select and number input
-(14px, recessed 12px radius); navigation submit (44px); status footer (12px).
-The two-track extension keeps Play All as a full pad tile, with Review Selected
-Take beside the preserved-take picker as a secondary 44px control. Start and Go
-share the stopped-navigation row; the quarter-note lead-in uses the same recessed
-number input and compact submit treatment. These controls use the existing
-surface, line, type, spacing, focus, disabled, and pressed-state tokens.
-The bar form is disabled while playing/recording/busy. Selection is disabled
-during recording, when all targeted commands bind to the current capture.
-No external fonts, imagery, voice, cloud, metering simulation or paid services.
-
-Accepted visual difference: the always-visible target and preserved-take picker
-consume space previously allocated to pad height. Stop remains a full tile.
-Native-device legibility and same-LAN acceptance are separate from browser QA.
+`tests/visual.spec.ts` asserts computed colours, sizes and font sizes in Chrome at
+375x812 and 375x635, and `tests/v3Parity.test.ts` pins the copied values. That is
+software evidence. Safe-area insets, the status-bar tint, focus zoom, which of the two
+layouts Safari picks, and legibility in a hand are the owner's check on the installed
+app with a real phone: `docs/VERIFICATION.md` PHONE-look.

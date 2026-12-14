@@ -1,92 +1,134 @@
+/* The phone pad in the V3 look. The colours, the mono stack and the easing are copies of
+   ui/src/v3/tokens.css (first `.v3-shell` block), kept as literals because this page is a
+   separate single-file bundle; tests/v3Parity.test.ts fails when the two drift. Dark only,
+   lime colorway only. See ../DESIGN.md. */
 :root {
-  --page: #efe6d5; --page-deep: #ded1bb; --surface: #18181a;
-  --surface-2: #232327; --sunken: #0e0e10; --text: #f1efe8;
-  --dim: rgba(241,239,232,.76); --faint: rgba(241,239,232,.6);
-  --line: rgba(255,255,255,.1); --line-strong: rgba(255,255,255,.2);
-  --ground-text: #16130d; --ground-dim: #605747; --accent: #caff2f;
-  --accent-ink: #111806; --rec: #ff3b5c; --warn: #ffb54d;
-  --shadow: 0 22px 52px rgba(78,61,29,.2);
-  --mono: ui-monospace, "SF Mono", Menlo, monospace;
-  --gap: 10px; --shell: 430px; --radius: 14px; --hit: 44px;
-  --label: 20px; --small: 12px;
-  color-scheme: light;
+  --bg: #0B0C0C;
+  --surface: #161A1A;
+  --surface2: #1E2424;
+  --sunken: #0E1010;
+  --text: #F2EEE6;
+  --muted: #8E928E;
+  --fog-label: #6E7270;
+  --fog-line: #2A2E2E;
+  --line: #3A4040;
+  --accent: #C6F542;
+  --accent-ink: #0B0C0C;
+  --record: #E0342C;
+  --record-ink: #FF8B7A;
+  --rec-idle: #3A2020;
+  --rec-idle-line: #5A2A26;
+  --warn: #E8C15A;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --gap: 10px; --shell: 430px; --radius: 8px; --radius-small: 6px; --hit: 48px;
+  --label: 20px; --label-rec: 19px; --label-stop: 17px; --small: 12px;
+  color-scheme: dark;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+html { background: var(--bg); -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body {
-  background: radial-gradient(120% 88% at 50% -12%, #fff8ec 0%, var(--page) 48%, var(--page-deep) 100%);
-  color: var(--text); font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, "SF Pro Text", system-ui, Arial, sans-serif;
   min-height: 100dvh; overscroll-behavior: none;
 }
 button, input, select { font: inherit; }
 button { cursor: pointer; touch-action: manipulation; }
 button:disabled { cursor: default; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 #app {
   width: min(100%, var(--shell)); min-height: 100dvh; height: 100dvh; margin: auto;
   display: flex; flex-direction: column; gap: var(--gap);
-  padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
 }
+
+/* Banner: the state in words, never by colour alone. */
 #banner {
-  flex: 0 0 auto; min-width: 0; border-radius: 18px; padding: 12px 14px;
-  background: var(--surface); border: 1px solid var(--line);
-  box-shadow: var(--shadow), inset 0 1px 0 rgba(255,255,255,.04);
+  flex: 0 0 auto; min-width: 0; border-radius: var(--radius); padding: 12px 14px;
+  background: var(--surface); border: 1px solid var(--fog-line);
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
 #state { font: 900 21px/1.1 var(--mono); letter-spacing: .05em; overflow-wrap: anywhere; }
-#sub { flex: 0 0 auto; font: var(--small)/1.4 var(--mono); color: var(--dim); text-align: right; }
-body[data-state="REC"] #banner { border-color: rgba(255,59,92,.58); box-shadow: 0 0 0 1px rgba(255,59,92,.25), 0 18px 50px rgba(255,59,92,.18); }
-body[data-state="REC"] #state { color: var(--rec); }
-body[data-state="PLAY"] #banner { border-color: rgba(202,255,47,.42); }
+#sub { flex: 0 0 auto; font: var(--small)/1.4 var(--mono); color: var(--muted); text-align: right; }
+body[data-state="REC"] #banner { border-color: var(--record); }
+body[data-state="REC"] #state { color: var(--record); }
+body[data-state="PLAY"] #banner { border-color: var(--accent); }
 body[data-state="PLAY"] #state { color: var(--accent); }
-#context { color: var(--ground-text); font: var(--small)/1.5 var(--mono); padding: 0 3px; }
-#target { font-weight: 750; overflow-wrap: anywhere; }
-#entry { color: var(--ground-dim); }
+
+#context { color: var(--text); font: var(--small)/1.5 var(--mono); padding: 0 3px; }
+#target { font-weight: 700; overflow-wrap: anywhere; }
+#entry { color: var(--muted); }
+
+/* The pad is a sunken well, so a disabled tile (on --surface) still reads as a tile. */
 #pad {
   flex: 1 0 340px; min-height: 340px; display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr);
   grid-template-rows: minmax(124px,1.2fr) minmax(116px,.94fr) minmax(64px,.38fr);
-  gap: var(--gap); padding: 10px; border-radius: 20px; background: var(--surface);
-  border: 1px solid var(--line); box-shadow: var(--shadow), inset 0 1px 0 rgba(255,255,255,.04);
+  gap: var(--gap); padding: 10px; border-radius: var(--radius); background: var(--sunken);
+  border: 1px solid var(--fog-line);
 }
 .tile {
-  appearance: none; border: 1px solid var(--line); border-radius: var(--radius); color: var(--text);
+  appearance: none; border: 1px solid var(--tile-line, var(--fog-line)); border-radius: var(--radius);
+  color: var(--tile-ink, var(--text)); background: var(--tile-bg, var(--surface2));
   font-family: var(--mono); display: flex; flex-direction: column; align-items: flex-start;
-  justify-content: flex-end; gap: 5px; padding: 16px; position: relative;
+  justify-content: flex-end; gap: 5px; padding: 16px; position: relative; text-align: left;
   min-width: 0; min-height: var(--hit); overflow: hidden;
-  background: var(--tile-bg,var(--surface-2)); box-shadow: inset 0 1px 0 rgba(255,255,255,.04);
-  transition: transform 150ms cubic-bezier(.34,1.56,.64,1), filter 140ms;
+  transition: transform 160ms var(--ease-out);
 }
-.tile::before { content: attr(data-id); position: absolute; top: 12px; left: 14px; font-size: 10px; line-height: 1; letter-spacing: .16em; text-transform: uppercase; color: var(--tile-mark,var(--faint)); }
-.tile::after { content: ""; position: absolute; inset: auto 12px 11px; height: 2px; border-radius: 999px; background: var(--tile-line,var(--line-strong)); opacity: .9; }
+.tile::before {
+  content: attr(data-id); position: absolute; top: 12px; left: 14px; font-size: 10px; line-height: 1;
+  letter-spacing: .16em; text-transform: uppercase; color: var(--tile-mark, var(--fog-label));
+}
 .tile .lbl { position: relative; font-size: var(--label); line-height: 1; font-weight: 900; letter-spacing: .11em; text-transform: uppercase; }
-.tile .sub { color: var(--tile-sub,var(--dim)); font-size: var(--small); line-height: 1.3; letter-spacing: .02em; overflow-wrap: anywhere; }
-.tile.keep {
-  --tile-bg: linear-gradient(180deg,rgba(202,255,47,.94),rgba(163,210,34,.92)); --tile-line: rgba(12,18,6,.38);
-  --tile-mark: rgba(12,18,6,.76); --tile-sub: rgba(12,18,6,.9); color: var(--accent-ink); border-color: transparent;
-}
-.tile.again {
-  --tile-bg: linear-gradient(180deg,rgba(255,181,77,.92),rgba(214,126,41,.92)); --tile-line: rgba(38,22,7,.36);
-  --tile-mark: rgba(38,22,7,.8); --tile-sub: rgba(38,22,7,.9); color: #201306; border-color: transparent;
-}
-.tile.hear { --tile-bg: linear-gradient(180deg,rgba(69,74,88,.96),rgba(39,42,52,.96)); --tile-line: rgba(143,160,184,.62); }
-.tile.rec { --tile-bg: linear-gradient(180deg,rgba(70,27,36,.96),rgba(38,19,24,.98)); --tile-line: rgba(255,59,92,.7); --tile-mark: #e9a4b1; }
-.tile.stop { --tile-bg: linear-gradient(180deg,rgba(29,30,35,.98),rgba(15,15,18,.98)); --tile-line: rgba(255,255,255,.22); }
-.tile.rec .lbl, .tile.stop .lbl { font-size: 15px; letter-spacing: .08em; }
-.tile.stop { border-radius: 12px; justify-content: center; padding: 14px; }
-.tile.stop::before { top: 8px; font-size: 9px; }
-.tile:enabled:active { filter: brightness(1.08); transform: translateY(1px) scale(.98); }
-.tile:disabled { filter: saturate(.32); }
-#connection { align-self: center; color: var(--dim); font: var(--small)/1.5 var(--mono); white-space: pre-line; text-align: center; }
-#takes-wrap { display: grid; gap: 5px; font: var(--small)/1.3 var(--mono); color: var(--ground-text); }
+.tile .sub { color: var(--tile-sub, var(--muted)); font-size: var(--small); line-height: 1.3; letter-spacing: .02em; overflow-wrap: anywhere; }
+.tile.keep { --tile-bg: var(--accent); --tile-line: var(--accent); --tile-ink: var(--accent-ink); --tile-mark: rgba(11,12,12,.7); --tile-sub: var(--accent-ink); }
+.tile.again { --tile-line: var(--warn); --tile-ink: var(--warn); --tile-sub: var(--text); }
+.tile.hear { --tile-line: var(--fog-line); }
+.tile.rec { --tile-bg: var(--rec-idle); --tile-line: var(--rec-idle-line); --tile-mark: var(--record-ink); --tile-sub: var(--text); }
+.tile.stop { --tile-line: var(--line); justify-content: center; padding: 14px; }
+.tile.rec .lbl { font-size: var(--label-rec); letter-spacing: .06em; }
+.tile.stop .lbl { font-size: var(--label-stop); letter-spacing: .08em; }
+.tile.stop::before { top: 8px; }
+.tile:enabled:active { transform: scale(.97); }
+
+/* Disabled: no fill, muted ink; never opacity alone. */
+.tile:disabled { --tile-bg: var(--surface); --tile-line: var(--fog-line); --tile-ink: var(--muted); --tile-mark: var(--fog-label); --tile-sub: var(--muted); }
+/* While a take records, Record is disabled (policy.ts) and filled record-red: a status light,
+   like the desktop transport's record button when it is on. */
+body[data-state="REC"] .tile.rec:disabled { --tile-bg: var(--record); --tile-line: var(--record); --tile-ink: #FFFFFF; --tile-mark: rgba(255,255,255,.85); --tile-sub: #FFFFFF; }
+
+#connection { align-self: center; color: var(--muted); font: var(--small)/1.5 var(--mono); white-space: pre-line; text-align: center; }
+
+#takes-wrap { display: grid; gap: 5px; font: var(--small)/1.3 var(--mono); color: var(--text); }
 #takes, #bar, #lead {
-  min-width: 0; width: 100%; min-height: var(--hit); border-radius: 12px; padding: 10px;
-  border: 1px solid var(--line); background: var(--surface); color: var(--text); font: 14px/1.3 var(--mono);
+  min-width: 0; width: 100%; min-height: var(--hit); border-radius: var(--radius-small); padding: 10px;
+  border: 1px solid var(--line); background: var(--surface2); color: var(--text); font: 16px/1.3 var(--mono);
 }
-#takes:disabled, #bar:disabled, #lead:disabled { color: var(--dim); -webkit-text-fill-color: var(--dim); opacity: 1; }
+#takes:disabled, #bar:disabled, #lead:disabled {
+  background: var(--surface); border-color: var(--fog-line);
+  color: var(--muted); -webkit-text-fill-color: var(--muted); opacity: 1;
+}
 .take-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(132px,.7fr); gap: var(--gap); }
-#navigation { display: grid; grid-template-columns: 60px auto minmax(0,1fr) 52px; gap: 8px; align-items: center; font: var(--small)/1.3 var(--mono); color: var(--ground-text); }
-#lead-form { display: grid; grid-template-columns: auto minmax(0,1fr) 52px; gap: 8px; align-items: center; font: var(--small)/1.3 var(--mono); color: var(--ground-text); }
-#go, #home, #set-lead, #hear { min-height: var(--hit); border-radius: 12px; padding: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--text); font: 750 12px/1.2 var(--mono); }
-#go:disabled, #home:disabled, #set-lead:disabled, #hear:disabled { color: var(--dim); }
-#status { min-height: 32px; flex: 0 0 auto; color: var(--ground-text); font: var(--small)/1.4 var(--mono); text-align: center; overflow-wrap: anywhere; }
-@media (max-height:720px) { #app { height: auto; gap: 8px; } .tile { padding: 13px; } .tile .lbl { font-size: 17px; } .tile.rec .lbl, .tile.stop .lbl { font-size: 15px; } }
-@media (prefers-reduced-motion:reduce) { .tile { transition: none; } }
+#navigation { display: grid; grid-template-columns: 60px auto minmax(0,1fr) 52px; gap: 8px; align-items: center; font: var(--small)/1.3 var(--mono); color: var(--text); }
+#lead-form { display: grid; grid-template-columns: auto minmax(0,1fr) 52px; gap: 8px; align-items: center; font: var(--small)/1.3 var(--mono); color: var(--text); }
+#go, #home, #set-lead, #hear {
+  min-height: var(--hit); border-radius: var(--radius-small); padding: 8px;
+  border: 1px solid var(--fog-line); background: var(--surface2); color: var(--text); font: 600 13px/1.2 var(--mono);
+  transition: transform 160ms var(--ease-out);
+}
+#go:enabled:active, #home:enabled:active, #set-lead:enabled:active, #hear:enabled:active { transform: scale(.97); }
+#go:disabled, #home:disabled, #set-lead:disabled, #hear:disabled { background: var(--surface); color: var(--muted); }
+
+/* Refusals and pairing instructions land here, so it is full-strength ink. */
+#status { min-height: 32px; flex: 0 0 auto; color: var(--text); font: var(--small)/1.4 var(--mono); text-align: center; overflow-wrap: anywhere; }
+
+/* Short viewports (Safari with its toolbars showing): the page scrolls instead of squeezing,
+   and labels step down to their floors: 17px, and 19px for Record (white on --record only
+   passes contrast as large text). */
+@media (max-height:720px) {
+  :root { --label: 17px; --label-rec: 19px; --label-stop: 17px; }
+  #app { height: auto; gap: 8px; }
+  .tile { padding: 13px; }
+}
+@media (prefers-reduced-motion:reduce) { .tile, #go, #home, #set-lead, #hear { transition: none; } }
