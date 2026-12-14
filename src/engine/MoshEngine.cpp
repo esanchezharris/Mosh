@@ -3,6 +3,7 @@
 #include "SessionMaintenance.h"
 #include "AudioDeviceStartup.h"
 #include "SessionPaths.h"
+#include "SongRecordings.h"
 #include "SourceRef.h"
 #include "UndoTrace.h"
 #include "state/Migrations.h"
@@ -116,6 +117,25 @@ namespace
             shadowingBuiltInsRegistered = true;
         }
         bool shadowingBuiltInsRegistered = false;
+
+        // REC-FOLDER — a take lands in the song's own folder, "<editDir>/<editStem>
+        // Recordings/<track>_Take_<n>.<ext>", not loose next to the .mosh file (the
+        // default %projectdir% pattern put a song saved in ~/Documents's takes straight into
+        // ~/Documents). WaveInputDevice's getDestinationRecordingFileToTry asks this first
+        // and falls back to its own pattern on an empty File, so a folder that cannot be
+        // made (read-only volume, no edit file yet) still records — where it always did.
+        // Called on the message thread when a recording context is prepared, never on the
+        // audio thread. Pure naming rules: engine/SongRecordings.h.
+        juce::File getFileForNewAudioRecording (te::Track& track, const juce::String& fileExtension) override
+        {
+            if (! track.edit.editFileRetriever)
+                return {};
+            const auto folder = mosh::recordings::folderFor (track.edit.editFileRetriever());
+            if (folder == juce::File() || ! folder.createDirectory().wasOk() || ! folder.hasWriteAccess())
+                return {};
+            return mosh::recordings::nextTakeFile (folder, track.getName(), fileExtension);
+        }
+
         bool shouldOpenAudioInputByDefault() override { return false; }
         // No audio → don't enumerate audio I/O device types (avoids the macOS
         // mic-permission prompt on headless/no-audio launches).
@@ -1331,19 +1351,60 @@ void MoshEngine::consolidateAudioInto (const juce::File& projectDir, const juce:
         return dest;
     };
 
+    // REC-FOLDER — a take in the LEAVING song's "<stem> Recordings" folder is carried into
+    // the new song's own folder under its own name (still "<track>_Take_<n>"), not into
+    // audio/: the new song's takes then sit together, and a Save As beside the old song (same
+    // directory, so localiseInto would leave it in the old song's folder) still gets its own
+    // copy. COPIED, never moved — the song being left still references its files. {} when
+    // the source is not one of the leaving song's takes, or the copy failed.
+    auto carryTake = [&] (const juce::File& src) -> juce::File
+    {
+        auto dest = mosh::recordings::carriedTakeDestination (src, leavingEdit, editPath);
+        if (dest == juce::File() || ! dest.getParentDirectory().createDirectory().wasOk())
+            return {};
+        if (! dest.existsAsFile() && ! src.copyFileTo (dest))
+            return {};
+        return dest;
+    };
+    auto relativeRef = [&] (const juce::File& f)
+    {
+        return f.getRelativePathFrom (editPath.getParentDirectory()).replaceCharacter ('\\', '/');
+    };
+
     for (auto* t : te::getAudioTracks (*editPtr))
     {
         if (t == nullptr) continue;
 
         for (auto* c : t->getClips())
             if (auto* w = dynamic_cast<te::WaveAudioClip*> (c))
-                if (auto dest = localiseInto (w->getCurrentSourceFile()); dest != juce::File())
+            {
+                auto dest = carryTake (w->getCurrentSourceFile());
+                if (dest == juce::File())
+                    dest = localiseInto (w->getCurrentSourceFile());
+                if (dest != juce::File())
                     // Re-point to a RELATIVE ref so the project dir moves/copies wholesale.
                     // The shared helper stores the path relative to the edit file's PARENT dir
                     // with portable '/' separators (a project saved on Windows must open on a
                     // friend's Mac) — matching the SamplerPlugin sounds below and the
                     // relink/commit paths, and never the edit-FILE-relative "../" form.
                     repointWaveClipSource (*w, dest, editPath.getParentDirectory(), true);
+
+                // REC-FOLDER — a loop-recorded clip's other takes (its TAKES lanes) are files
+                // in the same folder; carry those too, or the new song would keep reaching
+                // back into the old song's folder for every take but the current one. Only
+                // direct-file takes are touched (a ProjectItemID source never resolves to a
+                // file here), and only ones in the leaving song's takes folder.
+                auto takes = w->state.getChildWithName (te::IDs::TAKES);
+                for (int i = 0; i < takes.getNumChildren(); ++i)
+                {
+                    auto take = takes.getChild (i);
+                    const auto stored = take[te::IDs::source].toString();
+                    if (stored.isEmpty())
+                        continue;
+                    if (auto carried = carryTake (resolveAgainstEdit (leavingEdit, stored)); carried != juce::File())
+                        take.setProperty (te::IDs::source, relativeRef (carried), nullptr);
+                }
+            }
 
         // DRM-001 — also consolidate SamplerPlugin sounds (the bundled drum kit and any
         // assign_sample'd user files), re-pointing each to a path RELATIVE to the edit

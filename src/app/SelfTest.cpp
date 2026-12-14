@@ -12,6 +12,8 @@
 #include "selftest/PluginPanelsSelfTest.h"
 #include "engine/MoshEngine.h"
 #include "engine/SessionPaths.h"
+#include "engine/RecordingResidue.h"
+#include "engine/SongRecordings.h"
 #include "moshops/MoshOps.h"
 #include "../moshops/RecordingLanding.h"   // V3-vocal landing rule (pure)
 #include "moshops/AgentMemoryStore.h"
@@ -13805,6 +13807,149 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         quarantined.deleteFile(); old.deleteFile();
         }
 
+    // ─── REC-FOLDER — a take lands in the song's own "<stem> Recordings" folder ───
+    // The 2026-12-13 owner run left "Vocal · Takes_Take_1.wav" … "_Take_18.wav" loose in
+    // ~/Documents: Tracktion's default pattern records next to the .mosh file. Headless we
+    // cannot record, but the decision is ONE engine hook (getFileForNewAudioRecording) that
+    // WaveInputDevice asks before its own pattern, so it is asked here on a real track of
+    // the live Edit. Then: the residue scan reads the new folder (and still the old loose
+    // place), and Save As carries the song's takes — the clip's current source AND its
+    // TAKES lanes — into the new song's folder by copy, leaving the old song's files where
+    // they are. The live landing itself is --v3-vocal-smoke's "Take landing" (it checks
+    // the landed file's folder).
+    section ("REC-FOLDER: takes land in the song's Recordings folder; residue + Save As follow it");
+    {
+        const auto sessionEdit = eng.editFile();
+        const auto projDir = sessionEdit.getParentDirectory();
+        const auto takesDir = mosh::recordings::folderFor (sessionEdit);
+        check (takesDir.getParentDirectory() == projDir
+                   && takesDir.getFileName() == sessionEdit.getFileNameWithoutExtension() + " Recordings",
+               "the song's takes folder is \"<stem> Recordings\" beside the song (" + takesDir.getFullPathName() + ")");
+        takesDir.deleteRecursively();   // idempotent across --selftest runs
+
+        const String trackName = String (CharPointer_UTF8 ("Vocal \xc2\xb7 Takes"));   // the owner's track, middle dot and all
+        const auto tid = cmd (ops, "create_track", args1 ("name", trackName))["data"].getProperty ("trackId", var()).toString();
+        te::AudioTrack* track = nullptr;
+        for (auto* t : te::getAudioTracks (eng.edit()))
+            if (t->itemID.toString() == tid) track = t;
+        check (track != nullptr, "REC-FOLDER track created");
+        if (track != nullptr)
+        {
+            auto& behaviour = eng.engine().getEngineBehaviour();
+            const auto first = behaviour.getFileForNewAudioRecording (*track, ".wav");
+            check (first == takesDir.getChildFile (trackName + "_Take_1.wav"),
+                   "the engine's next take file is <song> Recordings/<track>_Take_1.wav (" + first.getFullPathName() + ")");
+            check (takesDir.isDirectory(), "asking for the take file made the song's takes folder");
+            check (! first.exists(), "the take file itself is not created ahead of the recording");
+            const auto parsed = mosh::residue::parseTakeFileName (first.getFileNameWithoutExtension());
+            check (parsed.has_value() && parsed->trackName == trackName && parsed->take == 1,
+                   "the take name still parses as <track>_Take_<n> (residue + tempo-name readers unchanged)");
+            check (! projDir.getChildFile (trackName + "_Take_1.wav").exists(),
+                   "nothing lands loose next to the song");
+
+            // Take 1 on disk and a quarantined take 2 → the next take is 3, never a reused number.
+            first.replaceWithText ("x");
+            takesDir.getChildFile (trackName + "_Take_2.wav.quarantined-0000abcd").replaceWithText ("x");
+            check (behaviour.getFileForNewAudioRecording (*track, ".wav").getFileName() == trackName + "_Take_3.wav",
+                   "the next take skips a number on disk and one a quarantine rename still holds");
+            first.deleteFile();
+            takesDir.getChildFile (trackName + "_Take_2.wav.quarantined-0000abcd").deleteFile();
+        }
+
+        // Readable takes planted where a crash would leave them: one in the song's folder, one
+        // loose next to the song (a take from before this change).
+        const double rate = eng.edit().engine.getDeviceManager().getSampleRate() > 0.0
+                          ? eng.edit().engine.getDeviceManager().getSampleRate() : 44100.0;
+        auto writeWav = [&] (const File& f, double seconds)
+        {
+            f.deleteFile();
+            WavAudioFormat wav;
+            std::unique_ptr<AudioFormatWriter> w (wav.createWriterFor (new FileOutputStream (f), rate, 1, 24, {}, 0));
+            AudioBuffer<float> buf (1, (int) (rate * seconds));
+            for (int i = 0; i < buf.getNumSamples(); ++i)
+                buf.setSample (0, i, 0.2f * std::sin (0.03f * (float) i));
+            const bool okw = w != nullptr && w->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
+            w.reset();
+            check (okw, "REC-FOLDER fixture written: " + f.getFileName());
+        };
+        const auto folderTake = takesDir.getChildFile (trackName + "_Take_4.wav");
+        const auto laneTake   = takesDir.getChildFile (trackName + "_Take_5.wav");
+        const auto looseTake  = projDir.getChildFile (trackName + "_Take_6.wav");
+        writeWav (folderTake, 0.5);
+        writeWav (laneTake, 0.75);
+        writeWav (looseTake, 0.5);
+
+        auto listedFiles = [&]
+        {
+            StringArray files;
+            auto l = cmd (ops, "list_recording_residue")["data"].getProperty ("residue", var());
+            if (auto* arr = l.getArray())
+                for (auto& e : *arr)
+                    files.add (e.getProperty ("file", var()).toString());
+            return files;
+        };
+        {
+            const auto files = listedFiles();
+            check (files.contains (folderTake.getFullPathName()), "residue lists a take in the song's Recordings folder");
+            check (files.contains (looseTake.getFullPathName()), "residue still lists a loose take next to the song (pre-REC-FOLDER)");
+        }
+
+        // Adopt the folder take: the clip references it IN PLACE (no copy into imports/).
+        auto ad = cmd (ops, "adopt_recording_residue", args1 ("file", folderTake.getFullPathName()));
+        check (ok (ad), "adopt_recording_residue from the song's Recordings folder ok");
+        const auto clipId = ad["data"].getProperty ("clipId", var()).toString();
+        te::WaveAudioClip* wave = nullptr;
+        for (auto* t : te::getAudioTracks (eng.edit()))
+            for (auto* c : t->getClips())
+                if (c->itemID.toString() == clipId) wave = dynamic_cast<te::WaveAudioClip*> (c);
+        check (wave != nullptr && wave->getCurrentSourceFile() == folderTake,
+               "the adopted clip plays the take from the song's folder");
+        check (! listedFiles().contains (folderTake.getFullPathName()), "an adopted take leaves the residue list");
+        if (wave != nullptr)
+        {
+            wave->addTake (folderTake);   // a loop-recorded clip: its lanes are files in the same folder
+            wave->addTake (laneTake);
+        }
+        check (ok (cmd (ops, "save")), "save (REC-FOLDER clip) ok");
+
+        // Save As into a new folder: the song's takes travel into "<new stem> Recordings".
+        auto destDir = selftestTempPath (eng, "recfolder-saveas");
+        destDir.deleteRecursively();
+        const auto destEdit = destDir.getChildFile ("Copy.mosh");
+        check (ok (cmd (ops, "save_as", args1 ("file", destEdit.getFullPathName()))), "save_as (REC-FOLDER) ok");
+        const auto destTakes = destDir.getChildFile ("Copy Recordings");
+        check (destTakes.getChildFile (folderTake.getFileName()).existsAsFile(),
+               "Save As copied the clip's take into the new song's Recordings folder, same name");
+        check (destTakes.getChildFile (laneTake.getFileName()).existsAsFile(),
+               "Save As copied the clip's other take lane too");
+        check (! destDir.getChildFile ("audio").getChildFile (folderTake.getFileName()).exists(),
+               "a take goes to the new song's Recordings folder, not to audio/");
+        check (folderTake.existsAsFile() && laneTake.existsAsFile(),
+               "the old song's takes are copied, never moved (it still references them)");
+        wave = nullptr;
+        for (auto* t : te::getAudioTracks (eng.edit()))
+            for (auto* c : t->getClips())
+                if (c->itemID.toString() == clipId) wave = dynamic_cast<te::WaveAudioClip*> (c);
+        check (wave != nullptr && wave->getCurrentSourceFile() == destTakes.getChildFile (folderTake.getFileName()),
+               "after Save As the clip plays the new song's copy");
+        const auto xml = destEdit.loadFileAsString();
+        // (The track name's middle dot may be written as a character reference, so the check
+        // reads the folder part of the reference only.)
+        check (xml.contains ("\"Copy Recordings/") && ! xml.contains (takesDir.getFullPathName()),
+               "the saved song references its takes relatively, inside its own folder (lanes included)");
+        bool lanesResolve = wave != nullptr;
+        if (wave != nullptr)
+            for (auto take : wave->state.getChildWithName (te::IDs::TAKES))
+                lanesResolve = lanesResolve
+                    && eng.edit().filePathResolver (take[te::IDs::source].toString()).isAChildOf (destTakes);
+        check (lanesResolve, "every take lane resolves into the new song's Recordings folder");
+
+        // Teardown: back to the harness session; the planted files go.
+        check (ok (cmd (ops, "open_project", args1 ("file", sessionEdit.getFullPathName()))), "restored the session edit (REC-FOLDER teardown)");
+        destDir.deleteRecursively();
+        looseTake.deleteFile();
+    }
+
     // ─── TPL-001 — the vocal recording template (new_project template:"vocal") ───
     // Composition only: the recipe is the same commands a producer could issue by hand.
     // What is provable headless is the SHAPE it leaves behind; that the armed track
@@ -21603,6 +21748,9 @@ static void checkTakesLandAsRecorded (MoshEngine& eng, MoshOps& ops)
     recordAndCheck ({ "Plain", "Plain_Take_1", 0.0, 4.0, 0, false });
     check (ordinaryTakeProperties.isNotEmpty(), "an ordinary take landed, to compare the others against ("
                                                     + ordinaryTakeProperties + ")");
+    // REC-FOLDER — the engine wrote the take into the song's own folder, not beside the song.
+    check (takeDir == mosh::recordings::folderFor (eng.editFile()),
+           "the take landed in the song's \"<stem> Recordings\" folder (" + takeDir.getFullPathName() + ")");
 
     // One bar at 60 is 4 s.
     recordAndCheck ({ "Vox 60", "Vox 60_Take_1", 0.0, 4.0 * sessionBpm / 60.0, 0, true });

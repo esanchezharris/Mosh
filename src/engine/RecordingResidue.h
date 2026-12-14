@@ -15,7 +15,11 @@
 //
 // Tracktion's default recording filename pattern is
 //   %projectdir%/%edit%_%track%_Take_%take%.<ext>
-// (EngineBehaviour::getDefaultAudioRecordingFilePattern; Mosh does not override it).
+// (EngineBehaviour::getDefaultAudioRecordingFilePattern). Since REC-FOLDER (2026-12-13) Mosh
+// overrides getFileForNewAudioRecording instead and a take lands in the song's own folder,
+//   <editDir>/<editStem> Recordings/<track>_Take_<n>.<ext>
+// (engine/SongRecordings.h). Takes recorded before that stay loose next to the edit file,
+// so the scan reads both folders (the findResidue overload below).
 
 #include <juce_core/juce_core.h>
 
@@ -246,6 +250,25 @@ enum class Decision { adopt, quarantine };
         if (reasonNotEligible (f, referencedPaths).isEmpty())
             out.add (f);
     std::sort (out.begin(), out.end(), [] (const juce::File& x, const juce::File& y)
+    {
+        return x.getLastModificationTime() > y.getLastModificationTime();
+    });
+    return out;
+}
+
+/** The same scan over several folders (REC-FOLDER: the legacy loose location next to the
+    edit file AND the song's "<stem> Recordings" folder), merged newest first. A folder
+    listed twice, or one that does not exist, adds nothing. */
+[[nodiscard]] inline juce::Array<juce::File> findResidue (const juce::Array<juce::File>& folders,
+                                                          const std::set<juce::String>& referencedPaths)
+{
+    juce::Array<juce::File> out;
+    std::set<juce::String> seen;
+    for (const auto& folder : folders)
+        for (const auto& f : findResidue (folder, referencedPaths))
+            if (seen.insert (f.getFullPathName()).second)
+                out.add (f);
+    std::stable_sort (out.begin(), out.end(), [] (const juce::File& x, const juce::File& y)
     {
         return x.getLastModificationTime() > y.getLastModificationTime();
     });

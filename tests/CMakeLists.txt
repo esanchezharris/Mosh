@@ -81,6 +81,8 @@ target_sources(MoshTests PRIVATE
     test_recording_landing.cpp
     # CAP-001 — recording residue after an unclean exit (engine-free decisions).
     test_recording_residue.cpp
+    # REC-FOLDER — where a take lands: the song's "<stem> Recordings" folder (engine-free).
+    test_song_recordings.cpp
     # Skill Foundry Slice B, Task 1 — stable, persisted take identity. Engine-free
     # (juce_core + juce_data_structures only), same posture as RecordingLanding.h/
     # test_recording_landing.cpp above.
