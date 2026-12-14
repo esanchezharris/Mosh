@@ -161,4 +161,4 @@ function PhaserMini({ plugin, sampleRate }: PanelProps) {
   );
 }
 
-export const phaserPanelDef: PanelDef = { Panel: PhaserPanel, summary: phaserSummary, Mini: PhaserMini };
+export const phaserPanelDef: PanelDef = { Panel: PhaserPanel, summary: phaserSummary, Mini: PhaserMini, needsTrack: true };

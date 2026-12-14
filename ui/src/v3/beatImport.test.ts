@@ -138,6 +138,17 @@ describe("importBeat", () => {
     expect(f.commands()).toEqual(["import_clip"]);   // no remove_clip: the old beat stays
   });
 
+  it("says the Backing track went missing when the engine refuses the trackId ('no track: <id>')", async () => {
+    for (const command of ["import_clip", "import_clip_data"] as const) {
+      const f = fakeExec({ [command]: { ok: false, command, error: "no track: B" } });
+      const source = command === "import_clip" ? { kind: "path" as const, file: "/b.wav" } : { kind: "data" as const, name: "b.wav", dataBase64: "QUJD" };
+      expect(await importBeat(f.exec, source, "B", "c1")).toEqual({
+        ok: false, clipId: null, error: "The Backing track went missing, so the beat wasn't added. Start the song again.",
+      });
+      expect(f.commands()).toEqual([command]);   // nothing landed, so nothing to undo and the old beat stays
+    }
+  });
+
   it("tolerates a previous beat that is already gone", async () => {
     const f = fakeExec({
       remove_clip: { ok: false, command: "remove_clip", error: "no clip" },

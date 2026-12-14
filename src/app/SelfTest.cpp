@@ -2032,6 +2032,330 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "import_clip_data rejects missing dataBase64");
     }
 
+    // ─── DROP-TARGET: an import lands where it was told, or not at all ───
+    // The V3 drop router names the lane under the pointer (trackId) or asks for a fresh
+    // audio track (newTrack). A trackId that does not resolve used to land the clip on the
+    // first audio track without a word; it is now an error raised before any file is
+    // written and before a transaction opens. Omitting both keeps the legacy rule.
+    section ("DROP-TARGET: import lands where told (trackId / newTrack)");
+    {
+        File wav (firstTrack (ops)["clips"][0].getProperty ("sourceFile", var()).toString());
+        check (wav.existsAsFile(), "DROP-TARGET: have a real source WAV");
+        MemoryBlock raw;
+        wav.loadFileAsData (raw);
+        const auto wavB64 = juce::Base64::toBase64 (raw.getData(), raw.getSize());
+
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth   = [&] { return um.getUndoDescriptions().size(); };
+        auto audioTracks = [&] { return (int) te::getAudioTracks (eng.edit()).size(); };
+        auto clipsOn = [&] (const String& id) {
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == id) return (int) t->getClips().size();
+            return -1;
+        };
+        const auto importsDir = eng.sessionDir().getChildFile ("imports");
+        auto importFiles = [&] { return importsDir.getNumberOfChildFiles (File::findFiles); };
+        auto journalTail = [&] () -> var {
+            const auto lines = juce::StringArray::fromLines (
+                eng.sessionDir().getChildFile ("recovery-journal.jsonl").loadFileAsString());
+            for (int i = lines.size(); --i >= 0;)
+                if (lines[i].trim().isNotEmpty()) return JSON::parse (lines[i]);
+            return {};
+        };
+
+        // A second audio track, so "the first audio track" and "the track I named" differ.
+        const auto made = cmd (ops, "create_track", args1 ("name", "Drop Lane"));
+        const auto lane = made["data"].getProperty ("trackId", var()).toString();
+        check (ok (made) && lane.isNotEmpty() && lane != tid, "DROP-TARGET: a second audio track exists");
+
+        // (1) trackId: the clip lands on that track, at the start asked for.
+        {
+            const int firstBefore = clipsOn (tid), laneBefore = clipsOn (lane);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "onlane.wav" }, { "dataBase64", wavB64 },
+                                                                 { "trackId", lane }, { "start", 2.0 } }));
+            check (ok (r), "DROP-TARGET: import_clip_data {trackId} ok");
+            check (r["data"].getProperty ("trackId", var()).toString() == lane && clipsOn (lane) == laneBefore + 1
+                       && clipsOn (tid) == firstBefore,
+                   "DROP-TARGET: the clip is on the named track and not on the first audio track");
+            check (! (bool) r["data"].getProperty ("createdTrack", true), "DROP-TARGET: createdTrack is false for an existing track");
+            double start = -1.0;
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == lane)
+                    for (auto* c : t->getClips())
+                        if (c->itemID.toString() == r["data"].getProperty ("clipId", var()).toString())
+                            start = c->getPosition().getStart().inSeconds();
+            check (std::abs (start - 2.0) < 1.0e-6, "DROP-TARGET: the clip starts where the drop said (2.0 s, got " + String (start) + ")");
+
+            // The drop is journaled as the import_clip it amounts to: the file on disk, never the bytes.
+            const auto tail = journalTail();
+            const auto ja = tail.getProperty ("a", var());
+            check (tail.getProperty ("c", var()).toString() == "import_clip"
+                       && ja.getProperty ("file", var()).toString() == r["data"].getProperty ("file", var()).toString()
+                       && ja.getProperty ("trackId", var()).toString() == lane
+                       && std::abs ((double) ja.getProperty ("startSeconds", -1.0) - 2.0) < 1.0e-6
+                       && ! ja.hasProperty ("dataBase64"),
+                   "DROP-TARGET: the data drop is journaled as a replayable import_clip of the written file (same track and start, no bytes)");
+            // ...and that journaled command does replay onto the same lane.
+            const auto replay = cmd (ops, "import_clip", ja);
+            check (ok (replay) && replay["data"].getProperty ("trackId", var()).toString() == lane && clipsOn (lane) == laneBefore + 2
+                       && replay["data"].getProperty ("file", var()).toString() == ja.getProperty ("file", var()).toString(),
+                   "DROP-TARGET: replaying the journaled entry lands the same file on the same track");
+            cmd (ops, "undo");
+            cmd (ops, "undo");
+            check (clipsOn (lane) == laneBefore, "DROP-TARGET: both imports undone");
+        }
+
+        // (2) newTrack: one transaction creates the track and the clip; one undo removes both.
+        {
+            const int tracksBefore = audioTracks(), depthBefore = undoDepth(), firstBefore = clipsOn (tid);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "fresh loop.wav" }, { "dataBase64", wavB64 },
+                                                                 { "newTrack", true }, { "start", 1.0 } }));
+            check (ok (r), "DROP-TARGET: import_clip_data {newTrack} ok");
+            const auto fresh = r["data"].getProperty ("trackId", var()).toString();
+            check ((bool) r["data"].getProperty ("createdTrack", false) && audioTracks() == tracksBefore + 1
+                       && fresh != tid && fresh != lane && clipsOn (fresh) == 1 && clipsOn (tid) == firstBefore,
+                   "DROP-TARGET: newTrack made one new audio track holding the clip (createdTrack true)");
+            String freshName;
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == fresh) freshName = t->getName();
+            check (freshName == "fresh loop", "DROP-TARGET: the new track is named after the file without its extension (" + freshName + ")");
+            check (undoDepth() == depthBefore + 1, "DROP-TARGET: newTrack import is ONE undo step ("
+                       + String (undoDepth() - depthBefore) + ")");
+            check ((bool) journalTail().getProperty ("a", var()).getProperty ("newTrack", false),
+                   "DROP-TARGET: the journaled entry keeps newTrack");
+            check (ok (cmd (ops, "undo")) && audioTracks() == tracksBefore && clipsOn (fresh) == -1,
+                   "DROP-TARGET: ONE undo removes the clip and the track");
+            check (ok (cmd (ops, "redo")) && audioTracks() == tracksBefore + 1, "DROP-TARGET: redo brings both back");
+            cmd (ops, "undo");
+            check (audioTracks() == tracksBefore, "DROP-TARGET: left as it was");
+
+            // The path-based command takes the same flag.
+            const auto p = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "newTrack", true } }));
+            check (ok (p) && (bool) p["data"].getProperty ("createdTrack", false) && audioTracks() == tracksBefore + 1,
+                   "DROP-TARGET: import_clip {newTrack} creates a track too");
+            check (ok (cmd (ops, "undo")) && audioTracks() == tracksBefore, "DROP-TARGET: ...and one undo removes it");
+        }
+
+        // (3) An unresolved trackId is an error: no clip anywhere, no file written, no transaction.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const int filesBefore = importFiles(), firstBefore = clipsOn (tid), tracksBefore = audioTracks();
+            const auto d = cmd (ops, "import_clip_data", objN ({ { "name", "stray.wav" }, { "dataBase64", wavB64 },
+                                                                 { "trackId", "no-such-track" } }));
+            check (! ok (d) && d.getProperty ("error", var()).toString() == "no track: no-such-track",
+                   "DROP-TARGET: import_clip_data with an unresolved trackId is 'no track: <id>' (" + d.getProperty ("error", var()).toString() + ")");
+            const auto f = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", "no-such-track" } }));
+            check (! ok (f) && f.getProperty ("error", var()).toString() == "no track: no-such-track",
+                   "DROP-TARGET: import_clip with an unresolved trackId is 'no track: <id>'");
+            check (clipsOn (tid) == firstBefore && audioTracks() == tracksBefore,
+                   "DROP-TARGET: the refused imports landed nothing (no silent first-track fallback)");
+            check (importFiles() == filesBefore, "DROP-TARGET: the refused imports wrote no file into imports/");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "DROP-TARGET: the refused imports opened no transaction (undo depth unchanged)");
+
+            const auto both = cmd (ops, "import_clip_data", objN ({ { "name", "both.wav" }, { "dataBase64", wavB64 },
+                                                                    { "trackId", lane }, { "newTrack", true } }));
+            check (! ok (both) && both.getProperty ("error", var()).toString() == "newTrack cannot be combined with trackId"
+                       && undoDepth() == depthBefore && importFiles() == filesBefore && audioTracks() == tracksBefore,
+                   "DROP-TARGET: newTrack with a trackId is refused before anything is written");
+        }
+
+        // (4) No trackId and no newTrack: the legacy rule stands (first audio track).
+        {
+            const int firstBefore = clipsOn (tid);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "legacy.wav" }, { "dataBase64", wavB64 } }));
+            check (ok (r) && r["data"].getProperty ("trackId", var()).toString() == tid && clipsOn (tid) == firstBefore + 1
+                       && ! (bool) r["data"].getProperty ("createdTrack", true),
+                   "DROP-TARGET: with no trackId and no newTrack the clip lands on the first audio track (legacy)");
+            cmd (ops, "undo");
+            check (clipsOn (tid) == firstBefore, "DROP-TARGET: legacy import undone");
+        }
+
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", lane))), "DROP-TARGET: tidy (second track removed)");
+    }
+
+    // ─── CLIP-XTRACK: move_clip to another track, strict trackId ───
+    // Dragging a clip onto another row sends ONE move_clip {clipId, start, trackId}: the
+    // track change and the time move are one transaction, so one undo puts both back. A
+    // trackId that names no track used to be ignored AFTER the time move had landed (ok,
+    // but only half done); it is now refused before a transaction opens.
+    section ("CLIP-XTRACK: move_clip to another track, strict trackId");
+    {
+        File wav (firstTrack (ops)["clips"][0].getProperty ("sourceFile", var()).toString());
+        check (wav.existsAsFile(), "CLIP-XTRACK: have a real source WAV");
+
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        // Where a clip is right now, read from the edit itself: "<trackId>@<start>".
+        auto whereIs = [&] (const String& clipId) -> String {
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                for (auto* c : t->getClips())
+                    if (c->itemID.toString() == clipId)
+                        return t->itemID.toString() + "@" + String (c->getPosition().getStart().inSeconds(), 3);
+            return "nowhere";
+        };
+        auto at = [] (const String& trackId, double start) { return trackId + "@" + String (start, 3); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+
+        const auto madeFrom = cmd (ops, "create_track", args1 ("name", "Xtrack From"));
+        const auto madeTo   = cmd (ops, "create_track", args1 ("name", "Xtrack To"));
+        const auto from = madeFrom["data"].getProperty ("trackId", var()).toString();
+        const auto to   = madeTo["data"].getProperty ("trackId", var()).toString();
+        check (ok (madeFrom) && ok (madeTo) && from.isNotEmpty() && to.isNotEmpty() && from != to,
+               "CLIP-XTRACK: two audio tracks exist");
+
+        const auto imported = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", from }, { "startSeconds", 1.0 } }));
+        const auto clipId = imported["data"].getProperty ("clipId", var()).toString();
+        check (ok (imported) && clipId.isNotEmpty() && whereIs (clipId) == at (from, 1.0),
+               "CLIP-XTRACK: a clip sits on the first track at 1.0 s (" + whereIs (clipId) + ")");
+
+        // (1) Track and time together: one transaction, one undo, one redo.
+        {
+            const int depthBefore = undoDepth();
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 3.0 }, { "trackId", to } }))),
+                   "CLIP-XTRACK: move_clip {start, trackId} ok");
+            check (whereIs (clipId) == at (to, 3.0), "CLIP-XTRACK: the clip is on the other track at 3.0 s (" + whereIs (clipId) + ")");
+            check (undoDepth() == depthBefore + 1, "CLIP-XTRACK: track + time is ONE undo step ("
+                                                   + String (undoDepth() - depthBefore) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: ONE undo puts the clip back on its track at 1.0 s (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "redo")) && whereIs (clipId) == at (to, 3.0),
+                   "CLIP-XTRACK: redo moves both again (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: left as it was");
+        }
+
+        // (2) A straight up/down drag: trackId with the clip's own start keeps the time.
+        {
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 }, { "trackId", to } })))
+                   && whereIs (clipId) == at (to, 1.0),
+                   "CLIP-XTRACK: a track-only move keeps the start (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: ...and one undo returns it");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "trackId", to } })))
+                   && whereIs (clipId) == at (to, 1.0),
+                   "CLIP-XTRACK: trackId with no start also keeps the start (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: ...and undoes");
+        }
+
+        // (3) A trackId that names no track: refused, nothing moved, no transaction.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 5.0 }, { "trackId", "999999" } }));
+            check (! ok (r) && errorOf (r) == "no track: 999999",
+                   "CLIP-XTRACK: an unresolved trackId is 'no track: <id>' (" + errorOf (r) + ")");
+            check (whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: the refused move did not move the clip in time either (" + whereIs (clipId) + ")");
+            check (undoDepth() == depthBefore, "CLIP-XTRACK: the refused move opened no transaction (undo depth unchanged)");
+
+            const auto rippled = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 5.0 }, { "trackId", "999999" }, { "ripple", true } }));
+            check (! ok (rippled) && errorOf (rippled) == "no track: 999999" && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: with ripple, an unresolved trackId is still 'no track'");
+        }
+
+        // (4) The rules that were already there still hold.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 4.0 }, { "trackId", to }, { "ripple", true } }));
+            check (! ok (r) && errorOf (r) == "ripple:true cannot be combined with a move to another track"
+                   && whereIs (clipId) == at (from, 1.0) && undoDepth() == depthBefore,
+                   "CLIP-XTRACK: ripple across a track change is still refused, nothing moved (" + errorOf (r) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 2.0 }, { "trackId", from } })))
+                   && whereIs (clipId) == at (from, 2.0),
+                   "CLIP-XTRACK: naming the clip's own track is a plain move in time (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.5 }, { "trackId", "" } })))
+                   && whereIs (clipId) == at (from, 1.5),
+                   "CLIP-XTRACK: an empty trackId reads as none, like the imports (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 } })))
+                   && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: with no trackId the clip stays on its track (" + whereIs (clipId) + ")");
+        }
+
+        // (5) Multiplayer locks (MP-LOCK-DROP). A drop that creates a track is structural:
+        // the peer's session lock refuses it, as it refuses create_track. A move onto
+        // another track answers to THAT track's lock as well as the clip's own.
+        {
+            auto logicalIdOf = [&] (const String& trackId) -> String {
+                auto snap = ops.snapshot();
+                if (auto* arr = snap["tracks"].getArray())
+                    for (auto& tr : *arr)
+                        if (tr.getProperty ("id", var()).toString() == trackId) return tr.getProperty ("logicalId", var()).toString();
+                return {};
+            };
+            auto syncLocks = [&] (const String& key) {
+                auto* locks = new DynamicObject();
+                if (key.isNotEmpty()) locks->setProperty (juce::Identifier (key), "peer-b");
+                return cmd (ops, "mp_sync_locks", objN ({ { "active", true }, { "selfPeer", "peer-a" }, { "locks", var (locks) } }));
+            };
+            auto trackCount = [&] { return te::getAudioTracks (eng.edit()).size(); };
+            const auto toKey = logicalIdOf (to);
+            check (toKey.isNotEmpty(), "MP-LOCK-DROP: the destination track has a logicalId");
+
+            // The peer holds the session lock.
+            check (ok (syncLocks (mosh::LockManager::sessionKey())), "MP-LOCK-DROP: session locked by the peer");
+            {
+                const int depthBefore = undoDepth(), tracksBefore = trackCount();
+                const auto made = cmd (ops, "create_track", args1 ("name", "Locked Out"));
+                check (! ok (made) && errorOf (made).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: create_track is blocked (" + errorOf (made) + ")");
+                const auto dropped = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "newTrack", true } }));
+                check (! ok (dropped) && errorOf (dropped).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip {newTrack} is blocked the same way (" + errorOf (dropped) + ")");
+                MemoryBlock bytes; wav.loadFileAsData (bytes);
+                const auto data = cmd (ops, "import_clip_data", objN ({ { "name", "locked.wav" }, { "newTrack", true },
+                                                                         { "dataBase64", juce::Base64::toBase64 (bytes.getData(), bytes.getSize()) } }));
+                check (! ok (data) && errorOf (data).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip_data {newTrack} is blocked the same way (" + errorOf (data) + ")");
+                check (trackCount() == tracksBefore && undoDepth() == depthBefore,
+                       "MP-LOCK-DROP: nothing was created and no transaction opened");
+                // The session lock does not own a track: an import onto an existing, free track still lands.
+                const auto onTrack = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", to }, { "startSeconds", 6.0 } }));
+                check (ok (onTrack), "MP-LOCK-DROP: an import onto a free track is still allowed");
+                check (ok (cmd (ops, "undo")), "MP-LOCK-DROP: ...and undone");
+            }
+
+            // The peer holds the DESTINATION track only.
+            check (ok (syncLocks (toKey)), "MP-LOCK-DROP: destination track locked by the peer");
+            {
+                const int depthBefore = undoDepth();
+                const auto moved = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 3.0 }, { "trackId", to } }));
+                check (! ok (moved) && errorOf (moved).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: move_clip onto the peer's track is blocked (" + errorOf (moved) + ")");
+                check (whereIs (clipId) == at (from, 1.0) && undoDepth() == depthBefore,
+                       "MP-LOCK-DROP: the clip did not move and no transaction opened (" + whereIs (clipId) + ")");
+                check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 2.0 } }))) && whereIs (clipId) == at (from, 2.0),
+                       "MP-LOCK-DROP: a move in time on its own free track is still allowed");
+                check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "MP-LOCK-DROP: ...and undone");
+            }
+
+            // An import that names NO track lands on the first audio track, so it answers
+            // to that track's lock.
+            {
+                String firstId;
+                if (auto* first = te::getAudioTracks (eng.edit()).getFirst()) firstId = first->itemID.toString();
+                const auto firstKey = logicalIdOf (firstId);
+                check (firstKey.isNotEmpty(), "MP-LOCK-DROP: the first audio track has a logicalId");
+                check (ok (syncLocks (firstKey)), "MP-LOCK-DROP: first audio track locked by the peer");
+                const int depthBefore = undoDepth();
+                const auto unnamed = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() } }));
+                check (! ok (unnamed) && errorOf (unnamed).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip with no trackId is blocked by the first audio track's lock (" + errorOf (unnamed) + ")");
+                check (undoDepth() == depthBefore, "MP-LOCK-DROP: ...and opened no transaction");
+                const String freeId = firstId == to ? from : to;
+                const auto named = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", freeId }, { "startSeconds", 7.0 } }));
+                check (ok (named), "MP-LOCK-DROP: an import onto a named free track still lands");
+                check (ok (cmd (ops, "undo")), "MP-LOCK-DROP: ...and undone");
+            }
+
+            const auto off = cmd (ops, "mp_sync_locks", objN ({ { "active", false } }));
+            check (ok (off) && ! ops.lockManager().isActive(), "MP-LOCK-DROP: session left, guard off");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 }, { "trackId", to } }))) && whereIs (clipId) == at (to, 1.0)
+                       && ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0),
+                   "MP-LOCK-DROP: with no session the same move lands (and undoes)");
+        }
+
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", from))) && ok (cmd (ops, "remove_track", args1 ("trackId", to))),
+               "CLIP-XTRACK: tidy (both tracks removed)");
+    }
+
     // ─── Stage 3: VST3 hosting + MIDI ───
     section ("Stage 3: VST3 hosting + MIDI");
     auto trackById = [&] (const String& id) -> var {
@@ -4190,6 +4514,197 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "reorder_plugin with a bad from-index errors");
     }
 
+    // ─── PLG-REORDER-GUARD: reorder_plugin decides everything before a transaction ───
+    // The track's fader, metering tap and mute gate sit in the same Tracktion list as the
+    // rack plugins but are hidden from `plugins`. Before this guard a missing or too-large
+    // toIndex appended the plugin after the fader (post-fader, silently), `index` could
+    // address a hidden element, and a move to its own slot recorded a dead undo step.
+    section ("PLG-REORDER-GUARD: toIndex clamp, hidden mixer elements, no-op");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        // The rack as the snapshot shows it: type names in chain order.
+        auto rack = [&] (const String& tid) -> String {
+            StringArray order; auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty ("plugins", var()).getArray())
+                for (auto& p : *arr) order.add (p.getProperty ("type", var()).toString());
+            return order.joinIntoString (",");
+        };
+        auto idxOf = [&] (const String& tid, const String& list, const String& type) -> int {
+            auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty (juce::Identifier (list), var()).getArray())
+                for (auto& p : *arr) if (p.getProperty ("type", var()).toString() == type) return (int) p.getProperty ("index", -1);
+            return -1;
+        };
+        // Raw indices of the rack plugins, lowest and highest.
+        auto rackSpan = [&] (const String& tid) -> std::pair<int, int> {
+            int lo = 1 << 30, hi = -1; auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty ("plugins", var()).getArray())
+                for (auto& p : *arr)
+                { const int i = (int) p.getProperty ("index", -1); lo = juce::jmin (lo, i); hi = juce::jmax (hi, i); }
+            return { lo, hi };
+        };
+        auto reorder = [&] (const String& tid, int index, const var& toIndex) {
+            auto* o = new DynamicObject();
+            o->setProperty ("trackId", tid); o->setProperty ("index", index);
+            if (! toIndex.isVoid()) o->setProperty ("toIndex", toIndex);
+            return cmd (ops, "reorder_plugin", var (o));
+        };
+        auto movedOf = [] (const var& r) { return r["data"].getProperty ("moved", var()); };
+
+        const auto gt = cmd (ops, "create_track", args1 ("name", "Reorder Guard"))["data"].getProperty ("trackId", var()).toString();
+        check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "compressor" }})))
+                   && ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "reverb" }})))
+                   && ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "delay" }}))),
+               "PLG-REORDER-GUARD: three effects loaded");
+        // The first fader touch materialises the hidden fader at the raw end of the list.
+        check (ok (cmd (ops, "set_track_volume", objN ({{ "trackId", gt }, { "db", -3.0 }}))), "PLG-REORDER-GUARD: fader touched");
+        const int faderIdx = idxOf (gt, "mixerPlugins", "volume");
+        const auto span0 = rackSpan (gt);
+        check (rack (gt) == "compressor,reverb,delay", "PLG-REORDER-GUARD: rack is C,R,D (" + rack (gt) + ")");
+        check (faderIdx > span0.second, "PLG-REORDER-GUARD: the hidden fader sits after the rack (fader "
+                   + String (faderIdx) + ", rack " + String (span0.first) + ".." + String (span0.second) + ")");
+
+        // Too-large toIndex: the end of the RACK, never past the fader.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = reorder (gt, idxOf (gt, "plugins", "compressor"), 99);
+            check (ok (r) && (bool) movedOf (r), "PLG-REORDER-GUARD: toIndex 99 is ok and reports moved:true");
+            check (rack (gt) == "reverb,delay,compressor", "PLG-REORDER-GUARD: toIndex 99 lands last in the rack (" + rack (gt) + ")");
+            check (idxOf (gt, "mixerPlugins", "volume") > rackSpan (gt).second && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: ...and still ahead of the fader (rack span unchanged)");
+            check ((int) r["data"].getProperty ("toIndex", -1) == idxOf (gt, "plugins", "compressor"),
+                   "PLG-REORDER-GUARD: the result names the index it landed at");
+            check (undoDepth() == depthBefore + 1, "PLG-REORDER-GUARD: a real move is ONE undo step");
+            check (ok (cmd (ops, "undo")) && rack (gt) == "compressor,reverb,delay" && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: undo restores C,R,D (" + rack (gt) + ")");
+        }
+        // Negative toIndex: the front of the rack, never ahead of a hidden element before it.
+        {
+            const auto r = reorder (gt, idxOf (gt, "plugins", "delay"), -5);
+            check (ok (r) && (bool) movedOf (r) && rack (gt) == "delay,compressor,reverb" && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: a negative toIndex lands first in the rack, span unchanged (" + rack (gt) + ")");
+            check (ok (cmd (ops, "undo")) && rack (gt) == "compressor,reverb,delay", "PLG-REORDER-GUARD: ...and undoes");
+        }
+        // Refusals: nothing moves, no transaction opens.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const auto missing = reorder (gt, idxOf (gt, "plugins", "compressor"), var());
+            check (! ok (missing) && errorOf (missing) == "missing 'toIndex'",
+                   "PLG-REORDER-GUARD: no toIndex is an error, not an append (" + errorOf (missing) + ")");
+            const auto fader = reorder (gt, faderIdx, span0.first);
+            check (! ok (fader) && errorOf (fader) == "that slot is a fixed mixer element",
+                   "PLG-REORDER-GUARD: the hidden fader cannot be moved (" + errorOf (fader) + ")");
+            const int gateIdx = idxOf (gt, "mixerPlugins", "moshTrackMute");
+            const auto gate = reorder (gt, gateIdx, span0.second);
+            check (gateIdx >= 0 && ! ok (gate) && errorOf (gate) == "that slot is a fixed mixer element",
+                   "PLG-REORDER-GUARD: the hidden mute gate cannot be moved (" + errorOf (gate) + ")");
+            check (rack (gt) == "compressor,reverb,delay" && idxOf (gt, "mixerPlugins", "volume") == faderIdx
+                       && idxOf (gt, "mixerPlugins", "moshTrackMute") == gateIdx,
+                   "PLG-REORDER-GUARD: the refusals changed nothing");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "PLG-REORDER-GUARD: the refusals opened no transaction");
+        }
+        // No-ops: ok {moved:false}, no transaction, logged undoable:false.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const int reverbIdx = idxOf (gt, "plugins", "reverb");
+            const auto same = reorder (gt, reverbIdx, reverbIdx);
+            check (ok (same) && movedOf (same).isBool() && ! (bool) movedOf (same),
+                   "PLG-REORDER-GUARD: a move to its own slot is ok {moved:false}");
+            const auto last = cmd (ops, "get_command_log", args1 ("limit", 1))["data"].getProperty ("entries", var());
+            check (last.size() == 1 && last[0].getProperty ("command", var()).toString() == "reorder_plugin"
+                       && last[0].getProperty ("undoable", var()).isBool() && ! (bool) last[0].getProperty ("undoable", var()),
+                   "PLG-REORDER-GUARD: the no-op is logged undoable:false");
+            // The last rack plugin sent "to the end": before the guard this hopped the fader.
+            const auto end = reorder (gt, idxOf (gt, "plugins", "delay"), 99);
+            check (ok (end) && ! (bool) movedOf (end), "PLG-REORDER-GUARD: the last plugin sent to 99 stays put (moved:false)");
+            const auto front = reorder (gt, idxOf (gt, "plugins", "compressor"), -1);
+            check (ok (front) && ! (bool) movedOf (front), "PLG-REORDER-GUARD: the first plugin sent to -1 stays put (moved:false)");
+            check (rack (gt) == "compressor,reverb,delay" && rackSpan (gt) == span0 && idxOf (gt, "mixerPlugins", "volume") == faderIdx,
+                   "PLG-REORDER-GUARD: the no-ops changed nothing (" + rack (gt) + ")");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "PLG-REORDER-GUARD: the no-ops opened no transaction (undo depth unchanged)");
+        }
+        // Alone in the rack: nothing to be ordered against, wherever it is sent.
+        {
+            const auto solo = cmd (ops, "create_track", args1 ("name", "Reorder Solo"))["data"].getProperty ("trackId", var()).toString();
+            check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", solo }, { "type", "compressor" }})))
+                       && ok (cmd (ops, "set_track_volume", objN ({{ "trackId", solo }, { "db", -3.0 }}))),
+                   "PLG-REORDER-GUARD: a one-plugin track with a fader");
+            const int at = idxOf (solo, "plugins", "compressor"), soloFader = idxOf (solo, "mixerPlugins", "volume");
+            const int depthBefore = undoDepth();
+            const auto r = reorder (solo, at, 99);
+            check (ok (r) && ! (bool) movedOf (r) && idxOf (solo, "plugins", "compressor") == at
+                       && idxOf (solo, "mixerPlugins", "volume") == soloFader && undoDepth() == depthBefore,
+                   "PLG-REORDER-GUARD: the only rack plugin sent to 99 stays ahead of the fader, no undo step");
+        }
+        // The fader BETWEEN two rack plugins (touch the fader, then load another plugin):
+        // the span of the other rack plugins then excludes the moved plugin's own slot.
+        // Sending the first to the front, or the last to the end, must not hop the fader.
+        {
+            const auto mid = cmd (ops, "create_track", args1 ("name", "Reorder Mid"))["data"].getProperty ("trackId", var()).toString();
+            check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", mid }, { "type", "compressor" }})))
+                       && ok (cmd (ops, "set_track_volume", objN ({{ "trackId", mid }, { "db", -3.0 }})))
+                       && ok (cmd (ops, "load_builtin", objN ({{ "trackId", mid }, { "type", "delay" }}))),
+                   "PLG-REORDER-GUARD: compressor, fader touch, then delay");
+            const int cAt = idxOf (mid, "plugins", "compressor"), dAt = idxOf (mid, "plugins", "delay"),
+                      fAt = idxOf (mid, "mixerPlugins", "volume");
+            const bool between = cAt < fAt && fAt < dAt;
+            check (between, "PLG-REORDER-GUARD: the hidden fader sits between the two rack plugins (compressor "
+                       + String (cAt) + ", fader " + String (fAt) + ", delay " + String (dAt) + ")");
+            if (between)
+            {
+                const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+                const auto front = reorder (mid, cAt, 0);
+                check (ok (front) && movedOf (front).isBool() && ! (bool) movedOf (front),
+                       "PLG-REORDER-GUARD: fader between: the first plugin sent to 0 stays put (moved:false)");
+                const auto end = reorder (mid, dAt, 99);
+                check (ok (end) && movedOf (end).isBool() && ! (bool) movedOf (end),
+                       "PLG-REORDER-GUARD: fader between: the last plugin sent to 99 stays put (moved:false)");
+                // The fader's own slot is what a drag onto the neighbour's near half asks for
+                // (compressor "above delay", delay "below compressor"): the visible order
+                // would not change, so neither may hop the fader.
+                const auto hopDown = reorder (mid, cAt, fAt);
+                check (ok (hopDown) && movedOf (hopDown).isBool() && ! (bool) movedOf (hopDown),
+                       "PLG-REORDER-GUARD: fader between: the first plugin sent to the fader's slot stays put (moved:false)");
+                const auto hopUp = reorder (mid, dAt, fAt);
+                check (ok (hopUp) && movedOf (hopUp).isBool() && ! (bool) movedOf (hopUp),
+                       "PLG-REORDER-GUARD: fader between: the last plugin sent to the fader's slot stays put (moved:false)");
+                check (idxOf (mid, "plugins", "compressor") == cAt && idxOf (mid, "plugins", "delay") == dAt
+                           && idxOf (mid, "mixerPlugins", "volume") == fAt,
+                       "PLG-REORDER-GUARD: fader between: no no-op crossed the fader");
+                check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                       "PLG-REORDER-GUARD: fader between: the no-ops opened no transaction");
+                // A real swap still works and is one undo step.
+                const auto swap = reorder (mid, dAt, 0);
+                check (ok (swap) && (bool) movedOf (swap) && rack (mid) == "delay,compressor" && undoDepth() == depthBefore + 1,
+                       "PLG-REORDER-GUARD: fader between: a real swap is one undo step (" + rack (mid) + ")");
+                check (ok (cmd (ops, "undo")) && rack (mid) == "compressor,delay" && idxOf (mid, "mixerPlugins", "volume") == fAt,
+                       "PLG-REORDER-GUARD: fader between: ...and undoes");
+            }
+        }
+    }
+
+    // ─── LYR-CANCEL: cancel_lyric_job with nothing in flight. It only bumps an epoch so an
+    // in-flight generation skips its landing; with none running it is an honest no-op:
+    // ok, no undo step, nothing in the edit changes. (This is the hermetic cover the
+    // 2026-10-02 coverage waiver named; the in-flight effect needs the generative service.)
+    section ("LYR-CANCEL: cancel_lyric_job with no generation in flight is an ok no-op");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto depth = [&] { return um.getUndoDescriptions().size(); };
+        const int before = depth();
+        const int tracksBefore = te::getAudioTracks (eng.edit()).size();
+        const auto r = cmd (ops, "cancel_lyric_job", var (new DynamicObject()));
+        check (ok (r), "LYR-CANCEL: cancel_lyric_job answers ok with nothing to cancel");
+        check (depth() == before && te::getAudioTracks (eng.edit()).size() == tracksBefore,
+               "LYR-CANCEL: it opened no undo step and changed nothing");
+        const auto again = cmd (ops, "cancel_lyric_job", var (new DynamicObject()));
+        check (ok (again), "LYR-CANCEL: it is repeatable");
+    }
+
     // ─── Master-bus plugins: host plugins (limiter, bus EQ, …) on getMasterPluginList(),
     // mirroring the per-track plugin commands one level up (no trackId). Built-ins only
     // (compressor/reverb/4bandEq/delay) — deterministic, no VST3 dependency — plus one
@@ -4493,6 +5008,123 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 plugins.getLast()->state.getParent().removeChild (plugins.getLast()->state, nullptr);
         }
         check (eng.edit().getMasterPluginList().getPlugins().isEmpty(), "synthetic internal plugin cleaned up -- master bus fully empty for later sections");
+    }
+
+    // ─── The Master row (V3) puts the master chain under the mouse: a dial drag on a master
+    // plugin sends many set_master_plugin_param calls sharing one `gesture` id, and they
+    // must be ONE undo step, as set_plugin_param's are. Also here: a full master bus and a
+    // reorder that moves nothing are refused / answered BEFORE any transaction opens. ───
+    section ("MASTER-GESTURE: master param drag is one undo step");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        auto masterOrder = [&] () -> String {
+            StringArray order;
+            auto plugins = ops.snapshot().getProperty ("master", var()).getProperty ("plugins", var());
+            if (auto* arr = plugins.getArray())
+                for (auto& p : *arr) order.add (p.getProperty ("type", var()).toString());
+            return order.joinIntoString (",");
+        };
+        // Parameter 0 of the master plugin at `index`, normalised; -1 when absent.
+        auto param0 = [&] (int index) -> double {
+            auto plugins = ops.snapshot().getProperty ("master", var()).getProperty ("plugins", var());
+            if (auto* arr = plugins.getArray())
+                for (auto& p : *arr)
+                    if ((int) p.getProperty ("index", -1) == index)
+                    {
+                        auto params = p.getProperty ("params", var());
+                        if (auto* ps = params.getArray())
+                            for (auto& pp : *ps)
+                                if ((int) pp.getProperty ("index", -1) == 0)
+                                    return (double) pp.getProperty ("value", -1.0);
+                    }
+            return -1.0;
+        };
+        auto setParam = [&] (double value, const var& gesture) {
+            auto* o = new DynamicObject();
+            o->setProperty ("index", 0); o->setProperty ("paramIndex", 0); o->setProperty ("value", value);
+            if (! gesture.isVoid()) o->setProperty ("gesture", gesture);
+            return cmd (ops, "set_master_plugin_param", var (o));
+        };
+        auto near = [] (double a, double b) { return std::abs (a - b) < 0.02; };
+
+        check (masterOrder().isEmpty(), "MASTER-GESTURE starts with a clean master bus");
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "compressor" }}))), "compressor loaded on the master");
+        check (ok (setParam (0.2, var())), "a plain set_master_plugin_param (no gesture) ok");
+        check (near (param0 (0), 0.2), "the plain call set the value");
+
+        // One drag: three calls, one gesture id, one undo step.
+        const int beforeDrag = undoDepth();
+        check (ok (setParam (0.4, "master-drag-1")), "drag call 1 ok");
+        check (undoDepth() == beforeDrag + 1, "the first call of a drag opens one undo step");
+        check (ok (setParam (0.6, "master-drag-1")), "drag call 2 ok");
+        check (ok (setParam (0.8, "master-drag-1")), "drag call 3 ok");
+        check (undoDepth() == beforeDrag + 1, "the later calls of the drag join that step (still one)");
+        check (near (param0 (0), 0.8), "the drag's last value is the value");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.2), "ONE undo takes back the whole master drag");
+        check (undoDepth() == beforeDrag, "and the undo stack is back where the drag began");
+        check (ok (cmd (ops, "redo")) && near (param0 (0), 0.8), "ONE redo puts the whole drag back");
+
+        // A second drag (another id) is its own step; so is a call with no gesture.
+        const int beforeSecond = undoDepth();
+        check (ok (setParam (0.5, "master-drag-2")) && ok (setParam (0.3, "master-drag-2")), "a second drag ok");
+        check (undoDepth() == beforeSecond + 1, "a second drag is one more step, not part of the first");
+        check (ok (setParam (0.35, var())) && undoDepth() == beforeSecond + 2, "a call without a gesture is its own step");
+        check (ok (setParam (0.45, "master-drag-2")) && undoDepth() == beforeSecond + 3,
+               "a finished drag's id does not join across another step");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.35), "undo the late call");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.3), "undo the plain call");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.8), "undo the second drag in one step");
+
+        // A malformed gesture is refused before anything is touched.
+        {
+            const int depth = undoDepth();
+            auto bad = setParam (0.9, "not a valid id!");
+            check (! ok (bad) && errorOf (bad).startsWith ("bad gesture"), "a malformed gesture is refused");
+            auto notString = setParam (0.9, 7);
+            check (! ok (notString) && errorOf (notString).startsWith ("bad gesture"), "a non-string gesture is refused");
+            check (undoDepth() == depth && near (param0 (0), 0.8), "a refused gesture opens no step and changes nothing");
+        }
+
+        // A reorder that moves nothing: ok {moved:false}, no transaction.
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "reverb" }}))), "reverb loaded on the master");
+        {
+            const int depth = undoDepth();
+            auto same = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", 0 }}));
+            check (ok (same) && ! (bool) same["data"].getProperty ("moved", true), "reorder to the same slot answers moved:false");
+            auto front = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", -1 }}));
+            check (ok (front) && ! (bool) front["data"].getProperty ("moved", true), "the first plugin moved earlier stays (moved:false)");
+            auto end = cmd (ops, "reorder_master_plugin", objN ({{ "index", 1 }, { "toIndex", 99 }}));
+            check (ok (end) && ! (bool) end["data"].getProperty ("moved", true), "the last plugin moved later stays (moved:false)");
+            check (undoDepth() == depth && masterOrder() == "compressor,reverb", "a reorder that moves nothing opens no undo step");
+            auto moved = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", 1 }}));
+            check (ok (moved) && (bool) moved["data"].getProperty ("moved", false)
+                   && (int) moved["data"].getProperty ("toIndex", -1) == 1, "a real move answers moved:true and where it landed");
+            check (undoDepth() == depth + 1 && masterOrder() == "reverb,compressor", "a real move is one undo step");
+            check (ok (cmd (ops, "undo")) && masterOrder() == "compressor,reverb", "undo puts the master order back");
+        }
+
+        // A full master bus is refused before the transaction (four visible plugins: the
+        // fifth slot is the spectral tap's, whether or not it exists yet).
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "delay" }}))), "delay loaded (3)");
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "4bandEq" }}))), "4bandEq loaded (4)");
+        {
+            const int depth = undoDepth();
+            auto full = cmd (ops, "load_master_builtin", objN ({{ "type", "chorus" }}));
+            check (! ok (full) && errorOf (full) == "master bus is full", "a fifth master plugin is refused: master bus is full");
+            check (undoDepth() == depth, "the refused load opened no undo step");
+            check (masterOrder() == "compressor,reverb,delay,4bandEq", "the refused load changed nothing");
+            check (eng.edit().getMasterPluginList().getPlugins().size() == 4, "and left nothing behind in the physical list");
+            // The next real edit is still exactly one step (no empty transaction in between).
+            check (ok (cmd (ops, "bypass_master_plugin", objN ({{ "index", 0 }, { "bypassed", true }}))) && undoDepth() == depth + 1,
+                   "the edit after a refused load is exactly one step");
+            check (ok (cmd (ops, "undo")) && undoDepth() == depth, "and one undo takes it back");
+        }
+
+        for (int guard = 0; guard < 8 && masterOrder().isNotEmpty(); ++guard)
+            cmd (ops, "remove_master_plugin", objN ({{ "index", 0 }}));
+        check (masterOrder().isEmpty(), "MASTER-GESTURE leaves the master bus clean");
     }
 
     // ─── The spectral tap is telemetry, not an undo step. In the 2026-09-23 real-app

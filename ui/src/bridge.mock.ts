@@ -1415,27 +1415,39 @@ const MOCK_BEAT_BARS = 8;
  *  sourceBpm while warp is on. */
 const mockClipTempo = new Map<string, number>();
 
-/** importWaveFileToTrack (MoshOps.Clips.cpp): the named track when it resolves, else the
- *  FIRST audio track, else a new one, all in one undo step; data {clipId, trackId, file}. */
+/** importTargetError (MoshOps.Clips.cpp): the strict target check import_clip and
+ *  import_clip_data both run before anything is written. Null when the target is fine. */
+function mockImportTargetError(trackId: string, newTrack: boolean): string | null {
+  if (newTrack && trackId) return "newTrack cannot be combined with trackId";
+  if (trackId && !findTrack(trackId)) return `no track: ${trackId}`;
+  return null;
+}
+
+/** importWaveFileToTrack (MoshOps.Clips.cpp), one undo step. `newTrack` creates an audio
+ *  track named after the clip and lands there. Otherwise the named track (the callers have
+ *  already refused one that does not resolve); with no trackId the FIRST audio track, else
+ *  a new one. data {clipId, trackId, file, createdTrack}. */
 function mockImportWave(command: string, file: string, name: string, trackId: string,
-  startSeconds: number, tempo: number | undefined): CommandResult {
-  let t = trackId ? findTrack(trackId) : null;
-  if (!t) t = snapshot.tracks.find((x) => !x.isGroup && x.type !== "group") ?? null;
+  startSeconds: number, tempo: number | undefined, newTrack = false): CommandResult {
+  const clipName = name.replace(/\.[^.]+$/, "");
+  let t = newTrack ? null : trackId ? findTrack(trackId) : null;
+  if (!t && !newTrack) t = snapshot.tracks.find((x) => !x.isGroup && x.type !== "group") ?? null;
   pushUndo();
+  const createdTrack = !t;
   if (!t) {
     const wasInBatch = inBatch;
     inBatch = true;                 // the auto-created track belongs to THIS undo step
-    const created = dispatch("create_track", { type: "audio" });
+    const created = dispatch("create_track", newTrack ? { type: "audio", name: clipName } : { type: "audio" });
     inBatch = wasInBatch;
     t = findTrack((created.data as { trackId?: string } | undefined)?.trackId ?? "");
     if (!t) return err(command, "no track");
   }
   const length = tempo ? (MOCK_BEAT_BARS * 4 * 60) / tempo : 4;
-  const c = waveClip(name.replace(/\.[^.]+$/, ""), Math.max(0, startSeconds), length);
+  const c = waveClip(clipName, Math.max(0, startSeconds), length);
   if (tempo) mockClipTempo.set(c.id, tempo);
   t.clips.push(c);
   invalidate();
-  return ok(command, { clipId: c.id, trackId: t.id, file });
+  return ok(command, { clipId: c.id, trackId: t.id, file, createdTrack });
 }
 
 /** The native file picker, outside the WebView: "Open project" answers a fixture project;
@@ -1839,6 +1851,7 @@ function masterPlugins(): Plugin[] {
   snapshot.master.plugins = snapshot.master.plugins ?? [];
   return snapshot.master.plugins;
 }
+const MASTER_PLUGIN_CAP = 4;   // MoshOps::masterBusFull: the visible budget (the tap's slot is its own)
 const reindexMaster = () => masterPlugins().forEach((p, i) => (p.index = i));
 function findMasterPlugin(index: number): { idx: number } | null {
   const p = masterPlugins();
@@ -3219,9 +3232,11 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // trim, so use a fixed placeholder length here rather than an args.length the
       // engine would ignore (matching cmdImportClip, not faking a trimmed clip). The
       // fixture beats under /mock/beats/ have a real duration and tempo (see MOCK_BEATS).
+      const targetError = mockImportTargetError(str(args.trackId), args.newTrack === true);
+      if (targetError) return err(command, targetError);
       const beatBpm = file.startsWith(MOCK_BEAT_DIR) ? MOCK_BEAT_BPM : undefined;
       return mockImportWave(command, file, name, str(args.trackId),
-        num(args.startSeconds, num(args.start, 0)), beatBpm);
+        num(args.startSeconds, num(args.start, 0)), beatBpm, args.newTrack === true);
     }
     // Bytes over the bridge (a drop). Native writes the bytes into the session's imports
     // and runs the SAME importWaveFileToTrack as import_clip. Without bytes it keeps its old
@@ -3231,29 +3246,35 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const data = str(args.dataBase64);
       if (!data) return ok(command);
       if (!name) return err(command, "missing 'name'");
+      const targetError = mockImportTargetError(str(args.trackId), args.newTrack === true);
+      if (targetError) return err(command, targetError);
       // No audio to analyse in the mock: a tempo in the file name stands in for what the
       // engine would hear in a real "88bpm" loop; otherwise detect falls back to its stub.
       const named = /(\d{2,3})\s?bpm/i.exec(name);
       const nameBpm = named && Number(named[1]) >= 40 && Number(named[1]) <= 240 ? Number(named[1]) : undefined;
       return mockImportWave(command, `/mock/imports/${name}`, name, str(args.trackId),
-        num(args.startSeconds, num(args.start, 0)), nameBpm);
+        num(args.startSeconds, num(args.start, 0)), nameBpm, args.newTrack === true);
     }
     case "move_clip": {
       const f = findClip(str(args.clipId)); if (!f) return err(command, "clip not found");
       // CAP-CLP-017 — the cross-track refusal is validated BEFORE any mutation, exactly
       // like the native handler: ripple describes a distance on the track the clip is
       // leaving, so it has no meaning across a move to another one.
-      if (args.ripple && "trackId" in args) {
-        const dest = findTrack(str(args.trackId));
-        if (dest && dest !== f.track)
-          return err(command, "ripple:true cannot be combined with a move to another track");
-      }
+      // Strict trackId, as native: a trackId naming no track is "no track: <id>" before
+      // anything moves (it used to be ignored after the time move had landed). An absent
+      // or empty trackId still means "stay on this track".
+      const hasDest = str(args.trackId) !== "";
+      const dest = hasDest ? findTrack(str(args.trackId)) : undefined;
+      if (hasDest && !dest) return err(command, `no track: ${str(args.trackId)}`);
+      const changesTrack = !!dest && dest !== f.track;
+      if (args.ripple && changesTrack)
+        return err(command, "ripple:true cannot be combined with a move to another track");
       pushUndo();
       const oldStart = f.clip.start, oldEnd = f.clip.start + f.clip.length;
       f.clip.start = Math.max(0, num(args.start, f.clip.start));
-      if ("trackId" in args) { // move across tracks
-        const dest = findTrack(str(args.trackId));
-        if (dest && dest !== f.track) { f.track.clips = f.track.clips.filter((c) => c.id !== f.clip.id); dest.clips.push(f.clip); }
+      if (changesTrack && dest) { // move across tracks, same undo step as the time move
+        f.track.clips = f.track.clips.filter((c) => c.id !== f.clip.id);
+        dest.clips.push(f.clip);
       }
       // CAP-CLP-017 — opt-in ripple (default absent ⇒ path above unchanged): same-track
       // clips at/after this clip's OLD end follow by the move distance. Mirrors
@@ -5090,8 +5111,15 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "remove_plugin": { const f = findPlugin(str(args.trackId), num(args.index)); if (!f) return err(command, "plugin not found"); pushUndo(); f.track.plugins!.splice(f.idx, 1); reindex(f.track); invalidate(); return ok(command); }
     case "reorder_plugin": {
       const f = findPlugin(str(args.trackId), num(args.index)); if (!f) return err(command, "plugin not found");
-      const to = num(args.toIndex); if (to < 0 || to >= f.track.plugins!.length) return ok(command);
-      pushUndo(); const [p] = f.track.plugins!.splice(f.idx, 1); f.track.plugins!.splice(to, 0, p); reindex(f.track); invalidate(); return ok(command);
+      // As the engine (cmdReorderPlugin): toIndex is required and clamped to the rack (the
+      // mock keeps no hidden mixer elements in `plugins`, so the rack is the whole list);
+      // a move that changes nothing is ok {moved:false} with no undo step.
+      if (typeof args.toIndex !== "number" || Number.isNaN(args.toIndex)) return err(command, "missing 'toIndex'");
+      const others = f.track.plugins!.length - 1;
+      const to = others === 0 ? f.idx : Math.trunc(Math.min(others, Math.max(0, args.toIndex)));
+      if (to === f.idx) { mockOpenedNoTxn = true; return ok(command, { moved: false, toIndex: f.track.plugins![f.idx].index }); }
+      pushUndo(); const [p] = f.track.plugins!.splice(f.idx, 1); f.track.plugins!.splice(to, 0, p); reindex(f.track); invalidate();
+      return ok(command, { moved: true, toIndex: p.index });
     }
     case "set_plugin_param": {
       const badGesture = gestureArgError(args); if (badGesture) return err(command, badGesture);
@@ -5158,12 +5186,15 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     // snapshot.master.plugins (no owning track).
     case "load_master_builtin": {
       const b = BUILTINS.find((x) => x.type === str(args.type)); if (!b) return err(command, "unknown builtin");
+      // As the engine (masterBusFull): four visible plugins, refused before any undo step.
+      if (masterPlugins().length >= MASTER_PLUGIN_CAP) return err(command, "master bus is full");
       pushUndo(); const list = masterPlugins();
       list.push(mkBuiltinPlugin(b, list.length));
       invalidate(); return ok(command, { index: list.length - 1 });
     }
     case "load_master_plugin": {
       const v = VST3S.find((x) => x.id === str(args.pluginId)); if (!v) return err(command, "unknown plugin");
+      if (masterPlugins().length >= MASTER_PLUGIN_CAP) return err(command, "master bus is full");
       pushUndo(); const list = masterPlugins();
       list.push({ index: list.length, name: v.name, type: v.format, enabled: true, external: true, isInstrument: v.isInstrument, params: mkParams(6) });
       invalidate(); return ok(command, { index: list.length - 1 });
@@ -5179,13 +5210,26 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "reorder_master_plugin": {
       const f = findMasterPlugin(num(args.index)); if (!f) return err(command, "plugin not found");
       const list = masterPlugins();
-      const to = num(args.toIndex); if (to < 0 || to >= list.length) return ok(command);
-      pushUndo(); const [p] = list.splice(f.idx, 1); list.splice(to, 0, p); reindexMaster(); invalidate(); return ok(command);
+      // As the engine (cmdReorderMasterPlugin): toIndex is clamped to the chain in
+      // post-removal indices (absent or negative is the front); the position it already
+      // has is ok {moved:false} with no undo step.
+      const asked = typeof args.toIndex === "number" && !Number.isNaN(args.toIndex) ? args.toIndex : -1;
+      const to = Math.trunc(Math.min(list.length - 1, Math.max(0, asked)));
+      if (to === f.idx) { mockOpenedNoTxn = true; return ok(command, { toIndex: to, moved: false }); }
+      pushUndo(); const [p] = list.splice(f.idx, 1); list.splice(to, 0, p); reindexMaster(); invalidate();
+      return ok(command, { toIndex: to, moved: true });
     }
     case "set_master_plugin_param": {
+      const badGesture = gestureArgError(args); if (badGesture) return err(command, badGesture);
       const f = findMasterPlugin(num(args.index)); if (!f) return err(command, "plugin not found");
-      const p = masterPlugins()[f.idx].params?.find((x) => x.index === num(args.paramIndex)); if (!p) return err(command, "bad paramIndex");
-      pushUndo(); p.value = num(args.value);   // one undo step per call (MoshOps: beginTxn, no gesture)
+      const pl = masterPlugins()[f.idx];
+      const p = pl.params?.find((x) => x.index === num(args.paramIndex)); if (!p) return err(command, "bad paramIndex");
+      // One undo step per call, or per drag when the calls share a `gesture` id (as MoshOps).
+      gestureUndoStep(str(args.gesture));
+      p.value = Math.min(1, Math.max(0, num(args.value)));
+      // The read-out follows the value, as on a track (only where the mock knows the wording).
+      if (p.choices?.length) p.value = Math.round(p.value * (p.choices.length - 1)) / (p.choices.length - 1);
+      const shown = builtinParamDisplay(pl.type, p.index, p.value); if (shown !== undefined) p.display = shown;
       invalidate(); return ok(command);
     }
     case "open_master_plugin_editor": return ok(command);
@@ -5976,7 +6020,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (!file) return err(command, "preset file not found: ");
       // Mirrors native: a track-chain preset is refused by name on the instrument seam.
       if (file.includes("/track-chain/"))
-        return err(command, "this is a track preset, not an instrument patch -- apply it from the track's Vocal preset menu");
+        return err(command, "this is a track preset, not an instrument patch -- apply it from the track's Preset menu");
       const isVital = file.endsWith(".vital");
       if (!isVital) {
         // The .json branch, as cmdLoadPreset runs it on the built-in 4OSC: the file must
@@ -6522,9 +6566,9 @@ function mockExecuteSync(command: unknown): CommandResult {
     : -1;
 
   // A panel drag's undo window ends at the next command that is not a read (MoshOps::
-  // execute ends it, and closes its step, before any command but the two gesture
+  // execute ends it, and closes its step, before any command but the three gesture
   // commands and txnsafe's reads): the drag's next call then opens a new step.
-  if (c.command !== "set_plugin_param" && c.command !== "set_plugin_state"
+  if (c.command !== "set_plugin_param" && c.command !== "set_plugin_state" && c.command !== "set_master_plugin_param"
       && !MOCK_TXN_READS.has(c.command) && c.command !== "get_snapshot")
     mockGesture = null;
 

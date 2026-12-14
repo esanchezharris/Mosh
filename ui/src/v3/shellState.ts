@@ -10,14 +10,28 @@ export type V3BrowserTab = "files" | "midi" | "presets";
 /** The top bar's LoRA button: the training dialog hands focus back to it on close. */
 export const TRAINING_TRIGGER_ID = "v3-training-trigger";
 
-export interface V3ContextMenu {
-  x: number;
-  y: number;
-  clipId: string;
-  trackId: string;
-  /** Session seconds under the pointer when the menu opened (snapped) — for Split here. */
-  time?: number;
-}
+/** Which plugin chain a plugin-row menu acts on: a track's, or the master's. */
+export type V3PluginChain = { kind: "track"; trackId: string } | { kind: "master" };
+
+/** The one V3 context menu (ContextMenu.tsx). x / y are viewport px where it was asked for;
+ *  the menu clamps itself inside the window.
+ *  - clip: a clip's own menu (Split here, Duplicate, Freeze, Bounce, Delete).
+ *  - arrange: the arrangement background or a track row outside its clips (add a track).
+ *  - plugin: a plugin row's header in the inspector (move up / down, remove). index is the
+ *    plugin's raw chain index; prevIndex / nextIndex are its visible neighbours', absent at
+ *    the ends. */
+export type V3ContextMenu =
+  | {
+    kind: "clip"; x: number; y: number; clipId: string; trackId: string;
+    /** Session seconds under the pointer when the menu opened (snapped) — for Split here. */
+    time?: number;
+  }
+  | { kind: "arrange"; x: number; y: number }
+  | { kind: "plugin"; x: number; y: number; chain: V3PluginChain; index: number; prevIndex?: number; nextIndex?: number };
+
+/** Where the file (or sample-browser row) being dragged would land right now (fileDrop.ts):
+ *  a track id, "new" for a new audio track, or "refuse". label is the veil's words. */
+export interface V3DropHover { target: string; label: string }
 
 interface V3ShellState {
   pane: V3Pane;
@@ -34,6 +48,8 @@ interface V3ShellState {
   /** The "Add AI tools" setup card as a dialog (AiToolsLauncher), opened from the dock. */
   aiToolsOpen: boolean;
   context: V3ContextMenu | null;
+  dropHover: V3DropHover | null;
+  setDropHover: (hover: V3DropHover | null) => void;
   setPane: (pane: V3Pane) => void;
   togglePane: (pane: Exclude<V3Pane, "none">) => void;
   setPosture: (posture: V3Posture) => void;
@@ -60,6 +76,13 @@ export const useV3 = create<V3ShellState>((set, get) => ({
   trainingOpen: false,
   aiToolsOpen: false,
   context: null,
+  dropHover: null,
+  // Called on every dragover: write only when the answer changed.
+  setDropHover: (dropHover) => {
+    const now = get().dropHover;
+    if (now === dropHover || (now && dropHover && now.target === dropHover.target && now.label === dropHover.label)) return;
+    set({ dropHover });
+  },
   setPane: (pane) => set({ pane }),
   togglePane: (pane) => set({ pane: get().pane === pane ? "none" : pane }),
   setPosture: (posture) => set({ posture, fileOpen: false }),

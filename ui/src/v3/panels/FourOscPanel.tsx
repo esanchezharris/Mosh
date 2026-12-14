@@ -861,4 +861,5 @@ export const fourOscPanelDef: PanelDef = {
   summary: (plugin) => fourOscSummary(plugin, useStore.getState().snapshot?.session?.sampleRate || 48000),
   Mini: FourOscMini,
   ownsPresets: true,
+  needsTrack: true,
 };

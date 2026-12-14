@@ -39,6 +39,7 @@ function AutoTuneMini({ plugin, trackId }: PanelProps) {
 
 export const autoTunePanelDef: PanelDef = {
   shortTitle: "AutoTune",
+  needsTrack: true,   // the tuner read-out
   Mini: AutoTuneMini,
   Panel: AutoTunePanel,
   // The minimized row has room for about 16 characters: "a minor 80 ms", "chromatic 80 ms".

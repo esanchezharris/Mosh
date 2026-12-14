@@ -281,4 +281,4 @@ function ChorusPanel({ plugin, setState }: PanelProps) {
   );
 }
 
-export const chorusPanelDef: PanelDef = { Panel: ChorusPanel, summary: chorusSummary, Mini: ChorusMini };
+export const chorusPanelDef: PanelDef = { Panel: ChorusPanel, summary: chorusSummary, Mini: ChorusMini, needsTrack: true };

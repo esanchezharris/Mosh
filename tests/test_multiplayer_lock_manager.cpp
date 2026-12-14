@@ -152,6 +152,43 @@ TEST_CASE ("decide: free or self-owned keys are allowed; reads always allowed", 
     REQUIRE (m.ownerOf ("track-9").isEmpty());
 }
 
+// import_clip / import_clip_data are Track-scoped by name (lock_scopes.tsv), but with
+// {newTrack:true} they create a track and have no trackId: the guard must decide them
+// against the session lock, as it decides create_track. A drop on empty arrangement space
+// used to slip past a peer's session lock this way.
+TEST_CASE ("createsTrack: an import with newTrack is decided against the session lock", "[multiplayer][lock]")
+{
+    auto args = [] (bool newTrack, const char* trackId = nullptr)
+    {
+        auto* o = new juce::DynamicObject();
+        if (newTrack) o->setProperty ("newTrack", true);
+        if (trackId != nullptr) o->setProperty ("trackId", juce::String (trackId));
+        return juce::var (o);
+    };
+
+    // The by-name verdict is unchanged, so the golden ledger stays as it is.
+    REQUIRE (LockManager::classify ("import_clip")      == Scope::Track);
+    REQUIRE (LockManager::classify ("import_clip_data") == Scope::Track);
+    REQUIRE (LockManager::classify ("create_track")     == Scope::SessionGlobal);
+
+    REQUIRE (LockManager::createsTrack ("import_clip", args (true)));
+    REQUIRE (LockManager::createsTrack ("import_clip_data", args (true)));
+    REQUIRE_FALSE (LockManager::createsTrack ("import_clip", args (false, "t1")));
+    REQUIRE_FALSE (LockManager::createsTrack ("import_clip_data", args (false)));
+    REQUIRE_FALSE (LockManager::createsTrack ("import_clip", juce::var()));
+    // Only the two import commands read `newTrack`.
+    REQUIRE_FALSE (LockManager::createsTrack ("move_clip", args (true)));
+    REQUIRE_FALSE (LockManager::createsTrack ("set_track_volume", args (true)));
+
+    // With the peer holding the session lock, the escalated key is denied while a
+    // free track key (what a plain import onto a track resolves to) is allowed.
+    LockManager m;
+    m.activate ("me");
+    m.setLocks ({ { LockManager::sessionKey(), "other" } });
+    REQUIRE_FALSE (m.decide (LockManager::classify ("import_clip"), LockManager::sessionKey()).allow);
+    REQUIRE (m.decide (LockManager::classify ("import_clip"), "track-1").allow);
+}
+
 // ── AL-011: lock-classifier drift coverage ──────────────────────────────────────
 //
 // LockManager::classify() is an independent, hand-maintained mirror of what

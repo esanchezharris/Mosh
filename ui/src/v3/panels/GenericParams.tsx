@@ -36,8 +36,12 @@ function ParamRow({ p, setParam }: { p: PluginParam; setParam: PanelProps["setPa
 
 /** The plain list of a plugin's controls (what every native row showed before panels):
  *  the fallback for a type with no panel of its own. */
-export function GenericParams({ plugin, setParam }: Pick<PanelProps, "plugin" | "setParam">) {
-  return <>{inspectorParams(plugin).map((p) => <ParamRow key={p.index} p={p} setParam={setParam} />)}</>;
+export function GenericParams({ plugin, setParam, all }: Pick<PanelProps, "plugin" | "setParam"> & {
+  /** Every parameter, not the short list: for a row whose own panel is standing down (a
+   *  plugin on the master), where these rows are the only way to its controls. */
+  all?: boolean;
+}) {
+  return <>{(all ? plugin.params : inspectorParams(plugin)).map((p) => <ParamRow key={p.index} p={p} setParam={setParam} />)}</>;
 }
 
 /** The minimized line for a plugin with no panel: its first two controls' read-outs. */

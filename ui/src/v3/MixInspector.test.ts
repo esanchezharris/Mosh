@@ -3,6 +3,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MixInspector, acceptsTrackPreset, inspectorHasForbiddenTabs, pluginDropIndex, trackPresetLabel } from "./MixInspector";
 import { useStore } from "../store";
+import { ContextMenu } from "./ContextMenu";
+import { useV3 } from "./shellState";
 import type { CommandResult, Plugin, Snapshot, Track } from "../types";
 import { PANELS } from "./panels/registry";
 import type { PanelDef, PanelProps, SummaryContext } from "./panels/types";
@@ -34,6 +36,7 @@ describe("v3 Mix inspector", () => {
     useStore.setState({
       snapshot: snapshot(),
       selectedTrackId: "t1",
+      masterSelected: false,
       waveInputs: null,
       midiInputs: null,
       trackOutputs: null,
@@ -49,6 +52,7 @@ describe("v3 Mix inspector", () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+    act(() => useV3.setState({ context: null }));
   });
 
   it("draws its sliders as the knob-less V3 range (.rng with the fill published as --pct)", () => {
@@ -187,6 +191,277 @@ describe("v3 Mix inspector", () => {
     ]);
   });
 
+  // ── right-click a plugin's header: Move up / Move down / Remove ──
+  describe("plugin row menu", () => {
+    const menu = () => host.querySelector<HTMLElement>('[data-testid="v3-context"]');
+    const item = (id: "up" | "down" | "remove") => host.querySelector<HTMLButtonElement>(`[data-testid="v3-context-plugin-${id}"]`)!;
+    const rightClick = (el: Element) => {
+      const e = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 30, clientY: 40 });
+      act(() => { el.dispatchEvent(e); });
+      return e;
+    };
+    const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    const removes = () => calls.filter((c) => c.command === "remove_plugin").map((c) => c.args);
+    const open = () => {
+      const snap = chain();
+      useStore.setState({ snapshot: snap });
+      act(() => root.render(React.createElement(React.Fragment, null,
+        React.createElement(MixInspector, { snapshot: snap }), React.createElement(ContextMenu))));
+    };
+
+    it("opens from the header only, at the pointer, and takes the native menu's place", () => {
+      open();
+      expect(menu()).toBeNull();
+      // The body of the row (its controls) is not the handle: no plugin menu from there.
+      const body = rightClick(row(2));
+      expect(body.defaultPrevented).toBe(false);
+      expect(menu()).toBeNull();
+
+      const e = rightClick(handle(2));
+      expect(e.defaultPrevented).toBe(true);
+      expect(useV3.getState().context).toEqual({
+        kind: "plugin", x: 30, y: 40, chain: { kind: "track", trackId: "t1" }, index: 2, prevIndex: 1, nextIndex: 3,
+      });
+      expect(menu()!.getAttribute("data-kind")).toBe("plugin");
+      expect([...menu()!.querySelectorAll(".mi span")].map((el) => el.textContent)).toEqual(["Move up", "Move down", "Remove"]);
+      expect(item("up").disabled).toBe(false);
+      expect(item("down").disabled).toBe(false);
+      expect(calls.filter((c) => c.command !== "list_presets")).toEqual([]);   // opening the menu changes nothing
+    });
+
+    it("Move up and Move down send one reorder_plugin to the neighbour's chain index, then close", () => {
+      open();
+      rightClick(handle(2));
+      click(item("up"));
+      expect(menu()).toBeNull();
+      rightClick(handle(2));
+      click(item("down"));
+      expect(menu()).toBeNull();
+      expect(reorders()).toEqual([
+        { trackId: "t1", index: 2, toIndex: 1 },
+        { trackId: "t1", index: 2, toIndex: 3 },
+      ]);
+      expect(removes()).toEqual([]);
+    });
+
+    it("Move up is disabled on the first plugin and Move down on the last; a disabled item sends nothing", () => {
+      open();
+      rightClick(handle(1));
+      expect(item("up").disabled).toBe(true);
+      expect(item("down").disabled).toBe(false);
+      click(item("up"));
+      expect(menu()).not.toBeNull();        // a disabled item neither runs nor closes
+
+      rightClick(handle(3));
+      expect(item("up").disabled).toBe(false);
+      expect(item("down").disabled).toBe(true);
+      click(item("down"));
+      expect(reorders()).toEqual([]);
+    });
+
+    it("a chain of one has nowhere to move: both moves disabled, Remove still offered", () => {
+      const snap = snapshot();
+      useStore.setState({ snapshot: snap });
+      act(() => root.render(React.createElement(React.Fragment, null,
+        React.createElement(MixInspector, { snapshot: snap }), React.createElement(ContextMenu))));
+      rightClick(handle(0));
+      expect(item("up").disabled).toBe(true);
+      expect(item("down").disabled).toBe(true);
+      expect(item("remove").disabled).toBe(false);
+    });
+
+    it("Remove sends one remove_plugin for that row and closes", () => {
+      open();
+      rightClick(handle(3));
+      click(item("remove"));
+      expect(removes()).toEqual([{ trackId: "t1", index: 3 }]);
+      expect(reorders()).toEqual([]);
+      expect(menu()).toBeNull();
+    });
+  });
+
+  // ── the Master row is selected: the inspector is the master bus ──
+  describe("master mode", () => {
+    const native = (index: number, name: string, extra: Partial<Plugin> = {}) => ({
+      index, name, type: name.toLowerCase(), enabled: true, external: false, builtin: true, isInstrument: false, params: [], ...extra,
+    }) as unknown as Plugin;
+    function masterSnap(plugins: Plugin[] = [native(0, "Tune"), native(1, "Filter"), native(2, "Comp")]): Snapshot {
+      const snap = snapshot();
+      snap.master = { volumeDb: -3, pan: 0.25, plugins };
+      return snap;
+    }
+    const render = (snap: Snapshot, withMenu = false) => {
+      useStore.setState({ snapshot: snap, masterSelected: true });
+      act(() => root.render(React.createElement(React.Fragment, null,
+        React.createElement(MixInspector, { snapshot: snap }), withMenu ? React.createElement(ContextMenu) : null)));
+    };
+    const setRange = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      act(() => { input.dispatchEvent(new Event("input", { bubbles: true })); });
+    };
+    const sent = () => calls.filter((c) => c.command !== "list_presets");
+
+    it("shows the master's level and pan and its chain, and nothing that belongs to a track", () => {
+      render(masterSnap());
+      const insp = host.querySelector<HTMLElement>('[data-testid="v3-inspector"]')!;
+      expect(insp.getAttribute("data-target")).toBe("master");
+      expect(insp.hasAttribute("data-track-id")).toBe(false);
+      expect(host.querySelector('[data-testid="v3-fader-vol"]')!.textContent).toBe("-3.0 dB");
+      expect(host.querySelector('[data-testid="v3-fader-pan"]')!.textContent).toBe("R 25");
+      expect([...host.querySelectorAll('[data-testid="v3-plugin"]')].map((el) => el.getAttribute("data-plugin-type")))
+        .toEqual(["tune", "filter", "comp"]);
+      // Out, In, Sends, Re-Imagine and the track preset are a track's.
+      expect(host.querySelector('[aria-label="Output"]')).toBeNull();
+      expect(host.querySelector('[aria-label="Input"]')).toBeNull();
+      expect(host.querySelector('[data-testid="v3-sends"]')).toBeNull();
+      expect(host.querySelector('[data-testid="v3-gen"]')).toBeNull();
+      expect(host.querySelector('[data-testid="v3-track-preset"]')).toBeNull();
+      expect([...host.querySelectorAll(".sec")].map((el) => el.textContent)).toEqual(["Master levels", "Master plugins"]);
+      expect(host.textContent).not.toContain("Serum");   // the selected track's own plugin
+    });
+
+    it("the faders send set_master_volume and set_master_pan, never a track command", () => {
+      render(masterSnap());
+      setRange(host.querySelector<HTMLInputElement>('input[aria-label="Vol"]')!, "-6");
+      setRange(host.querySelector<HTMLInputElement>('input[aria-label="Pan"]')!, "-0.5");
+      expect(sent()).toEqual([
+        { command: "set_master_volume", args: { db: -6 } },
+        { command: "set_master_pan", args: { pan: -0.5 } },
+      ]);
+    });
+
+    it("bypass, drag reorder and Alt+Down go to the master commands", () => {
+      render(masterSnap());
+      act(() => row(1).querySelector<HTMLButtonElement>('[aria-label="Bypass"]')!.click());
+      fire(handle(0), "dragstart");
+      fire(row(2), "dragover", 1);
+      expect(row(2).getAttribute("data-drop")).toBe("below");
+      fire(row(2), "drop", 1);
+      const key = new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, cancelable: true });
+      act(() => { handle(1).dispatchEvent(key); });
+      expect(sent()).toEqual([
+        { command: "bypass_master_plugin", args: { index: 1, bypassed: true } },
+        { command: "reorder_master_plugin", args: { index: 0, toIndex: 2 } },
+        { command: "reorder_master_plugin", args: { index: 1, toIndex: 2 } },
+      ]);
+    });
+
+    it("a drag that began on a track's chain is not accepted by a master row", () => {
+      const snap = masterSnap();
+      snap.tracks[0]!.plugins = [native(5, "Tune"), native(6, "Filter")];
+      useStore.setState({ snapshot: snap, masterSelected: false });
+      act(() => root.render(React.createElement(MixInspector, { snapshot: snap })));
+      fire(handle(5), "dragstart");                       // a drag on the TRACK's chain
+      act(() => useStore.setState({ masterSelected: true }));
+      const over = fire(row(1), "dragover", 1);
+      expect(over.defaultPrevented).toBe(false);
+      fire(row(1), "drop", 1);
+      fire(document.body, "dragend");
+      expect(sent()).toEqual([]);
+    });
+
+    it("the row menu opens on the master chain and its items send the master commands", () => {
+      render(masterSnap(), true);
+      const e = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 30, clientY: 40 });
+      act(() => { handle(1).dispatchEvent(e); });
+      expect(useV3.getState().context).toEqual({
+        kind: "plugin", x: 30, y: 40, chain: { kind: "master" }, index: 1, prevIndex: 0, nextIndex: 2,
+      });
+      const item = (id: string) => host.querySelector<HTMLButtonElement>(`[data-testid="v3-context-plugin-${id}"]`)!;
+      act(() => item("up").click());
+      act(() => { handle(1).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+      act(() => item("remove").click());
+      act(() => { handle(0).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+      expect(item("up").disabled).toBe(true);
+      expect(sent()).toEqual([
+        { command: "reorder_master_plugin", args: { index: 1, toIndex: 0 } },
+        { command: "remove_master_plugin", args: { index: 1 } },
+      ]);
+    });
+
+    it("Open Editor on a hosted plugin is open_master_plugin_editor; + Add plugin opens the browser", () => {
+      render(masterSnap([{ index: 0, name: "Limiter", type: "VST3", enabled: true, external: true, isInstrument: false, params: [] } as unknown as Plugin]));
+      act(() => host.querySelector<HTMLButtonElement>('[data-testid="v3-open-editor"]')!.click());
+      expect(sent()).toEqual([{ command: "open_master_plugin_editor", args: { index: 0 } }]);
+      act(() => useV3.setState({ pane: "none" }));
+      act(() => host.querySelector<HTMLButtonElement>('[data-testid="v3-add-plugin"]')!.click());
+      expect(useV3.getState().pane).toBe("plugins");
+      act(() => useV3.setState({ pane: "none" }));
+    });
+
+    it("a panel that needs a track stands down for every plain control; one that does not is drawn and sets master params", () => {
+      const seen: { props?: PanelProps; drawn: string[] } = { drawn: [] };
+      const panel = (name: string, needsTrack: boolean): PanelDef => ({
+        title: `${name} title`, needsTrack,
+        Panel: (props) => { seen.drawn.push(name); if (!needsTrack) seen.props = props; return React.createElement("span", { "data-testid": `panel-${name}` }); },
+        Mini: () => React.createElement("span", { "data-testid": `mini-${name}` }),
+        summary: () => `${name} summary`,
+      });
+      PANELS.probeMetered = panel("metered", true);
+      PANELS.probePlain = panel("plain", false);
+      try {
+        const params = [0, 1, 2, 3, 4, 5].map((i) => ({ index: i, name: `P${i}`, value: 0.5, display: `${i} u` }));
+        render(masterSnap([
+          native(0, "Metered", { type: "probeMetered", params } as Partial<Plugin>),
+          native(1, "Plain", { type: "probePlain", params } as Partial<Plugin>),
+        ]));
+        // needsTrack: no panel, all six parameters as plain rows (not the short list of four), a hint.
+        expect(host.querySelector('[data-testid="panel-metered"]')).toBeNull();
+        expect(seen.drawn).toEqual(["plain"]);
+        expect(row(0).hasAttribute("data-plain")).toBe(true);
+        expect(row(0).querySelectorAll('[data-testid="v3-plugin-param"]')).toHaveLength(6);
+        expect(row(0).querySelector('[data-testid="v3-plugin-hint"]')!.textContent).toContain("plain controls");
+        expect(row(0).querySelector(".hdr .nm")!.textContent).toBe("metered title");   // the title stays
+        // A plain row's slider is set_master_plugin_param (a keyboard nudge: no drag, no gesture).
+        setRange(row(0).querySelector<HTMLInputElement>('[data-param-index="4"] input')!, "0.75");
+        // The other panel is drawn as on a track, and its setParam is the master's, gesture and all.
+        expect(row(1).hasAttribute("data-plain")).toBe(false);
+        expect(host.querySelector('[data-testid="panel-plain"]')).not.toBeNull();
+        expect(seen.props!.trackId).toBe("master");
+        expect(seen.props!.run).toBeUndefined();
+        act(() => seen.props!.setParam(2, 0.25, { gesture: "ui-x-1" }));
+        act(() => seen.props!.setState("mode", "highpass"));        // a track command: goes nowhere on the master
+        const params4 = sent().filter((c) => c.command === "set_master_plugin_param").map((c) => c.args);
+        expect(params4[0]).toMatchObject({ index: 0, paramIndex: 4, value: 0.75 });
+        expect(params4[1]).toEqual({ index: 1, paramIndex: 2, value: 0.25, gesture: "ui-x-1" });
+        expect(sent().some((c) => c.command === "set_plugin_state" || c.command === "set_plugin_param")).toBe(false);
+        // Minimized: the needsTrack row keeps its summary but not its (metered) thumbnail.
+        act(() => row(0).querySelector<HTMLButtonElement>('[data-testid="v3-plugin-minimize"]')!.click());
+        act(() => row(1).querySelector<HTMLButtonElement>('[data-testid="v3-plugin-minimize"]')!.click());
+        expect(row(0).querySelector('[data-testid="v3-plugin-summary"] .sum')!.textContent).toBe("metered summary");
+        expect(host.querySelector('[data-testid="mini-metered"]')).toBeNull();
+        expect(host.querySelector('[data-testid="mini-plain"]')).not.toBeNull();
+        act(() => row(0).querySelector<HTMLButtonElement>('[data-testid="v3-plugin-minimize"]')!.click());
+        act(() => row(1).querySelector<HTMLButtonElement>('[data-testid="v3-plugin-minimize"]')!.click());
+      } finally {
+        delete PANELS.probeMetered;
+        delete PANELS.probePlain;
+      }
+    });
+
+    it("the same needsTrack panel is drawn on a track", () => {
+      PANELS.probeMetered = { needsTrack: true, Panel: () => React.createElement("span", { "data-testid": "panel-metered" }), summary: () => "" };
+      try {
+        const snap = snapshot();
+        snap.tracks[0]!.plugins = [native(0, "Metered", { type: "probeMetered" } as Partial<Plugin>)];
+        useStore.setState({ snapshot: snap });
+        act(() => root.render(React.createElement(MixInspector, { snapshot: snap })));
+        expect(host.querySelector('[data-testid="panel-metered"]')).not.toBeNull();
+        expect(host.querySelector('[data-testid="v3-plugin"]')!.hasAttribute("data-plain")).toBe(false);
+      } finally {
+        delete PANELS.probeMetered;
+      }
+    });
+
+    it("every panel that calls setState or reads a track's meter rail is marked needsTrack", () => {
+      // The flag is the rule (decision 10): these are the panels that use set_plugin_state,
+      // the plugin-meter / tuner rail, or the sampler's track commands today.
+      const marked = Object.entries(PANELS).filter(([, d]) => d?.needsTrack).map(([type]) => type).sort();
+      expect(marked).toEqual(["4osc", "chorus", "compressor", "delay", "highpass", "lowpass", "moshAutoTune", "moshOTT",
+        "moshXFeedback", "phaser", "sampler", "softclip"].sort());
+    });
+  });
+
   it("hands a panel its track, a run() scoped to that track, and its summary the track", async () => {
     const seen: { props?: PanelProps; ctx?: SummaryContext } = {};
     const def: PanelDef = {
@@ -321,7 +596,8 @@ describe("v3 Mix inspector — vocal preset", () => {
     const select = picker();
     expect(select).not.toBeNull();
     expect(select!.disabled).toBe(false);
-    expect([...select!.options].map((o) => o.textContent)).toEqual(["Vocal preset\u2026", "Mosh Clean Lead v0"]);
+    expect([...select!.options].map((o) => o.textContent)).toEqual(["Preset\u2026", "Mosh Clean Lead v0"]);
+    expect(select!.getAttribute("aria-label")).toBe("Apply a preset to this track");
 
     select!.value = FILE;
     await act(async () => { select!.dispatchEvent(new Event("change", { bubbles: true })); });

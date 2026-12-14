@@ -79,6 +79,13 @@ function handlerBody(handler: string): string | null {
   return moshOps.slice(sig, next < 0 ? undefined : next);
 }
 
+// Registry commands whose handler also logs undoable:false, each with the reason. The only
+// admitted shape is a no-op answered BEFORE beginTxn (ok, nothing performed, honestly not
+// an undo step); criterion (2) below checks the position, not just the name.
+const NO_OP_LOGS_NOT_UNDOABLE: Record<string, string> = {
+  reorder_plugin: "a move that changes nothing is ok {moved:false} with no transaction (selftest PLG-REORDER-GUARD)",
+};
+
 describe("FS-B2a transactionSafe registry ⇄ MoshOps.cpp", () => {
   it("parsed a real registry (guards against a silently-empty probe)", () => {
     // If any of these collapse, every assertion below becomes vacuous.
@@ -120,8 +127,13 @@ describe("FS-B2a transactionSafe registry ⇄ MoshOps.cpp", () => {
       const undoableFlags = new Set(
         [...body.matchAll(/logLine \("[a-z0-9_]+", [^;]*?, (true|false)\);/gs)].map((m) => m[1]),
       );
+      // A `false` line is admitted only for a handler listed in NO_OP_LOGS_NOT_UNDOABLE,
+      // and only when it sits on a path that returns before beginTxn: a request that
+      // changes nothing performs nothing, so there is nothing for a rollback to revert.
+      const noOpBeforeTxn = command in NO_OP_LOGS_NOT_UNDOABLE
+        && [...body.matchAll(/logLine \("[a-z0-9_]+", [^;]*?, false\);/gs)].every((m) => m.index! < body.search(/\bbeginTxn \(/));
       expect(
-        undoableFlags.has("true") && !undoableFlags.has("false"),
+        undoableFlags.has("true") && (!undoableFlags.has("false") || noOpBeforeTxn),
         `${command}: ${handler}() logs undoable=${[...undoableFlags].join("/") || "nothing"} — ` +
           `only an unambiguously undoable command may be in the registry`,
       ).toBe(true);

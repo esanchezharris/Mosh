@@ -9,8 +9,8 @@ namespace mosh
 
       START-FLOW      new_project {template:"vocal"} -> a beat on Backing at 0 -> detect
                       the BPM -> set the tempo and loop -> loop_setup on Vocal -> Clean Lead
-                      on Lead and Takes -> the Clean->Tuned switch as ONE undo step, and the
-                      import_clip fallback the UI guards against.
+                      on Lead and Takes -> the Clean->Tuned switch as ONE undo step, and
+                      import_clip refusing a trackId that does not resolve.
       START-RELAUNCH  a project carrying Tuned Lead on both lanes, saved and opened by a
                       cold engine with no MoshOps, keeps exactly one real Mosh AutoTune
                       per lane.

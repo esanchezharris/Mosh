@@ -19,6 +19,19 @@ export function pushRecent(prev: string[], path: string, max = 8): string[] {
 // MIME so an Arrange lane can accept the drop (and ignore unrelated drags).
 export const SAMPLE_DND_MIME = "application/x-mosh-sample";
 
+// The sample-browser row being dragged right now, by path. The drag never leaves the
+// page, and WebKit hides custom payload types while a drag is in flight (they are only
+// readable on drop), so a drop target cannot tell "this is a sample row" from
+// dataTransfer.types during dragover. The rows set this on dragstart and clear it on
+// dragend; drop targets read it instead. (MixInspector's plugin drag does the same.)
+let activeSample: string | null = null;
+/** A sample-browser row started dragging. */
+export function beginSampleDrag(path: string): void { activeSample = path; }
+/** The drag ended (dropped or cancelled). */
+export function endSampleDrag(): void { activeSample = null; }
+/** The path of the sample-browser row in flight, or null. */
+export function activeSampleDrag(): string | null { return activeSample; }
+
 const RECENTS_KEY = "mosh.recentSamples.v2";
 
 export function importedFilePath(result: unknown): string | null {

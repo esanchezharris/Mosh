@@ -122,6 +122,10 @@ export type State = {
   // Stage 3: plugin browser (the catalog lists themselves live in the catalogs
   // slice — ./store/catalogs; these are the pure view-state companions).
   selectedTrackId: string | null;
+  /** The master bus is what the inspector and the plugin browser act on (V3's Master row).
+   *  View state, never a command. While true no track row shows as selected; any track
+   *  selection and any project replace clears it. selectedTrackId is left as it was. */
+  masterSelected: boolean;
   expandedTracks: Set<string>;            // UI-local: tracks whose inline FX drawer is open
   browserOpen: boolean;
   remoteStatus: RemoteStatus | null;       // iPhone companion server state
@@ -191,6 +195,7 @@ export type State = {
   runAtomic: (label: string, body: (exec: State["exec"]) => Promise<void>) => Promise<void>;
 
   setSelectedTrack: (id: string | null) => void;
+  selectMaster: () => void;
   toggleTrackExpanded: (id: string) => void;
   editingClipId: string | null;            // MIDI clip open in the piano-roll
   openPianoRoll: (clipId: string) => void;
@@ -438,6 +443,13 @@ async function refreshSnapshot(
   }
 }
 
+/** The track a track-targeted action lands on: the selected track, or none while the
+ *  Master row is selected. `selectMaster` leaves `selectedTrackId` as it was (so leaving
+ *  the master restores the selection), which makes the raw id a hidden target. Every
+ *  action that acts "on the selected track" reads this instead. */
+export const targetTrackId = (s: { selectedTrackId?: string | null; masterSelected?: boolean }): string | null =>
+  s.masterSelected ? null : (s.selectedTrackId ?? null);
+
 export const useStore = create<State>((set, get, api) => ({
   // RFC 004 slices — field groups + their actions along the existing rails.
   // Composed FIRST so the core fields below read as the remainder; no key overlaps.
@@ -472,6 +484,7 @@ export const useStore = create<State>((set, get, api) => ({
   peaksSourceKey: {},
   timeRange: null,
   selectedTrackId: null,
+  masterSelected: false,
   expandedTracks: new Set(),
   browserOpen: false,
   remoteStatus: null,
@@ -495,6 +508,7 @@ export const useStore = create<State>((set, get, api) => ({
         projectEpoch: state.projectEpoch + 1,
         projectTransitioning: true,
         agentChangeSet: null,
+        masterSelected: false,   // the master of the project being left
         takeDecisionPending: false,
         lastTakeClipId: null,
         takeReview: null,
@@ -532,6 +546,7 @@ export const useStore = create<State>((set, get, api) => ({
             projectTransitioning: false,
             selection: new Set<string>(),
             selectedTrackId: null,
+            masterSelected: false,
             expandedTracks: new Set<string>(),
             transport: {
               playing: false,
@@ -608,6 +623,7 @@ export const useStore = create<State>((set, get, api) => ({
             takeReview: null,
             selection: new Set<string>(),
             selectedTrackId: null,
+            masterSelected: false,
             expandedTracks: new Set<string>(),
             timeRange: null,
           }));
@@ -798,7 +814,10 @@ export const useStore = create<State>((set, get, api) => ({
   },
 
   pasteClipboard: async () => {
-    const { clipboard, selectedTrackId, snapshot } = get();
+    const { clipboard, snapshot } = get();
+    // With the Master row selected there is no selected track: clips paste onto the track
+    // they were copied from, never onto the hidden selection.
+    const selectedTrackId = targetTrackId(get());
     if (!clipboard || clipboard.clips.length === 0) return;
     const at = get().transport.position;
     const trackExists = (id: string) => !!snapshot?.tracks.some((t) => t.id === id);
@@ -846,7 +865,8 @@ export const useStore = create<State>((set, get, api) => ({
     }
   },
 
-  setSelectedTrack: (id) => { set({ selectedTrackId: id }); void get().syncActiveTrack(); },
+  setSelectedTrack: (id) => { set({ selectedTrackId: id, masterSelected: false }); void get().syncActiveTrack(); },
+  selectMaster: () => set({ masterSelected: true }),
   toggleTrackExpanded: (id) => set((s) => {
     const next = new Set(s.expandedTracks);
     if (next.has(id)) next.delete(id); else next.add(id);

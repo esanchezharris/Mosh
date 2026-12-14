@@ -8,6 +8,8 @@ import type { CommandResult } from "../types";
 import { useSettings } from "../settings/store";
 import { useLive } from "../liveState";
 import { useV3 } from "../v3/shellState";
+import { endKeyRebindRecording, keyRebindRecording } from "../interaction/textEntry";
+import { SettingsPanel } from "../settings/SettingsPanel";
 
 const bridgeMock = vi.hoisted(() => ({
   eventHandlers: new Map<string, (raw: unknown) => void>(),
@@ -68,6 +70,7 @@ describe("useKeyboardShortcuts", () => {
     useLive.setState({ settingsOpen: false });
     act(() => root.unmount());
     host.remove();
+    while (keyRebindRecording()) endKeyRebindRecording();
     useStore.setState({
       exec: originalExec,
       selection: new Set<string>(),
@@ -76,6 +79,8 @@ describe("useKeyboardShortcuts", () => {
       snapshot: null,
       clipboard: null,
       selectedTrackId: null,
+      masterSelected: false,
+      lastError: null,
     });
     vi.restoreAllMocks();
   });
@@ -188,21 +193,28 @@ describe("useKeyboardShortcuts", () => {
     promptWrap.remove();
   });
 
-  it("does not hijack Space from a focused native button", () => {
+  // jsdom never synthesises a click from a key event, so "the button was not clicked" could
+  // not fail here. What this pins is the mechanism: both key events are prevented, which is
+  // what stops the click in a real browser (e2e/v3-keys-dock.spec.ts proves the outcome).
+  it("Space plays from a focused native button, and prevents the keydown and keyup that would click it", async () => {
     act(() => {
       root.render(React.createElement(Harness));
     });
     const button = document.createElement("button");
     document.body.appendChild(button);
     button.focus();
-    const event = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true, cancelable: true });
 
-    act(() => {
-      button.dispatchEvent(event);
-    });
+    act(() => { button.dispatchEvent(down); });
+    act(() => { button.dispatchEvent(up); });
 
-    expect(event.defaultPrevented).toBe(false);
-    expect(execCalls).toEqual([]);
+    await vi.waitFor(() =>
+      expect(execCalls).toContainEqual({ command: "set_transport", args: { action: "toggle" } }),
+    );
+    expect(execCalls.filter((c) => c.command === "set_transport")).toHaveLength(1);
+    expect(down.defaultPrevented).toBe(true);   // the button never arms its click
+    expect(up.defaultPrevented).toBe(true);     // and the keyup cannot synthesise one
     button.remove();
   });
 
@@ -578,20 +590,220 @@ describe("useKeyboardShortcuts", () => {
     expect(event.defaultPrevented).toBe(true);
   });
 
-  it.each(["checkbox", "radio"])("A2: Space stays with a focused %s (native toggle, no transport)", async (type) => {
+  // As above: jsdom would not toggle the box either way; the prevented events are the proof.
+  it.each(["checkbox", "radio"])("Space plays from a focused %s, and prevents the keydown and keyup that would toggle it", async (type) => {
     act(() => root.render(React.createElement(Harness)));
     const box = document.createElement("input");
     box.type = type;
     document.body.appendChild(box);
     box.focus();
-    const event = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true, cancelable: true });
 
-    act(() => { box.dispatchEvent(event); });
+    act(() => { box.dispatchEvent(down); });
+    act(() => { box.dispatchEvent(up); });
     await flushQueue();
 
     box.remove();
+    expect(execCalls).toEqual([toggle]);
+    expect(down.defaultPrevented).toBe(true);
+    expect(up.defaultPrevented).toBe(true);
+  });
+
+  it("Space plays from a focused select, and prevents the keydown that would open its menu", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const select = document.createElement("select");
+    select.append(new Option("1/4", "4"), new Option("1/8", "8"));
+    document.body.appendChild(select);
+    select.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+
+    act(() => { select.dispatchEvent(down); });
+    await flushQueue();
+
+    select.remove();
+    expect(execCalls).toEqual([toggle]);
+    expect(down.defaultPrevented).toBe(true);
+  });
+
+  it("Space plays even when the focused control stops propagation (capture beats stopPropagation)", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    const own = vi.fn((e: Event) => e.stopPropagation());
+    button.addEventListener("keydown", own);
+    document.body.appendChild(button);
+    button.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+
+    act(() => { button.dispatchEvent(down); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([toggle]);
+    expect(down.defaultPrevented).toBe(true);
+    expect(own).not.toHaveBeenCalled();   // the guard stopped the event before it got there
+  });
+
+  it("Shift+Space from a focused button continues play", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    const clicked = vi.fn();
+    button.addEventListener("click", clicked);
+    document.body.appendChild(button);
+    button.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", shiftKey: true, bubbles: true, cancelable: true });
+
+    act(() => { button.dispatchEvent(down); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([{ command: "set_transport", args: { action: "continue" } }]);
+    expect(down.defaultPrevented).toBe(true);
+    expect(clicked).not.toHaveBeenCalled();
+  });
+
+  it("a held Space is one press: repeats are swallowed, not dispatched", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    button.focus();
+    const first = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    const held = new KeyboardEvent("keydown", { key: " ", code: "Space", repeat: true, bubbles: true, cancelable: true });
+
+    act(() => { button.dispatchEvent(first); });
+    act(() => { button.dispatchEvent(held); });
+    act(() => { button.dispatchEvent(held); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([toggle]);
+    expect(held.defaultPrevented).toBe(true);
+  });
+
+  it.each(["text", "number", "search"])("Space stays with a focused %s input", async (type) => {
+    act(() => root.render(React.createElement(Harness)));
+    const field = document.createElement("input");
+    field.type = type;
+    document.body.appendChild(field);
+    field.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    const up = new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true, cancelable: true });
+
+    act(() => { field.dispatchEvent(down); });
+    act(() => { field.dispatchEvent(up); });
+    await flushQueue();
+
+    field.remove();
     expect(execCalls).toEqual([]);
-    expect(event.defaultPrevented).toBe(false);
+    expect(down.defaultPrevented).toBe(false);
+    expect(up.defaultPrevented).toBe(false);
+  });
+
+  it("Space stays with a focused textarea and a contentEditable element", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const area = document.createElement("textarea");
+    const rich = document.createElement("div");
+    rich.setAttribute("contenteditable", "true");
+    rich.tabIndex = 0;
+    document.body.append(area, rich);
+    const events: KeyboardEvent[] = [];
+    for (const el of [area, rich]) {
+      el.focus();
+      const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+      events.push(down);
+      act(() => { el.dispatchEvent(down); });
+    }
+    await flushQueue();
+
+    area.remove();
+    rich.remove();
+    expect(execCalls).toEqual([]);
+    expect(events.map((e) => e.defaultPrevented)).toEqual([false, false]);
+  });
+
+  it("Mod/Ctrl/Alt+Space is not the guard's: a focused button keeps it", async () => {
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    button.focus();
+    const events = [{ metaKey: true }, { ctrlKey: true }, { altKey: true }].map((mod) =>
+      new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true, ...mod }));
+
+    for (const e of events) act(() => { button.dispatchEvent(e); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([]);
+    expect(events.map((e) => e.defaultPrevented)).toEqual([false, false, false]);
+  });
+
+  // The REAL Settings key control (settings/SettingsPanel.tsx), not a stand-in: clicking it
+  // raises the rebind flag and installs its recorder. Remove either line there and this fails.
+  it("stands down while the Settings key control is recording, so Space can be bound to it", async () => {
+    const settingsSnapshot = {
+      schemaVersion: 1,
+      session: { sampleRate: 48000, tempo: 120, editFile: "/mock/song.mosh", key: { tonic: "C", mode: "major" } },
+      tracks: [],
+      transport: { playing: false, recording: false, position: 0, looping: false, loopStart: 0, loopEnd: 0 },
+    } as unknown as import("../types").Snapshot;
+    // The shortcut hook mounts first, as in the app: its Space guard is the EARLIER capture listener.
+    act(() => root.render(React.createElement(React.Fragment, null,
+      React.createElement(Harness),
+      React.createElement(SettingsPanel, { snapshot: settingsSnapshot }))));
+    await flushQueue();
+    const transport = () => execCalls.filter((c) => c.command === "set_transport");
+    const control = host.querySelector<HTMLButtonElement>('button.btn.tc[aria-label="Record"]');
+    expect(control).not.toBeNull();
+    expect(useSettings.getState().keyOverrides.mosh?.["key.record"]).toBeUndefined();
+
+    act(() => { control!.click(); });
+    expect(keyRebindRecording()).toBe(true);
+    control!.focus();
+    const space = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    act(() => { control!.dispatchEvent(space); });
+    await flushQueue();
+
+    expect(useSettings.getState().keyOverrides.mosh?.["key.record"]).toBe("Space");   // the recorder got Space
+    expect(transport()).toEqual([]);                                                  // the transport did not
+    expect(space.defaultPrevented).toBe(true);
+    expect(keyRebindRecording()).toBe(false);
+    act(() => root.render(React.createElement(Harness)));   // the panel leaves before teardown resets settings
+  });
+
+  it("with no recorder waiting, Space on the Settings key control is the transport's", async () => {
+    const settingsSnapshot = {
+      schemaVersion: 1,
+      session: { sampleRate: 48000, tempo: 120, editFile: "/mock/song.mosh", key: { tonic: "C", mode: "major" } },
+      tracks: [],
+      transport: { playing: false, recording: false, position: 0, looping: false, loopStart: 0, loopEnd: 0 },
+    } as unknown as import("../types").Snapshot;
+    act(() => root.render(React.createElement(React.Fragment, null,
+      React.createElement(Harness),
+      React.createElement(SettingsPanel, { snapshot: settingsSnapshot }))));
+    await flushQueue();
+    const control = host.querySelector<HTMLButtonElement>('button.btn.tc[aria-label="Record"]')!;
+    control.focus();
+    act(() => { control.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true })); });
+    await flushQueue();
+    expect(execCalls.filter((c) => c.command === "set_transport")).toEqual([toggle]);
+    expect(useSettings.getState().keyOverrides.mosh?.["key.record"]).toBeUndefined();
+    act(() => root.render(React.createElement(Harness)));
+  });
+
+  it("when Space is rebound away from play, a focused button keeps its native Space", async () => {
+    useSettings.setState({ keyOverrides: { mosh: { "key.play_pause": "P" } } });
+    act(() => root.render(React.createElement(Harness)));
+    const button = document.createElement("button");
+    document.body.appendChild(button);
+    button.focus();
+    const down = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+
+    act(() => { button.dispatchEvent(down); });
+    await flushQueue();
+
+    button.remove();
+    expect(execCalls).toEqual([]);
+    expect(down.defaultPrevented).toBe(false);
   });
 
   function v3DockField(value: string): { dock: HTMLDivElement; field: HTMLInputElement } {
@@ -826,4 +1038,100 @@ describe("useKeyboardShortcuts", () => {
     });
   });
 
+
+  // V3's Master row: selecting it leaves selectedTrackId as it was (so leaving the master
+  // restores the selection). Every track-targeted action reads store.targetTrackId, so none
+  // of them reaches the track that was selected before, which no row shows as selected.
+  describe("with the Master row selected, track-targeted actions do not reach the hidden selection", () => {
+    const clip = { id: "clip-1", name: "Hook", type: "block", start: 2, length: 2 };
+    const menu = (action: string) => act(() => { bridgeMock.eventHandlers.get("mosh_menu")?.({ action }); });
+    const key = (init: KeyboardEventInit) => {
+      const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      act(() => { window.dispatchEvent(e); });
+      return e;
+    };
+    const commands = () => execCalls.map((c) => c.command).filter((c) => c !== "get_snapshot");
+    const arrange = (masterSelected: boolean) => {
+      // ⇧⌘M, ⌘B and ⌥⇧⌘F are bound in the Ableton keymap (the Mosh one leaves them to the menu).
+      useSettings.setState({ values: { gestureTable: "mosh", keymap: "ableton" }, keyOverrides: {} });
+      useStore.setState({
+        selection: new Set<string>(),
+        selectedTrackId: "t2",
+        masterSelected,
+        clipboard: null,
+        refresh: vi.fn(async () => {}),
+        transport: { playing: false, recording: false, position: 6, looping: false, loopStart: 0, loopEnd: 0 },
+        snapshot: {
+          session: { tempo: 120 },
+          tracks: [{ id: "t1", name: "Beat", clips: [clip] }, { id: "t2", name: "Lead vocal", clips: [] }],
+        } as unknown as import("../types").Snapshot,
+      });
+      act(() => root.render(React.createElement(Harness)));
+    };
+
+    it("⇧⌘M adds a MIDI clip to the selected track, and nothing with the Master row selected", async () => {
+      arrange(false);
+      key({ key: "M", metaKey: true, shiftKey: true });
+      await vi.waitFor(() => expect(execCalls.find((c) => c.command === "add_midi_clip")?.args).toMatchObject({ trackId: "t2", start: 6 }));
+
+      execCalls.length = 0;
+      act(() => useStore.getState().selectMaster());
+      expect(useStore.getState().selectedTrackId).toBe("t2");      // still there, hidden
+      key({ key: "M", metaKey: true, shiftKey: true });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(commands()).toEqual([]);
+    });
+
+    it("⌘V pastes one clip onto the selected track, and onto its own track with the Master row selected", async () => {
+      arrange(false);
+      useStore.setState({ selection: new Set(["clip-1"]) });
+      key({ key: "c", metaKey: true });
+      key({ key: "v", metaKey: true });
+      await vi.waitFor(() => expect(execCalls).toContainEqual({ command: "paste_clip", args: { trackId: "t2", start: 6, clip } }));
+
+      execCalls.length = 0;
+      act(() => useStore.getState().selectMaster());
+      key({ key: "v", metaKey: true });
+      await vi.waitFor(() => expect(execCalls.some((c) => c.command === "paste_clip")).toBe(true));
+      expect(execCalls.filter((c) => c.command === "paste_clip")).toEqual([{ command: "paste_clip", args: { trackId: "t1", start: 6, clip } }]);
+    });
+
+    it("⌘B and ⌥⇧⌘F act on the selected track, and are inert with the Master row selected", async () => {
+      arrange(false);
+      const bounce = key({ key: "b", metaKey: true });
+      await vi.waitFor(() => expect(execCalls).toContainEqual({ command: "bounce_track", args: { trackId: "t2", mode: "newTrack" } }));
+      expect(bounce.defaultPrevented).toBe(true);
+      key({ key: "F", code: "KeyF", metaKey: true, shiftKey: true, altKey: true });
+      await vi.waitFor(() => expect(execCalls).toContainEqual({ command: "freeze_track", args: { trackId: "t2" } }));
+
+      execCalls.length = 0;
+      act(() => useStore.getState().selectMaster());
+      const inert = key({ key: "b", metaKey: true });
+      key({ key: "F", code: "KeyF", metaKey: true, shiftKey: true, altKey: true });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(commands()).toEqual([]);
+      expect(inert.defaultPrevented).toBe(false);
+    });
+
+    it("the native menu's Bounce, Freeze, Group and Insert MIDI Clip are refused the same way", async () => {
+      arrange(true);
+      menu("bounce_track");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(useStore.getState().lastError).toBe("Bounce: no track selected");
+      menu("freeze_track");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(useStore.getState().lastError).toBe("Freeze: no track selected");
+      menu("group");
+      menu("ungroup");
+      menu("insert_midi_clip");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(commands()).toEqual([]);
+
+      // The same menu items with a track selected do reach it.
+      act(() => useStore.getState().setSelectedTrack("t2"));
+      execCalls.length = 0;
+      menu("group");
+      await vi.waitFor(() => expect(execCalls).toContainEqual({ command: "create_group_track", args: { trackIds: ["t2"] } }));
+    });
+  });
 });

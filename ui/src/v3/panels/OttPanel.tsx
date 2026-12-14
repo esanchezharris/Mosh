@@ -218,4 +218,4 @@ function OttMini({ plugin, trackId }: PanelProps) {
   );
 }
 
-export const ottPanelDef: PanelDef = { title: "OTT", Panel: OttPanel, summary: ottSummary, Mini: OttMini };
+export const ottPanelDef: PanelDef = { title: "OTT", Panel: OttPanel, summary: ottSummary, Mini: OttMini, needsTrack: true };

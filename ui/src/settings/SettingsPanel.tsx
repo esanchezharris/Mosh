@@ -15,6 +15,7 @@ import type { Snapshot } from "../types";
 import { useSettings } from "./store";
 import { settingsByCategory, type SettingDef } from "./schema";
 import { eventToCombo } from "../interaction/keymap";
+import { beginKeyRebindRecording, endKeyRebindRecording } from "../interaction/textEntry";
 import { settingHidden } from "./shellVisibility";
 import { runAction, FILE_MENU, type ActionId } from "../menuActions";
 import { outputDeviceOptions, inputDeviceOptions, waveInputOptions, currentTrackInput, audioDevicePatch, bufferSizeOptions } from "./routing";
@@ -91,9 +92,13 @@ function SettingControl({ def }: { def: SettingDef }) {
               if (!combo) return; // lone modifier — keep waiting for the real key
               set(def.id, combo); // store the canonical combo (e.g. "Mod+P")
               window.removeEventListener("keydown", onKey, true);
+              endKeyRebindRecording();
               btn.classList.remove("on");
             };
             btn.classList.add("on");
+            // The Space guard (useKeyboardShortcuts) is an earlier capture listener on
+            // window; it stands down while this is raised so Space can be bound.
+            beginKeyRebindRecording();
             window.addEventListener("keydown", onKey, true);
           }}
         >

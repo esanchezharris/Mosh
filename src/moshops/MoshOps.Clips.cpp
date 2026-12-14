@@ -202,18 +202,37 @@ namespace
     }
 }
 
+// Strict drop targeting (2026-12-01), shared by import_clip and import_clip_data and run by
+// each handler BEFORE any file is copied or written and before beginTxn. A `trackId` that
+// does not resolve is an error, never a silent landing on the first audio track: the caller
+// said where, and "somewhere else" is the wrong answer. `newTrack` asks for a fresh audio
+// track and cannot be combined with a `trackId`. Empty string = the target is fine.
+juce::String MoshOps::importTargetError (const juce::String& trackId, bool newTrack)
+{
+    if (newTrack && trackId.isNotEmpty()) return "newTrack cannot be combined with trackId";
+    if (trackId.isNotEmpty() && findTrack (trackId) == nullptr) return "no track: " + trackId;
+    return {};
+}
+
 // Shared wave-file insertion path used by both import_clip (path-based) and
 // import_clip_data (bytes-over-bridge). The caller guarantees `file` is a real,
 // already-validated audio file on disk. Opens one undo transaction, finds-or-
 // creates the target track, inserts the wave clip at `startSeconds`, drains the
 // post-insert AsyncUpdater headless (so itemIDs settle, no itemID assert), logs
 // the command as undoable and emits a snapshot invalidation.
+//
+// Target: `newTrack` creates an audio track named after the clip inside the same
+// transaction (one undo removes clip and track). Otherwise `trackId`; the two import
+// commands have already refused an unresolved one (importTargetError), so the fallback
+// below is reached only with NO trackId (legacy: first audio track, else create one) or
+// by adopt_recording_residue, which stays lenient on purpose.
 juce::var MoshOps::importWaveFileToTrack (const juce::String& command,
                                           const juce::File& file,
                                           const juce::String& clipName,
                                           const juce::String& trackId,
                                           double startSeconds,
-                                          const juce::var& logArgs)
+                                          const juce::var& logArgs,
+                                          bool newTrack)
 {
     auto& edit = eng.edit();
 
@@ -225,16 +244,31 @@ juce::var MoshOps::importWaveFileToTrack (const juce::String& command,
     te::AudioFile audioFile (edit.engine, file);
     if (! audioFile.isValid()) return errResult (command, "invalid audio file");
 
-    auto* track = trackId.isNotEmpty() ? findTrack (trackId) : nullptr;
-    if (track == nullptr)
+    te::AudioTrack* track = nullptr;
+    if (! newTrack)
     {
-        auto tracks = te::getAudioTracks (edit);
-        track = tracks.isEmpty() ? nullptr : tracks.getFirst();
+        track = trackId.isNotEmpty() ? findTrack (trackId) : nullptr;
+        if (track == nullptr)
+        {
+            auto tracks = te::getAudioTracks (edit);
+            track = tracks.isEmpty() ? nullptr : tracks.getFirst();
+        }
+    }
+
+    // A new track takes the clip's name without the file extension ("loop.wav" -> "loop").
+    juce::String newTrackName;
+    if (newTrack)
+    {
+        newTrackName = clipName.isNotEmpty() ? clipName : file.getFileNameWithoutExtension();
+        const auto ext = file.getFileExtension();
+        if (ext.isNotEmpty() && newTrackName.endsWithIgnoreCase (ext) && newTrackName.length() > ext.length())
+            newTrackName = newTrackName.dropLastCharacters (ext.length());
     }
 
     beginTxn (command);
-    if (track == nullptr)
-        track = createAudioTrack ({});
+    const bool createdTrack = track == nullptr;
+    if (createdTrack)
+        track = createAudioTrack (newTrackName);
     if (track == nullptr) return errResult (command, "no track");
     ensureTrackMeter (*track);   // METER-001 — self-healing: covers both the auto-created and the resolved-existing case
 
@@ -258,6 +292,7 @@ juce::var MoshOps::importWaveFileToTrack (const juce::String& command,
     data->setProperty ("clipId", clip->itemID.toString());
     data->setProperty ("trackId", track->itemID.toString());
     data->setProperty ("file", file.getFullPathName());
+    data->setProperty ("createdTrack", createdTrack);
     logLine (command, logArgs, true, {}, true);
     emitSnapshotInvalidated();
     return okResult (command, var (data));
@@ -267,6 +302,13 @@ juce::var MoshOps::cmdImportClip (const juce::var& args)
 {
     const auto path = args.getProperty ("file", var()).toString();
     if (path.isEmpty()) return errResult ("import_clip", "missing 'file'");
+
+    // Where it lands is checked before the file is copied into Imports: a refused import
+    // leaves nothing on disk and opens no transaction.
+    const auto trackId  = args.getProperty ("trackId", var()).toString();
+    const bool newTrack = (bool) args.getProperty ("newTrack", false);
+    if (const auto targetError = importTargetError (trackId, newTrack); targetError.isNotEmpty())
+        return errResult ("import_clip", targetError);
 
     const File source (path);
     if (! source.existsAsFile()) return errResult ("import_clip", "file not found: " + path);
@@ -281,9 +323,9 @@ juce::var MoshOps::cmdImportClip (const juce::var& args)
 
     return importWaveFileToTrack ("import_clip", copied.file,
                                   args.getProperty ("name", var()).toString(),
-                                  args.getProperty ("trackId", var()).toString(),
+                                  trackId,
                                   (double) args.getProperty ("startSeconds", 0.0),
-                                  args);
+                                  args, newTrack);
 }
 
 // V3 parity brief row 12 — import a Standard MIDI File as ONE MIDI clip. Every track of the
@@ -377,6 +419,13 @@ juce::var MoshOps::cmdImportClipData (const juce::var& args)
     if (name.isEmpty())       return errResult ("import_clip_data", "missing 'name'");
     if (dataBase64.isEmpty()) return errResult ("import_clip_data", "missing 'dataBase64'");
 
+    // Where it lands is checked before the bytes are decoded or written: a refused drop
+    // leaves no file in Imports and opens no transaction.
+    const auto trackId  = args.getProperty ("trackId", var()).toString();
+    const bool newTrack = (bool) args.getProperty ("newTrack", false);
+    if (const auto targetError = importTargetError (trackId, newTrack); targetError.isNotEmpty())
+        return errResult ("import_clip_data", targetError);
+
     // Size guard: reject a pathological drop before decoding to avoid OOM.
     // ~280 MB of base64 decodes to ~200 MB of audio.
     if (dataBase64.length() > 280 * 1024 * 1024)
@@ -409,9 +458,9 @@ juce::var MoshOps::cmdImportClipData (const juce::var& args)
     }
 
     return importWaveFileToTrack ("import_clip_data", file, name,
-                                  args.getProperty ("trackId", var()).toString(),
+                                  trackId,
                                   (double) args.getProperty ("start", 0.0),
-                                  args);
+                                  args, newTrack);
 }
 
 juce::var MoshOps::cmdAddTestTone (const juce::var& args)
@@ -454,20 +503,32 @@ juce::var MoshOps::cmdMoveClip (const juce::var& args)
     // the track the clip is LEAVING, and "shift them by how far the clip moved" describes
     // a distance the clip no longer has on that track. A legible refusal costs a caller
     // nothing; guessing would silently rearrange a track the caller never named.
-    if (ripple && args.hasProperty ("trackId"))
-        if (auto* dest = findTrack (args.getProperty ("trackId", var()).toString());
-            dest != nullptr && dest != clip->getTrack())
-            return errResult ("move_clip", "ripple:true cannot be combined with a move to another track");
+    //
+    // Strict trackId (2026-12-01): a trackId that names no track is refused here too, for
+    // the same reason. It used to be ignored AFTER the time move had landed, so a caller
+    // asking for "this clip, on that track, at this time" got the time and silently not
+    // the track: a partial success reported as ok. An absent or empty trackId still means
+    // "stay on this track" (the same reading as the import commands). Kind compatibility
+    // (a wave clip onto a MIDI row) stays the caller's to gate; the engine does not refuse it.
+    const auto trackIdArg = args.getProperty ("trackId", var()).toString();
+    te::AudioTrack* dest = nullptr;
+    if (trackIdArg.isNotEmpty())
+    {
+        dest = findTrack (trackIdArg);
+        if (dest == nullptr)
+            return errResult ("move_clip", "no track: " + trackIdArg);
+    }
+    const bool changesTrack = dest != nullptr && dest != clip->getTrack();
+    if (ripple && changesTrack)
+        return errResult ("move_clip", "ripple:true cannot be combined with a move to another track");
 
     beginTxn ("move_clip");
     const double newStart = juce::jmax (0.0, (double) args.getProperty ("start", oldStart));
     clip->setStart (tracktion::TimePosition::fromSeconds (newStart), false, true);   // keep length
 
-    // Optional move to another track.
-    if (args.hasProperty ("trackId"))
-        if (auto* dest = findTrack (args.getProperty ("trackId", var()).toString()))
-            if (dest != clip->getTrack())
-                clip->moveTo (*dest);
+    // Optional move to another track, in the same transaction as the time move.
+    if (changesTrack)
+        clip->moveTo (*dest);
 
     // Ripple scope = THIS clip's own track, the only track a same-track move touches
     // (mirrors trim_clip; delete_time_range's cross-track trackIds set has no analogue for

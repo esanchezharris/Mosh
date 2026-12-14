@@ -382,11 +382,12 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   // it should is the owner's product question (docs/SHELL-RETIREMENT-PLAN-2026-11-17.md §4a).
   // Each command stays tested through the bridge from a V3 boot (the ui/e2e/v3-* specs
   // marked NO-V3-UI) and natively. Ratchet 0 → 50 (61 less the 11 group commands removed
-  // in the same change).
+  // in the same change). 50 → 45 on 2026-12-01: V3's Master row (Arrangement.tsx) and the
+  // master inspector reach bypass / open-editor / remove / reorder / set-param on the
+  // master chain (v3/pluginChain.ts; ui/e2e/v3-master.spec.ts drives them by mouse).
   accept_lyric_proposal: RETIRED_SHELL_GAP,
   add_automation_point: RETIRED_SHELL_GAP,
   assert_lyric_line: RETIRED_SHELL_GAP,
-  bypass_master_plugin: RETIRED_SHELL_GAP,
   clear_automation: RETIRED_SHELL_GAP,
   create_annotation: RETIRED_SHELL_GAP,
   create_lyric_sheet: RETIRED_SHELL_GAP,
@@ -398,14 +399,12 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   move_section: RETIRED_SHELL_GAP,
   move_track: RETIRED_SHELL_GAP,
   normalize_clip: RETIRED_SHELL_GAP,
-  open_master_plugin_editor: RETIRED_SHELL_GAP,
   promote_take_region: RETIRED_SHELL_GAP,
   reject_lyric_proposal: RETIRED_SHELL_GAP,
   remove_annotation: RETIRED_SHELL_GAP,
   remove_automation_point: RETIRED_SHELL_GAP,
   remove_bus: RETIRED_SHELL_GAP,
   remove_lyric_line: RETIRED_SHELL_GAP,
-  remove_master_plugin: RETIRED_SHELL_GAP,
   remove_section: RETIRED_SHELL_GAP,
   remove_send: RETIRED_SHELL_GAP,
   remove_tempo_change: RETIRED_SHELL_GAP,
@@ -414,7 +413,6 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   rename_clip: RETIRED_SHELL_GAP,
   rename_section: RETIRED_SHELL_GAP,
   rename_track: RETIRED_SHELL_GAP,
-  reorder_master_plugin: RETIRED_SHELL_GAP,
   set_automation_point: RETIRED_SHELL_GAP,
   set_clip_crossfade: RETIRED_SHELL_GAP,
   set_clip_gain: RETIRED_SHELL_GAP,
@@ -422,7 +420,6 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   set_clip_warp: RETIRED_SHELL_GAP,
   set_lyric_constraint: RETIRED_SHELL_GAP,
   set_lyric_line: RETIRED_SHELL_GAP,
-  set_master_plugin_param: RETIRED_SHELL_GAP,
   set_record_options: RETIRED_SHELL_GAP,
   set_send_mute: RETIRED_SHELL_GAP,
   set_send_pan: RETIRED_SHELL_GAP,

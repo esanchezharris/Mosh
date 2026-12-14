@@ -986,7 +986,12 @@ private:
                                            const juce::String& clipName,
                                            const juce::String& trackId,
                                            double startSeconds,
-                                           const juce::var& logArgs);
+                                           const juce::var& logArgs,
+                                           bool newTrack = false);
+    // Strict target check for import_clip / import_clip_data, run before any file write and
+    // before beginTxn: an unresolved trackId, or newTrack together with a trackId, is an
+    // error. Returns the error text, or empty when the target is fine.
+    juce::String    importTargetError (const juce::String& trackId, bool newTrack);
     te::VolumeAndPanPlugin* ensureVolumePlugin (te::AudioTrack&);
     te::AudioTrack* findTrack (const juce::String& id);
     // MP-003 — cross-peer lookup: scans for the track carrying this moshLogicalId
@@ -1158,6 +1163,7 @@ private:
     // master signal.
     int              masterVisibleBoundary();
     te::Plugin*      findMasterPlugin (int index);
+    bool             masterBusFull();   // no room for another VISIBLE master plugin
     bool             mirrorMasterEditorParameter (te::AutomatableParameter&, float before, float after);
     void  emitSpectrum (bool playing);                    // drain tap → Goertzel bands → emit
     std::array<float, 1024> spectralRing {};              // rolling mono history
@@ -1220,7 +1226,7 @@ private:
         ++undoTxnSerial_;
     }
 
-    // ── Gesture coalescing (set_plugin_param / set_plugin_state) ─────────────────
+    // ── Gesture coalescing (set_plugin_param / set_plugin_state / set_master_plugin_param) ──
     // A drag sends many commands carrying one `gesture` id. The first opens a normal
     // transaction; each later call with the SAME id joins it instead of opening a new
     // one, as long as that transaction is still the current one and nothing else has

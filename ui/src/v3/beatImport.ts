@@ -75,6 +75,8 @@ export type BeatSource =
   | { kind: "path"; file: string }
   | { kind: "data"; name: string; dataBase64: string };
 
+const BACKING_MISSING = "The Backing track went missing, so the beat wasn't added. Start the song again.";
+
 export interface ImportedBeat {
   ok: boolean;
   clipId: string | null;
@@ -87,22 +89,25 @@ export interface ImportedBeat {
  *  beat removed. A corrupt or unsupported file (refused by the engine after the extension
  *  check passed) therefore leaves the singer's old beat exactly where it was.
  *
- *  The engine falls back to the first audio track when a trackId does not resolve, with no
- *  error (MoshOps.Clips.cpp importWaveFileToTrack). The result names the track it used, so
- *  a beat that landed anywhere but Backing is undone and reported, never left on the
- *  vocal. */
+ *  The engine refuses a trackId that does not resolve ("no track: <id>", strict since
+ *  2026-12-01), which is reported in the singer's words. The result also names the track
+ *  it used, so a beat that somehow landed anywhere but Backing is undone and reported,
+ *  never left on the vocal. */
 export async function importBeat(exec: Exec, source: BeatSource, backingTrackId: string,
   previousClipId: string | null): Promise<ImportedBeat> {
   const result = source.kind === "path"
     ? await exec("import_clip", { file: source.file, trackId: backingTrackId, startSeconds: 0 })
     : await exec("import_clip_data", { name: source.name, dataBase64: source.dataBase64, trackId: backingTrackId, start: 0 });
-  if (!result?.ok) return { ok: false, clipId: null, error: result?.error ?? "The beat couldn't be added" };
+  if (!result?.ok) {
+    if ((result?.error ?? "").startsWith("no track")) return { ok: false, clipId: null, error: BACKING_MISSING };
+    return { ok: false, clipId: null, error: result?.error ?? "The beat couldn't be added" };
+  }
   const data = result.data as { clipId?: unknown; trackId?: unknown } | undefined;
   const clipId = typeof data?.clipId === "string" ? data.clipId : null;
   const landedOn = typeof data?.trackId === "string" ? data.trackId : null;
   if (landedOn !== null && landedOn !== backingTrackId) {
     await exec("undo", {});
-    return { ok: false, clipId: null, error: "The Backing track went missing, so the beat wasn't added. Start the song again." };
+    return { ok: false, clipId: null, error: BACKING_MISSING };
   }
   if (!clipId) return { ok: false, clipId: null, error: "The engine didn't name the new clip" };
   if (previousClipId && previousClipId !== clipId) {
