@@ -160,7 +160,8 @@ public:
 
     void kill()
     {
-        if (pid > 0 && ! reaped.load())
+        // Only ever our own spawned child: never 0 or -1 (a process group / every process).
+        if (pid > 1 && pid != getpid() && ! reaped.load())
             ::kill (pid, SIGKILL);
         dead.store (true);
     }

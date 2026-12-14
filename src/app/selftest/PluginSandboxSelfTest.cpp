@@ -13,6 +13,7 @@
 
 #if JUCE_MAC
  #include <signal.h>
+ #include <sys/sysctl.h>
  #include <unistd.h>
 #endif
 
@@ -82,6 +83,23 @@ std::vector<float> readMono (const File& file)
     }
     return out;
 }
+
+#if JUCE_MAC
+/** The ONLY way this test signals a process. kill(-1, sig) signals every process the
+    user owns and kill(0, sig) the whole process group: on 2026-12-14 an unchecked -1
+    from the snapshot ended the owner's whole login session. So: a real pid, not ours,
+    and a direct child of this process (a helper we spawned), or nothing is sent. */
+bool signalHelper (int pid, int sig)
+{
+    if (pid <= 1 || pid == (int) getpid()) return false;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    struct kinfo_proc info {};
+    size_t size = sizeof (info);
+    if (sysctl (mib, 4, &info, &size, nullptr, 0) != 0 || size == 0) return false;
+    if (info.kp_eproc.e_ppid != getpid()) return false;
+    return ::kill (pid, sig) == 0;
+}
+#endif
 
 float peak (const std::vector<float>& v)
 {
@@ -161,9 +179,13 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         for (int i = 0; i < tracks.size(); ++i)
             if (tracks[i].getProperty ("id", var()).toString() == tid)
             {
-                const var plugins = tracks[i].getProperty ("plugins", var());   // a copy: never index a temporary
-                if (auto* list = plugins.getArray(); list != nullptr && index >= 0 && index < list->size())
-                    return list->getReference (index);
+                // The snapshot lists only visible plugins, so a chain index is not an array
+                // position: match the entry's own `index`. A copy: never index a temporary.
+                const var plugins = tracks[i].getProperty ("plugins", var());
+                if (auto* list = plugins.getArray())
+                    for (auto& p : *list)
+                        if ((int) p.getProperty ("index", -1) == index)
+                            return p;
                 return {};
             }
         return {};
@@ -191,8 +213,14 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         out.deleteFile();
         return samples;
     };
-    auto pidOf = [&] (int index) { return (int) sandboxVar (index).getProperty ("pid", -1); };
-    auto alive = [] (int pid) { return pid > 0 && ::kill (pid, 0) == 0; };
+    // The proxy's own record of its helper (never a value parsed from elsewhere); the
+    // snapshot's pid is checked against it separately.
+    auto pidOf = [&] (int index) -> int
+    {
+        auto* e = liveExternal (index);
+        return e != nullptr ? sandbox::helperPidFor (e->getAudioPluginInstance()) : -1;
+    };
+    auto alive = [] (int pid) { return pid > 1 && ::kill (pid, 0) == 0; };   // signal 0: a probe, sends nothing
 
     // In-process reference.
     check (ok (command (ops, "set_plugin_hosting", object ({ { "mode", "inProcess" } }))), "hosting: inProcess");
@@ -219,7 +247,8 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         check (sb.getProperty ("mode", var()).toString() == "helper" && sb.getProperty ("state", var()).toString() == "running"
                    && (int) sb.getProperty ("restarts", -1) == 0,
                "snapshot: sandbox {mode helper, state running, restarts 0}");
-        check (alive (pidOf (index)) && pidOf (index) != (int) getpid(), "the plug-in runs in a separate, live process (pid " + String (pidOf (index)) + ")");
+        check (alive (pidOf (index)) && pidOf (index) != (int) getpid() && (int) sb.getProperty ("pid", -1) == pidOf (index),
+               "the plug-in runs in a separate, live process, and the snapshot names it (pid " + String (pidOf (index)) + ")");
         check (pluginVar (index).getProperty ("name", var()).toString() == sandbox::kFixtureName,
                "the helper-hosted instance reports the plug-in's own name");
     }
@@ -249,7 +278,7 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
 
     const int steps = undoSteps();
     const int pid1 = pidOf (index);
-    ::kill (pid1, SIGKILL);
+    if (! signalHelper (pid1, SIGKILL)) { check (false, "could not signal the helper (pid " + String (pid1) + "): crash sections skipped"); return; }
     const bool back = waitFor ([&] { const auto sb = sandboxVar (index);
                                      return sb.getProperty ("state", var()).toString() == "running" && (int) sb.getProperty ("restarts", 0) == 1
                                             && pidOf (index) > 0 && pidOf (index) != pid1; }, 10000);
@@ -273,7 +302,7 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     section ("SANDBOX HANG: a stopped helper never stalls Mosh, and an export refuses a gap");
     {
         const int pid2 = pidOf (index);
-        ::kill (pid2, SIGSTOP);
+        if (! signalHelper (pid2, SIGSTOP)) { check (false, "could not stop the helper (pid " + String (pid2) + "): hang sections skipped"); return; }
         auto t0 = juce::Time::getMillisecondCounterHiRes();
         const bool off = ok (command (ops, "bypass_plugin", object ({ { "trackId", tid }, { "index", index }, { "bypassed", true } })));
         const bool on  = ok (command (ops, "bypass_plugin", object ({ { "trackId", tid }, { "index", index }, { "bypassed", false } })));
@@ -320,13 +349,12 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         bool restarted = true;
         for (int n = 1; n <= 3 && restarted; ++n)
         {
-            const int p = pidOf (index);
-            ::kill (p, SIGKILL);
-            restarted = waitFor ([&] { return (int) sandboxVar (index).getProperty ("restarts", 0) == n
+            restarted = signalHelper (pidOf (index), SIGKILL);
+            restarted = restarted = waitFor ([&] { return (int) sandboxVar (index).getProperty ("restarts", 0) == n
                                               && sandboxVar (index).getProperty ("state", var()).toString() == "running"; }, 10000);
         }
         check (restarted, "three crashes, three restarts");
-        ::kill (pidOf (index), SIGKILL);
+        if (! signalHelper (pidOf (index), SIGKILL)) { check (false, "could not signal the helper: budget section skipped"); return; }
         const bool stopped = waitFor ([&] { return sandboxVar (index).getProperty ("state", var()).toString() == "stopped"; }, 10000);
         check (stopped && ! sandboxVar (index).hasProperty ("pid"), "the fourth crash in a minute leaves it stopped (no helper)");
         const auto dry = render (error);
