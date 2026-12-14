@@ -2051,6 +2051,11 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
         // Four bars from bar 1, in the Edit's own tempo/signature (16 beats in 4/4).
         const auto loopEnd = eng.edit().tempoSequence.toTime (tracktion::BeatPosition::fromBeats (16.0)).inSeconds();
         run ("set_transport", obj ({ { "loop", true }, { "loopStart", 0.0 }, { "loopEnd", loopEnd } }));
+        // Tracktion sorts the Edit's children by track type on its next message-loop turn
+        // (TrackList::handleAsyncUpdate, through the UndoManager). Run that sort now, so it
+        // lands before the history is cleared instead of after it as a phantom undo step;
+        // the deferred one then finds the order already sorted and records nothing.
+        te::TrackList::sortTracksByType (eng.edit().state, &undoManager());
         undoManager().clearUndoHistory();   // the starting state is not a run of edits (see above)
         eng.markDirty();
         data->setProperty ("template", "vocal");

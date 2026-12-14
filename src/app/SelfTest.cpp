@@ -1360,8 +1360,21 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "jump_to_history landed on the point that was asked for, reported back verbatim");
 
         // ── THE PROOF: the snapshot equals the one captured at that point. ──
-        check (editState() == markState,
-               "the snapshot after the jump EQUALS the snapshot captured at the marked point");
+        {
+            const auto jumpedState = editState();
+            juce::String differing;   // name what differs, so a failure is diagnosable
+            if (jumpedState != markState)
+            {
+                const auto a = juce::JSON::parse (markState), b = juce::JSON::parse (jumpedState);
+                if (auto* ao = a.getDynamicObject())
+                    for (auto& p : ao->getProperties())
+                        if (juce::JSON::toString (p.value, true) != juce::JSON::toString (b.getProperty (p.name, var()), true))
+                            differing << " " << p.name.toString();
+            }
+            check (jumpedState == markState,
+                   "the snapshot after the jump EQUALS the snapshot captured at the marked point"
+                       + (differing.isEmpty() ? juce::String() : " (differs in:" + differing + ")"));
+        }
         // Stated again in pieces, so a failure is diagnosable rather than a wall of JSON —
         // and so the specific overshoot a line-counting implementation produces is named.
         check (trackNamed ("HJ-B"),

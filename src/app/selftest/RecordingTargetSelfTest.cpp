@@ -201,9 +201,13 @@ void runKeepOwner (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallb
                    + againData.getProperty ("reason", var()).toString() + ")");
         check (againData.getProperty ("currentId", var()).toString().isEmpty() && ! againData.hasProperty ("recordTarget"),
                "loop_again names no pass and no record target when nothing rolled");
-        check (partNamed (ops, passIds[1]).getProperty ("trackId", var()).toString() == takes
-                   && (bool) partNamed (ops, passIds[1]).getProperty ("rejected", false),
-               "the redone take stays on Takes, rejected");
+        // Friends round 2: Again deletes the pass from the song (its WAV stays on disk).
+        check (partNamed (ops, passIds[1]).isVoid()
+                   && againData.getProperty ("deletedId", var()).toString() == passIds[1]
+                   && againData.getProperty ("rejectedId", var()).toString() == passIds[1],
+               "the redone take is deleted from the song, and the result names it (deletedId, rejectedId)");
+        check (partNamed (ops, passIds[0]).getProperty ("trackId", var()).toString() == lead,
+               "the kept take is untouched on the Lead vocal");
         check (revisionOf (ops) == revisionBeforeAgain + 1, "loop_again is exactly one undo transaction");
         check (! (bool) ops.snapshot().getProperty ("transport", var()).getProperty ("recording", true),
                "nothing is recording at the end");
