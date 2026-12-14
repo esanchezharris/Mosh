@@ -26,6 +26,11 @@
 //     args.restoredIntended:true. Never during a take or inside a command (it waits for the
 //     next idle timer tick), once per reappearance if it fails, and never against a choice:
 //     picking another output REPLACES the intention.
+//   - The LOST output as the intention (friends round 2, 2026-12-14). A friend who never
+//     picked an output in Settings had no intention on file, so a replug restored nothing
+//     and HEAR then fed back through the speakers. When JUCE loses the open output and no
+//     intention exists, the lost one is adopted (audio/OutputRoute.h lostOutputToAdopt) and
+//     written to the same file with "implicit": true; the replug restore then applies.
 //
 // The watcher exists only when this session asked for audio, so --selftest and every other
 // headless run never touch CoreAudio here.
@@ -86,8 +91,44 @@ void MoshOps::outputRouteChanged()
 {
     if (outputRouteWatcher_ == nullptr || restoringIntendedOutput_)
         return;
+    // BEFORE publishing: outputRouteDevice_ still names what the last audio_route said, which
+    // is the output that may just have been lost.
+    {
+        auto& dm = adm();
+        juce::StringArray listed;
+        if (auto* type = dm.getCurrentDeviceTypeObject())
+            listed = type->getDeviceNames (false);
+        adoptLostOutputIfDue (outputRouteDevice_, dm.getAudioDeviceSetup().outputDeviceName, listed);
+    }
     publishOutputRoute();
     restoreIntendedOutputIfDue();
+}
+
+juce::String MoshOps::adoptLostOutputIfDue (const juce::String& previous, const juce::String& current,
+                                            const juce::StringArray& listedOutputs)
+{
+    audio::LostOutputFacts facts;
+    facts.previousOutput = previous;
+    facts.currentOutput = current;
+    facts.intendedOutput = intendedOutput().output;
+    facts.previousListed = listedOutputs.contains (previous);
+    facts.commandRunning = execDepth_ > 0;
+    facts.restoring = restoringIntendedOutput_;
+    facts.pinnedByEnvironment = outputPinnedByEnvironment_;
+    const auto adopt = audio::lostOutputToAdopt (facts);
+    if (adopt.isEmpty())
+        return {};
+    // Persisted like a hand pick (audio-output-intent.json, with "implicit": true for the
+    // reader of the file; intendedOutput() ignores extra keys). A later hand pick replaces it.
+    rememberIntendedOutput (adm().getCurrentAudioDeviceType(), adopt);
+    const auto file = eng.sessionDir().getChildFile (kIntentFile);
+    auto parsed = JSON::parse (file);
+    if (auto* o = parsed.getDynamicObject())
+    {
+        o->setProperty ("implicit", true);
+        file.replaceWithText (JSON::toString (parsed));
+    }
+    return adopt;
 }
 
 MoshOps::IntendedOutput MoshOps::intendedOutput()

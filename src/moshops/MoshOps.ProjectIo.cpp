@@ -1942,10 +1942,11 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
     logLine ("new_project", args, true, {}, false);   // replaces the Edit — not undoable
 
     // TPL-001 — the recording template. Pure COMPOSITION of existing commands on the
-    // fresh Edit (nothing new in the engine): a Beat track to drop the beat on, a Lead
-    // vocal track with the Tuned Lead chain (Mosh AutoTune first) and its Takes lane
-    // (armed, automatic input monitoring, the same chain), an un-armed Ad-libs track
-    // with the lighter Clean Lead chain, a
+    // fresh Edit (nothing new in the engine). Top to bottom (owner order, 2026-12-13):
+    // "Recording", the loop's takes lane (armed, automatic input monitoring, the Lead's
+    // chain); "Lead vocal" with the Tuned Lead chain (Mosh AutoTune first), where kept
+    // takes go; an un-armed "Ad-libs" track with the lighter Clean Lead chain; and the
+    // "Beat" track to drop the beat on. Then a
     // one-bar count-in, overdub takes (each loop pass stacks a take on the same clip),
     // and a four-bar loop from bar 1 so the rapper can go straight to Record. Every
     // step is the same command the producer could issue by hand, so the JSONL reads as
@@ -2009,19 +2010,23 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
             return out;
         };
 
-        const auto beat  = trackIdOf (run ("create_track", obj ({ { "name", "Beat" },       { "type", "audio" } })));
         const auto lead  = trackIdOf (run ("create_track", obj ({ { "name", "Lead vocal" }, { "type", "audio" } })));
         const auto adlib = trackIdOf (run ("create_track", obj ({ { "name", "Ad-libs" },    { "type", "audio" } })));
+        const auto beat  = trackIdOf (run ("create_track", obj ({ { "name", "Beat" },       { "type", "audio" } })));
         // Chains BEFORE the arm: apply_track_preset refuses while recording, and nothing
         // here should depend on whether an input device answered.
         const auto leadChain  = applyRoleChain (lead,  "lead",   "mosh-tuned-lead-v0");
         const auto adlibChain = applyRoleChain (adlib, "adlibs", "mosh-clean-lead-v0");
-        // The Takes lane (owner decision 2026-11-20): the song starts with "Lead vocal ·
-        // Takes" already under the Lead, made by the same loop_setup the phone remote
-        // uses, so pairing a phone later finds the pair instead of adding a track. The
-        // arm ends where loop_setup leaves it (Takes armed, Lead not): every pass lands
-        // on Takes and a kept one moves up to the Lead. The mic is heard through Takes,
-        // so it carries the Lead's chain too: the very file that went on the Lead.
+        // The takes lane (owner decision 2026-11-20): the song starts with it already
+        // paired to the Lead, made by the same loop_setup the phone remote uses, so
+        // pairing a phone later finds the pair instead of adding a track. The arm ends
+        // where loop_setup leaves it (takes armed, Lead not): every pass lands on the takes
+        // lane and a kept one moves up to the Lead. The mic is heard through the takes
+        // lane, so it carries the Lead's chain too: the very file that went on the Lead.
+        // loop_setup names it "Lead vocal · Takes" under the Lead (its generic rule, kept
+        // for every other lead); the template then renames it "Recording" and moves it to
+        // the top (owner, 2026-12-13). Nothing pairs by name -- loop.takesTrackId is the
+        // pair -- so songs saved with the old name and order keep working.
         String takes, takesChain;
         if (lead.isNotEmpty())
         {
@@ -2032,6 +2037,12 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
             // Monitoring belongs to the input the armed track holds: Takes when the pair
             // was made, the Lead itself when it was not.
             run ("set_input_monitor", obj ({ { "trackId", takes.isNotEmpty() ? takes : lead }, { "mode", "automatic" } }));
+            if (takes.isNotEmpty())
+            {
+                // Both BEFORE clearUndoHistory below, so they are part of the starting state.
+                run ("rename_track", obj ({ { "trackId", takes }, { "name", "Recording" } }));
+                run ("move_track",   obj ({ { "trackId", takes }, { "toIndex", 0 } }));
+            }
         }
         // Ad-libs is deliberately NOT armed: two armed tracks on one mic record every
         // pass twice. The rapper arms it when they get to the doubles.

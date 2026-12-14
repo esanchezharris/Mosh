@@ -2790,6 +2790,46 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 9
         cmd (ops, "set_transport", args1 ("action", "toggle"));    // stop via toggle
         check (std::abs (pos() - 9.0) < 0.01, "toggle-stop returns to the marker too");
+
+        // WS-start-marker (friends round 2): {position, keepMarker} seeks WITHOUT moving the
+        // marker (a playhead drag while playing); {marker} moves ONLY the marker (a start-
+        // marker drag while playing), clamped to >= 0; transport.startMarker is in the snapshot.
+        // Headless play never rolls (audioReady is false), so the stop outcomes are the witness.
+        {
+            auto& markerUm = eng.edit().getUndoManager();
+            const int depthBefore = markerUm.getUndoDescriptions().size();
+            setPos (2.0);
+            cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 2
+            cmd (ops, "set_transport", objN ({{ "position", 6.0 }, { "keepMarker", true }}));
+            check (std::abs (pos() - 6.0) < 0.01, "start marker: a keepMarker seek moves the playhead");
+            cmd (ops, "set_transport", args1 ("action", "stop"));
+            check (std::abs (pos() - 2.0) < 0.01, "start marker: after a keepMarker seek, Stop still returns to where play started");
+
+            setPos (2.0);
+            cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 2
+            auto moved = cmd (ops, "set_transport", args1 ("marker", 5.0));
+            check (ok (moved) && std::abs ((double) moved["data"].getProperty ("position", -1.0) - 2.0) < 0.01,
+                   "start marker: {marker} does not move the playhead");
+            cmd (ops, "set_transport", args1 ("action", "stop"));
+            check (std::abs (pos() - 5.0) < 0.01, "start marker: Stop returns to a marker moved by {marker}");
+
+            cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 5 (the playhead)
+            cmd (ops, "set_transport", args1 ("marker", -3.0));
+            cmd (ops, "set_transport", args1 ("action", "stop"));
+            check (std::abs (pos()) < 0.01, "start marker: a negative {marker} clamps to 0");
+
+            setPos (3.5);
+            const auto tr = ops.snapshot()["transport"];
+            check (tr.hasProperty ("startMarker") && std::abs ((double) tr.getProperty ("startMarker", -1.0) - 3.5) < 0.01,
+                   "start marker: snapshot.transport.startMarker is a number and equals the playhead while stopped");
+            check (markerUm.getUndoDescriptions().size() == depthBefore, "start marker: marker moves and seeks add nothing to undo");
+            const auto tlog = eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString();
+            bool markerLogged = false;
+            for (auto& ln : juce::StringArray::fromLines (tlog))
+                if (ln.contains ("\"command\": \"set_transport\"") && ln.contains ("\"marker\"") && ln.contains ("\"undoable\": false"))
+                    markerLogged = true;
+            check (markerLogged, "start marker: set_transport {marker} is logged undoable:false");
+        }
         cmd (ops, "set_transport", args1 ("action", "to_start"));
 
         // Leave a clean musical default for later stages.
@@ -11401,31 +11441,104 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (clipTrackId (passClipId) == leadId, "redo returns the clip to LEAD");
         check ((bool) firstContribution (loopState()).getProperty ("keeper", false), "redo restores the keeper flag");
 
-        // ── Again: the pass is rejected, muted, and the loop rewinds to its entry ──
+        // ── Again: the pass is DELETED (friends round 2), the loop rewinds to its entry ──
+        // The target here is a KEEPER on the Lead (the redo above restored it): the owner's
+        // rule is that Again applies to the latest pass even when it was kept.
         {
+            auto& againUm = eng.edit().getUndoManager();
+            const int depthBefore = againUm.getUndoDescriptions().size();
+            const int partsBefore = loopState().getProperty ("contributions", var()).size();
+            String passFile;
+            {
+                auto snap = ops.snapshot();
+                auto tv = snap.getProperty ("tracks", var());
+                if (auto* tracksArr = tv.getArray())
+                    for (auto& t : *tracksArr)
+                    {
+                        auto cv = t.getProperty ("clips", var());
+                        if (auto* clips = cv.getArray())
+                            for (auto& c : *clips)
+                                if (c.getProperty ("id", var()).toString() == passClipId)
+                                    passFile = c.getProperty ("sourceFile", var()).toString();
+                    }
+            }
+            check (passFile.isNotEmpty() && File (passFile).existsAsFile(), "Again fixture: the pass has a WAV on disk");
+
             auto again = cmd (ops, "loop_again", args1 ("targetId", passId));
             check (ok (again), "loop_again ok");
             check ((bool) again["data"].getProperty ("applied", false),
-                   "loop_again applied:true headless -- the reject itself committed");
+                   "loop_again applied:true headless -- the delete itself committed");
             check (! (bool) again["data"].getProperty ("restarted", true),
                    "loop_again restarted:false headless");
-            check (again["data"].getProperty ("detail", var()).toString().contains ("did not restart"),
-                   "loop_again's detail names the failed restart");
-            check (again["data"].getProperty ("rejectedId", var()).toString() == passId, "loop_again names the rejected pass");
+            check (again["data"].getProperty ("detail", var()).toString().startsWith ("Deleted Part 1")
+                       && again["data"].getProperty ("detail", var()).toString().contains ("did not restart"),
+                   "loop_again's detail says Deleted and names the failed restart (got '"
+                       + again["data"].getProperty ("detail", var()).toString() + "')");
+            check (again["data"].getProperty ("deletedId", var()).toString() == passId, "loop_again names the deleted pass (deletedId)");
+            check (again["data"].getProperty ("rejectedId", var()).toString() == passId, "loop_again keeps rejectedId for existing consumers");
+            check (again["data"].getProperty ("clipId", var()).toString() == passClipId, "loop_again names the removed clip");
+            check (again["data"].getProperty ("file", var()).toString() == passFile, "loop_again names the WAV it kept on disk");
+            check (File (passFile).existsAsFile(), "the WAV is still on disk after Again (Undo needs it)");
             auto st = loopState();
-            auto part = firstContribution (st);
-            check ((bool) part.getProperty ("rejected", false), "the pass reads back as rejected");
-            check (! (bool) part.getProperty ("keeper", true), "a rejected pass is no longer a keeper");
-            check (clipMuted (passClipId), "the rejected clip is MUTED in the snapshot");
-            check (clipTrackId (passClipId) == takesId, "the rejected clip is back on the TAKES track");
+            check (st.getProperty ("contributions", var()).size() == partsBefore - 1, "the contributions count dropped by one");
+            check (clipTrackId (passClipId).isEmpty(), "the deleted clip is gone from the snapshot");
             check (std::abs ((double) listeningOf (st).getProperty ("qn", -1.0) - passEntryQn) < 1.0e-6,
-                   "listening rewound to the rejected pass's own entry");
+                   "listening rewound to the deleted pass's own entry");
+            check (st.getProperty ("lastId", var()).toString() != passId && st.getProperty ("reviewId", var()).toString() != passId,
+                   "lastId / reviewId no longer name the deleted pass");
+            check (st.getProperty ("lastId", var()).isVoid() && st.getProperty ("reviewId", var()).isVoid(),
+                   "with no pass left, lastId / reviewId are null");
+            check (jsonlHas ("loop_again", "true"), "loop_again logged undoable:true (it removed a clip)");
+            check (againUm.getUndoDescriptions().size() == depthBefore + 1,
+                   "a stopped Again is exactly ONE undo step (" + String (againUm.getUndoDescriptions().size() - depthBefore) + ")");
         }
         check (ok (cmd (ops, "undo")), "undo after loop_again ok");
         {
             auto part = firstContribution (loopState());
-            check (! (bool) part.getProperty ("rejected", true), "undo clears the rejected flag");
-            check (! clipMuted (passClipId), "undo un-mutes the restored pass");
+            check (part.getProperty ("id", var()).toString() == passId, "undo brings back the SAME pass id");
+            check (part.getProperty ("clipId", var()).toString() == passClipId, "...with the SAME clip id");
+            check (clipTrackId (passClipId) == leadId, "...on the track it was deleted from (the Lead)");
+            check ((bool) part.getProperty ("keeper", false), "...and still a keeper");
+        }
+        check (ok (cmd (ops, "redo")), "redo after loop_again ok");
+        check (clipTrackId (passClipId).isEmpty(), "redo removes the pass again");
+        check (ok (cmd (ops, "undo")), "undo the redo: the pass is back for the checks below");
+        check (clipTrackId (passClipId) == leadId, "the pass is back on the Lead");
+
+        // ── Record starts where the producer put the playhead (friends round 2, B1) ──
+        // A Mac seek moves the loop's listening start, so Put Me In / the strip's Record
+        // start there. A preference: no undo step, logged undoable:false by set_transport.
+        {
+            auto& seekUm = eng.edit().getUndoManager();
+            const int depthBefore = seekUm.getUndoDescriptions().size();
+            check (ok (cmd (ops, "set_transport", args1 ("position", 4.0))), "seek to 4 s ok");
+            check (std::abs ((double) listeningOf (loopState()).getProperty ("qn", -1.0) - secToQn (4.0)) < 1.0e-6,
+                   "a seek moved the loop's listening start to the playhead");
+            check (std::abs ((double) listeningOf (loopState()).getProperty ("entryQn", -1.0) - secToQn (4.0)) < 1.0e-6,
+                   "...and its entry");
+            check (ok (cmd (ops, "set_transport", args1 ("action", "to_start"))), "to_start ok");
+            check ((double) listeningOf (loopState()).getProperty ("qn", -1.0) == 0.0, "to_start moves the listening start to 0");
+            check (ok (cmd (ops, "set_transport", args1 ("marker", 2.0))), "set_transport {marker} ok");
+            check (std::abs ((double) listeningOf (loopState()).getProperty ("qn", -1.0) - secToQn (2.0)) < 1.0e-6,
+                   "a start-marker move moves the listening start too");
+            check (ok (cmd (ops, "set_transport", objN ({{ "position", 6.0 }, { "keepMarker", true }}))), "keepMarker seek ok");
+            check (std::abs ((double) listeningOf (loopState()).getProperty ("qn", -1.0) - secToQn (2.0)) < 1.0e-6,
+                   "a keepMarker seek (playhead drag while playing) leaves the listening start at the marker");
+            check (seekUm.getUndoDescriptions().size() == depthBefore, "seeks added nothing to undo");
+            check (jsonlHas ("set_transport", "false"), "set_transport logged undoable:false");
+            check (ok (cmd (ops, "set_transport", args1 ("position", 4.0))), "seek to 4 s again ok");
+            auto rec = cmd (ops, "loop_record");
+            check (ok (rec) && std::abs ((double) rec["data"].getProperty ("entryQn", -1.0) - secToQn (4.0)) < 1.0e-6,
+                   "loop_record then starts at the seek (entryQn " + rec["data"].getProperty ("entryQn", var()).toString() + ")");
+
+            // The owner's sequence: Keep moves the cursor forward; a seek afterwards wins.
+            check (ok (cmd (ops, "loop_keep", args1 ("targetId", passId))), "loop_keep (resume branch) ok");
+            check (ok (cmd (ops, "set_transport", args1 ("position", 0.5))), "click near bar 1 ok");
+            auto rec2 = cmd (ops, "loop_record");
+            check (std::abs ((double) rec2["data"].getProperty ("entryQn", -1.0) - secToQn (0.5)) < 1.0e-6,
+                   "after a Keep, the next Record starts at the clicked spot, not where the loop left off");
+            // Leave the cursor where the checks below expect it (qn 0, as after loop_home).
+            check (ok (cmd (ops, "set_transport", args1 ("action", "to_start"))), "back to the start");
         }
 
         // ── the transport verbs never error, even with no device ──
@@ -13973,7 +14086,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         const auto beatId  = np["data"].getProperty ("beatTrackId", var()).toString();
         const auto adlibId = np["data"].getProperty ("adlibTrackId", var()).toString();
         const auto takesId = np["data"].getProperty ("takesTrackId", var()).toString();
-        const auto takesName = juce::String (juce::CharPointer_UTF8 ("Lead vocal \xc2\xb7 Takes"));
+        const auto takesName = juce::String ("Recording");
         var adlib, takes;
         if (auto* arr = tracks.getArray())
             for (auto& t : *arr)
@@ -13981,8 +14094,16 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 if (t.getProperty ("id", var()).toString() == adlibId) adlib = t;
                 if (t.getProperty ("id", var()).toString() == takesId) takes = t;
             }
-        check (names.size() == 4 && names[0] == "Beat" && names[1] == "Lead vocal" && names[2] == takesName && names[3] == "Ad-libs",
-               "template created exactly Beat, Lead vocal, its Takes lane, Ad-libs, in that order (" + names.joinIntoString (", ") + ")");
+        check (names.size() == 4 && names[0] == takesName && names[1] == "Lead vocal" && names[2] == "Ad-libs" && names[3] == "Beat",
+               "template created exactly Recording, Lead vocal, Ad-libs, Beat, in that order (" + names.joinIntoString (", ") + ")");
+        {
+            juce::String firstId;
+            if (auto* arr = tracks.getArray())
+                if (! arr->isEmpty())
+                    firstId = (*arr)[0].getProperty ("id", var()).toString();
+            check (firstId.isNotEmpty() && firstId == takesId,
+                   "the track at the top is the takes lane the loop is paired with (loop.takesTrackId)");
+        }
         check (takesId.isNotEmpty() && takes.isObject() && takesId != vocalId && takesId != adlibId && takesId != beatId,
                "takesTrackId is reported, distinct, and in the snapshot");
         {
@@ -14086,6 +14207,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         // UNDO POSTURE: the template is the project's starting state (new_project is
         // undoable:false), not a run of edits. Nothing to undo, and an Undo changes nothing.
         check (! eng.edit().getUndoManager().canUndo(), "a fresh template project has nothing to undo");
+        // The rename and the move to the top run before the template's clearUndoHistory. A
+        // deferred Tracktion track sort (TrackList's AsyncUpdater, which writes through the
+        // UndoManager on the next message pump) must not land afterwards as a phantom step:
+        // pump the message loop the way the GUI does between commands, then look again.
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
+        check (! eng.edit().getUndoManager().canUndo(),
+               "still nothing to undo after a message pump (no deferred track sort lands as a phantom step)");
         cmd (ops, "undo");
         {
             auto after = ops.snapshot().getProperty ("tracks", var());
@@ -14121,6 +14249,36 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         const double loopEnd = (double) transport.getProperty ("loopEnd", 0.0);
         check (loopEnd > 0.0 && std::abs (loopEnd - (double) np["data"].getProperty ("loopEnd", -1.0)) < 1.0e-6,
                "loop end matches the four bars the recipe set");
+
+        // OLD SONGS KEEP WORKING (friends round 2). A song saved before 2026-12-14 has the
+        // takes lane named "Lead vocal · Takes", under the Lead, below the Beat. Pairing is by
+        // id (loopLeadTrackId / loopTakesTrackId), never by name: rebuild that layout on this
+        // song, save, reopen, and the loop is still engaged on the same two ids.
+        {
+            const auto oldName = juce::String (juce::CharPointer_UTF8 ("Lead vocal \xc2\xb7 Takes"));
+            check (ok (cmd (ops, "rename_track", objN ({{ "trackId", takesId }, { "name", oldName }}))), "old song: takes lane renamed to the old name");
+            check (ok (cmd (ops, "move_track", objN ({{ "trackId", beatId }, { "toIndex", 0 }}))), "old song: Beat back on top");
+            check (ok (cmd (ops, "move_track", objN ({{ "trackId", takesId }, { "toIndex", 2 }}))), "old song: takes lane under the Lead");
+            juce::StringArray oldOrder;
+            {
+                auto tv = ops.snapshot().getProperty ("tracks", var());
+                if (auto* arr = tv.getArray())
+                    for (auto& t : *arr) oldOrder.add (t.getProperty ("name", var()).toString());
+            }
+            check (oldOrder.joinIntoString ("|") == "Beat|Lead vocal|" + oldName + "|Ad-libs",
+                   "old song: the pre-2026-12-14 layout (" + oldOrder.joinIntoString (", ") + ")");
+            check (ok (cmd (ops, "save")), "old song: saved");
+            check (ok (cmd (ops, "reload")), "old song: reopened");
+            auto st = cmd (ops, "loop_state")["data"];
+            check ((bool) st.getProperty ("engaged", false)
+                       && st.getProperty ("leadTrackId", var()).toString() == vocalId
+                       && st.getProperty ("takesTrackId", var()).toString() == takesId,
+                   "old song: the loop is engaged on the same Lead and takes ids after reopening");
+            auto reuse = cmd (ops, "loop_setup", args1 ("trackId", vocalId));
+            check (ok (reuse) && ! (bool) reuse["data"].getProperty ("created", true)
+                       && reuse["data"].getProperty ("takesTrackId", var()).toString() == takesId,
+                   "old song: loop_setup reuses the old-named lane instead of adding one");
+        }
         // An unknown template still yields a usable empty project and says so.
         auto bad = cmd (ops, "new_project", args1 ("template", "nope"));
         check (ok (bad), "new_project with an unknown template still creates a project");
@@ -21975,11 +22133,12 @@ int runV3VocalSmoke (MoshEngine& eng, MoshOps& ops)
         }
     }
 
-    // ── 3. pass 2: Again. Rejects pass 1 (muted, on Takes), rewinds to its entry, and
-    //       RESTARTS capture live with no count-in. ──
+    // ── 3. pass 2: Again. DELETES pass 1 (friends round 2; its WAV stays on disk for
+    //       Undo), rewinds to its entry, and RESTARTS capture live with no count-in. ──
     {
         auto again = cmd (ops, "loop_again", args1 ("targetId", pass1));
         check (ok (again) && (bool) again["data"].getProperty ("applied", false), "loop_again applied");
+        check (again["data"].getProperty ("deletedId", var()).toString() == pass1, "loop_again deleted pass 1");
         check ((bool) again["data"].getProperty ("restarted", false), "loop_again restarted capture with a live device");
         check ((double) again["data"].getProperty ("listeningQn", -1.0) == 8.0, "loop_again rewound to pass 1's entry (qn 8)");
         pump (300);
@@ -21990,12 +22149,12 @@ int runV3VocalSmoke (MoshEngine& eng, MoshOps& ops)
         check (ok (cmd (ops, "loop_stop")), "loop_stop (pass 2) ok");
         pump (300);
         const auto parts = contributions (loopState());
-        check (parts.size() == 2, "two contributions after pass 2 (got " + String (parts.size()) + ")");
-        if (parts.size() >= 2)
+        check (parts.size() == 1, "one contribution after pass 2: Again deleted pass 1 (got " + String (parts.size()) + ")");
+        check (take1.file.isNotEmpty() && File (take1.file).existsAsFile(), "pass 1's WAV is still on disk (Undo needs it)");
+        if (parts.size() >= 1)
         {
-            const auto p1 = parts[0], p2 = parts[1];
-            check ((bool) p1.getProperty ("rejected", false), "pass 1 is rejected");
-            check ((bool) clipById (p1.getProperty ("clipId", var()).toString()).getProperty ("mute", false), "pass 1's clip is muted");
+            const auto p2 = parts[0];
+            check (p2.getProperty ("id", var()).toString() != pass1, "the surviving contribution is not pass 1");
             pass2 = p2.getProperty ("id", var()).toString();
             check (p2.getProperty ("trackId", var()).toString() == takesId && ! (bool) p2.getProperty ("keeper", false), "pass 2 (unkept) lives on Takes");
             check (! (bool) clipById (p2.getProperty ("clipId", var()).toString()).getProperty ("mute", false), "pass 2 (the newest unkept pass) is audible");
@@ -22045,6 +22204,20 @@ int runV3VocalSmoke (MoshEngine& eng, MoshOps& ops)
         check (reverted, "undo reversed the keep: pass 2 is unkept and back on Takes (steps=" + String (steps) + ")");
         check (steps <= 2, "the keep reversed within two undo steps (a landed post-Keep pass costs one)");
         std::cerr << "  ..   undo steps to reverse the keep: " << steps << " (passes before undo: " << partsBeforeUndo << ")\n";
+
+        // Further back: pass 2's landing, then Again's delete -- pass 1 comes back, same id.
+        int moreSteps = 0;
+        bool pass1Back = false;
+        while (moreSteps < 3 && ! pass1Back)
+        {
+            check (ok (cmd (ops, "undo")), "undo ok (toward pass 1, step " + String (moreSteps + 1) + ")");
+            ++moreSteps;
+            for (auto& p : contributions (loopState()))
+                if (p.getProperty ("id", var()).toString() == pass1)
+                    pass1Back = true;
+        }
+        check (pass1Back, "undo brought pass 1 back with its own id (steps=" + String (moreSteps) + ")");
+        check (moreSteps == 2, "pass 1 came back after exactly two more steps: pass 2's landing, then the delete");
     }
 
     // ── 6. and however its file is named, a take lands as it was recorded ──
@@ -22904,7 +23077,8 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         check (passB.isNotEmpty() && passB != passA, "owner: Keep minted a new pass for the take now rolling");
         pump (1500);
 
-        // AGAIN: the take stays on Takes, rejected and muted, and recording carries on.
+        // AGAIN (friends round 2): the take is landed, then deleted (two undo steps), and
+        // recording carries on.
         auto again = cmd (ops, "loop_again", args1 ("targetId", passB));
         check (ok (again) && (bool) again["data"].getProperty ("applied", false),
                "owner: Again is accepted (error: '" + again.getProperty ("error", var()).toString() + "')");
@@ -22913,12 +23087,10 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId) && ! waveRecordingOn (vocalId),
                "owner: after Again the Takes input is recording again, and only it");
         {
-            const auto redone = partOf (passB);
-            check (redone.isObject() && (bool) redone.getProperty ("rejected", false)
-                       && redone.getProperty ("trackId", var()).toString() == takesId,
-                   "owner: the redone take stays on Takes, rejected");
-            check ((bool) clipById (redone.getProperty ("clipId", var()).toString()).getProperty ("mute", false),
-                   "owner: the redone take is muted");
+            check (! partOf (passB).isObject(), "owner: the redone take is gone from the song");
+            const auto keptFile = again["data"].getProperty ("file", var()).toString();
+            check (keptFile.isNotEmpty() && File (keptFile).existsAsFile(),
+                   "owner: its WAV is still on disk for Undo (" + keptFile + ")");
         }
         const auto passC = again["data"].getProperty ("currentId", var()).toString();
         check (passC.isNotEmpty() && passC != passB, "owner: Again minted a new pass for the take now rolling");
@@ -22928,8 +23100,8 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         pump (300);
         {
             const auto loop = boothLoop();
-            check (partsOf (loop).size() == partsBefore + 3,
-                   "owner: Record, Keep and Again left three Parts (" + String (partsBefore) + " before, "
+            check (partsOf (loop).size() == partsBefore + 2,
+                   "owner: Record, Keep and Again left two Parts, Again deleted one (" + String (partsBefore) + " before, "
                        + String (partsOf (loop).size()) + " after)");
             check (loop.getProperty ("phase", var()).toString() == "idle" && loop.getProperty ("currentId", var()).toString().isEmpty(),
                    "owner: idle with nothing in flight after the stop");
@@ -22938,10 +23110,10 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
 
         // One Undo per step: the last capture, then the Again.
         check (ok (cmd (ops, "undo")), "owner: undo (the last capture)");
-        check (! partOf (passC).isObject() && partOf (passB).isObject(), "owner: one Undo removes the last take and nothing else");
+        check (! partOf (passC).isObject() && ! partOf (passB).isObject(), "owner: one Undo removes the last take and nothing else");
         check (ok (cmd (ops, "undo")), "owner: undo (the Again)");
-        check (partOf (passB).isObject() && ! (bool) partOf (passB).getProperty ("rejected", true),
-               "owner: the next Undo un-rejects the redone take");
+        check (partOf (passB).isObject() && partOf (passB).getProperty ("trackId", var()).toString() == takesId,
+               "owner: the next Undo brings the deleted take back on Takes, same pass id");
         check ((bool) partOf (passA).getProperty ("keeper", false), "owner: the keep is still in place after those two");
     }
 

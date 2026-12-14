@@ -112,6 +112,17 @@ public:
         (MoshOps.AudioRoute.cpp builds it only for a session that asked for audio). */
     bool outputRouteWatcherActiveForTest() const noexcept { return outputRouteWatcher_ != nullptr; }
 
+    /** Selftest seam for the lost-output adoption: runs the same decision outputRouteChanged
+        runs, on facts the caller supplies (no CoreAudio, no device change). Returns the
+        adopted output name, or "". */
+    juce::String adoptLostOutputForTest (const juce::String& previous, const juce::String& current,
+                                         const juce::StringArray& listedOutputs)
+    {
+        return adoptLostOutputIfDue (previous, current, listedOutputs);
+    }
+    /** Selftest cleanup: forget the intended output (deletes audio-output-intent.json). */
+    void forgetIntendedOutputForTest() { rememberIntendedOutput ({}, {}); }
+
     /** The render-layer cache's source signature for a non-wave clip, exactly as
         render_layer folds it into the fingerprint: the clip's notes plus its track's
         plugins (name, bypass, parameter values and curves, CachedValue-only settings,
@@ -870,6 +881,12 @@ private:
         preference write, markDirty, undoable:false log, emit — the cmdSetCountIn template. */
     juce::var loopWriteCursor (const juce::String& command, const juce::var& args,
                                const juce::var& listeningQn, const juce::var& leadQn);
+    /** Friends round 2: a Mac seek that moved the insert marker also moves the loop's
+        listening start (and entry), so Record starts where the producer put the playhead.
+        Null UndoManager, no transaction (a preference, the loopWriteCursor posture);
+        markDirty + snapshot_invalidated + "loop" only when the value changed. A no-op
+        while recording or with no loop pair (recording::loopCursorFollowsSeek). */
+    void loopFollowSeek (double seconds);
     /** One recorded pass, in flight. Cleared by finalize and by a project replacement. */
     struct LoopCapture { juce::String passId; double entryQn = 0; bool active = false; };
     LoopCapture  loopCurrent_;
@@ -1417,6 +1434,12 @@ private:
     IntendedOutput intendedOutput();
     /** An explicit set_audio_device {outputDevice}: the new intention ("" forgets it). */
     void rememberIntendedOutput (const juce::String& type, const juce::String& output);
+    /** Friends round 2: when the open output was LOST (JUCE fell back) and no intention is on
+        file, the lost output becomes the intention (audio/OutputRoute.h lostOutputToAdopt),
+        so a replug puts it back. Returns the adopted name, or "". No CoreAudio here: the
+        caller passes the facts, so --selftest drives it through adoptLostOutputForTest. */
+    juce::String adoptLostOutputIfDue (const juce::String& previous, const juce::String& current,
+                                       const juce::StringArray& listedOutputs);
 
     std::unique_ptr<audio::OutputRouteWatcher> outputRouteWatcher_;
     std::unique_ptr<AudioDeviceChangeRelay>    audioDeviceChangeRelay_;
@@ -1589,7 +1612,10 @@ private:
     // Live 12's Space vs ⇧Space (Continue Playback) — cmdSetTransport's insert
     // marker (the position a normal stop returns to) and whether the current play
     // was started via continue (its stop leaves the playhead where it halted).
-    // Playback machine state: NOT undoable, never in the snapshot.
+    // Playback machine state: NOT undoable. Shown (friends round 2) as the derived
+    // transport.startMarker: this value while playing/recording, the playhead when stopped
+    // (play starts at the playhead). set_transport {marker} moves it alone, {position,
+    // keepMarker} seeks without it. Reset when the Edit is replaced.
     double insertMarkerSec = 0.0;
     bool   playStartedViaContinue = false;
 

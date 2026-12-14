@@ -147,19 +147,45 @@ juce::var MoshOps::cmdSetTransport (const juce::var& args)
         eng.startRecord();
     }
 
+    // Friends round 2 (start marker): `keepMarker` with `position` seeks WITHOUT moving the
+    // insert marker (dragging the playhead while playing: playback jumps, and Stop still
+    // returns to where play started); `marker` moves ONLY the marker, clamped to >= 0 (dragging
+    // the start marker while playing). Both are machine state, like the rest of this command.
+    const bool keepMarker = (bool) args.getProperty ("keepMarker", false);
+    bool markerMoved = false;
+
     if (action == "to_end")
         transport.setPosition (tracktion::TimePosition::fromSeconds (eng.edit().getLength().inSeconds()));
     else if (action == "to_start")
     {
         transport.setPosition (tracktion::TimePosition());
         insertMarkerSec = 0.0;   // an explicit seek moves the insert marker (Live's ruler)
+        markerMoved = true;
     }
 
     if (args.hasProperty ("position"))
     {
         transport.setPosition (tracktion::TimePosition::fromSeconds ((double) args.getProperty ("position", 0.0)));
-        insertMarkerSec = (double) args.getProperty ("position", 0.0);   // seek = marker move
+        if (! keepMarker)
+        {
+            insertMarkerSec = (double) args.getProperty ("position", 0.0);   // seek = marker move
+            markerMoved = true;
+        }
     }
+
+    // After the play/stop handling, so {action:"play", marker} behaves predictably: the
+    // play sets the marker to its start, then this moves it.
+    if (args.hasProperty ("marker"))
+    {
+        insertMarkerSec = juce::jmax (0.0, (double) args.getProperty ("marker", 0.0));
+        markerMoved = true;
+    }
+
+    // Record starts where the producer put the playhead (friends round 2): a marker move
+    // also moves the loop's listening start. A preference (null UndoManager, no
+    // transaction); a no-op while recording or with no loop pair.
+    if (markerMoved)
+        loopFollowSeek (insertMarkerSec);
 
     if (args.hasProperty ("loop"))
     {

@@ -612,8 +612,12 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
             check (pairTakes == templateTakes && ! (bool) dataOf (setup).getProperty ("created", true)
                        && ops.snapshot().getProperty ("tracks", var()).size() == tracksAtStart,
                    "pairing the phone reuses the template's Takes lane instead of adding a second one");
-            check (trackVar (ops, pairTakes).getProperty ("name", var()).toString().startsWith ("Lead vocal"),
-                   "the Takes lane is named after the Lead vocal (" + trackVar (ops, pairTakes).getProperty ("name", var()).toString() + ")");
+            // Friends round 2: the template renames its takes lane "Recording" and moves it to
+            // the top; the pair is still the one loop_state names, by id.
+            check (trackVar (ops, pairTakes).getProperty ("name", var()).toString() == "Recording"
+                       && pairTakes == loopState().getProperty ("takesTrackId", var()).toString(),
+                   "the takes lane is the loop's takesTrackId and is named Recording ("
+                       + trackVar (ops, pairTakes).getProperty ("name", var()).toString() + ")");
         }
         check (! (bool) trackVar (ops, adlib).getProperty ("armed", true), "Ad-libs stays un-armed after the remote is set up");
 

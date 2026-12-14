@@ -4524,6 +4524,12 @@ juce::var MoshOps::transportToVar()
     o->setProperty ("looping", transport.looping.get());
     o->setProperty ("loopStart", loop.getStart().inSeconds());
     o->setProperty ("loopEnd", loop.getEnd().inSeconds());
+    // Friends round 2 (additive): where play starts / where Stop returns. While playing or
+    // recording that is the insert marker; stopped, play starts at the playhead, so the
+    // playhead is the truthful answer (a Shift+Space, to_end or recorded-take stop leaves
+    // the playhead away from the old marker). Rides the snapshot and the "transport" event.
+    o->setProperty ("startMarker", (transport.isPlaying() || transport.isRecording())
+                                       ? insertMarkerSec : transport.getPosition().inSeconds());
     return var (o);
 }
 
@@ -4670,6 +4676,9 @@ void MoshOps::emitProjectReplaced (const juce::String& reason)
     loopCurrent_ = {};
     loopAuditionedId_.clear();
     stopScalePreview();   // its schedule was in the old Edit's time
+    // The insert marker was a time in the OLD Edit; the new one starts at its own zero.
+    insertMarkerSec = 0.0;
+    playStartedViaContinue = false;
     // 2026-09-24 finding c — a set_input_monitor deferred against the OLD Edit's recording
     // is meaningless once that Edit is gone: drop it rather than applying a stale intent to
     // whatever the new project's input devices happen to be.

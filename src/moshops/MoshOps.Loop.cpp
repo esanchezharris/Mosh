@@ -12,9 +12,12 @@
 // normal count-in. KEEP finalizes the pass, moves the clip up onto LEAD, advances the
 // listening start to just before the end of what you kept (the remembered lead-in), and
 // immediately starts recording again — with NO count-in, because you are already singing
-// and a pre-roll here is an interruption, not a courtesy. AGAIN rejects the pass instead:
-// it stays on TAKES, muted, and the loop rewinds to that pass's own entry so the next
-// attempt starts exactly where the last one did. REVIEW plays one pass back; PLAY ALL
+// and a pre-roll here is an interruption, not a courtesy. AGAIN deletes the pass instead
+// (friends round 2, 2026-12-14; before that it was muted and kept on TAKES): the clip
+// leaves the song in one undo step, its WAV stays on disk in the song's Recordings folder
+// so Cmd+Z brings it back, and the loop rewinds to that pass's own entry so the next
+// attempt starts exactly where the last one did. Again applies to whichever pass it is
+// pointed at, a kept one included. REVIEW plays one pass back; PLAY ALL
 // plays the whole arrangement from the listening start. Only the newest unkept pass is
 // audible — everything older is muted on TAKES, so what you hear is always "the keepers
 // plus the thing I just did".
@@ -27,9 +30,14 @@
 //     with a NULL UndoManager (state/Ids.h says so at each id). The phone is holding a
 //     pass id on screen; an Undo that re-minted it would strand the take the producer is
 //     pointing at.
-//   • KEEP and AGAIN are edits. Each opens ONE transaction and writes moshLoopKeeper /
-//     moshLoopRejected, the clip's mute and its track move through &undoManager(), so one
-//     Cmd+Z puts a wrongly-rejected take back exactly as it was.
+//   • KEEP and AGAIN are edits. Keep opens ONE transaction and writes moshLoopKeeper /
+//     moshLoopRejected, the clip's mute and its track move through &undoManager(); Again
+//     opens ONE transaction that removes the clip. Either way one Cmd+Z puts the take back
+//     exactly as it was (same pass id, same clip id). Projects saved before 2026-12-14 can
+//     still hold REJECTED passes (muted on TAKES); loop_state keeps reporting them.
+//   • AGAIN WHILE RECORDING IS TWO STEPS, like Keep: the "loop_capture" landing (below), then
+//     the "loop_again" delete. The first Undo restores the take. Folding both into one
+//     transaction would undo to nothing visible -- a phantom step.
 //   • The listening start, the lead-in and the last/review ids are PREFERENCES. They are
 //     written with a null UndoManager and always AFTER the undoable writes of the same
 //     command. Writing them first — or alone — is the G14 class this repo has been bitten
@@ -55,7 +63,7 @@
 //   • loop_record / loop_hear / loop_play_all, and Keep's resume branch, exist ONLY to
 //     move the transport. Nothing rolled ⇒ applied:false + reason, which is honest.
 //   • loop_keep and loop_again primarily EDIT A CLIP — the keeper moves up to LEAD, the
-//     reject is muted on TAKES — and only then try to roll again. Once that edit has
+//     pass Again names is deleted — and only then try to roll again. Once that edit has
 //     committed, the button did what it said, so applied is TRUE even with no interface
 //     in the building. The restart is reported separately as `restarted`, with its reason
 //     folded into `detail` ("Kept Part 2; recording did not restart: no audio device").
@@ -877,6 +885,37 @@ juce::var MoshOps::loopWriteCursor (const juce::String& command, const juce::var
                    "Listening from bar " + String (loopQnToBar (cursorQn)));
 }
 
+void MoshOps::loopFollowSeek (double seconds)
+{
+    // Called by cmdSetTransport after a seek that moved the insert marker. The loop's cursor
+    // used to move only on Keep, Again and the phone's navigate/home, so after deleting
+    // every take and clicking bar 1 on the Mac, the strip's Record still started where the
+    // last pass had left it (the owner's 2026-12-13 report). A preference write: null
+    // UndoManager, no transaction (a transaction here would be an empty one, the G14 class).
+    // The phone's authority fingerprint includes listeningQn, so a stale phone tap made
+    // before this seek is refused, which is intended.
+    if (! recording::loopCursorFollowsSeek (eng.edit().getTransport().isRecording(),
+                                            loopLeadTrack() != nullptr && loopTakesTrack() != nullptr,
+                                            /*markerMoved=*/ true))
+        return;
+
+    const double qn = juce::jmax (0.0, loopSecondsToQn (juce::jmax (0.0, seconds)));
+    auto existing = eng.edit().state.getChildWithName (ids::MOSH_PROJECT);
+    const bool unchanged = existing.hasProperty (ids::loopListeningQn)
+                        && existing.hasProperty (ids::loopEntryQn)
+                        && std::abs ((double) existing.getProperty (ids::loopListeningQn) - qn) < 1.0e-9
+                        && std::abs ((double) existing.getProperty (ids::loopEntryQn) - qn) < 1.0e-9;
+    if (unchanged)
+        return;
+
+    auto node = projectSettingsTree();
+    node.setProperty (ids::loopListeningQn, qn, nullptr);
+    node.setProperty (ids::loopEntryQn, qn, nullptr);
+    eng.markDirty();
+    emitSnapshotInvalidated();
+    emit ("loop", loopStateVar());
+}
+
 // ── loop_state ───────────────────────────────────────────────────────────────────────
 juce::var MoshOps::cmdLoopState (const juce::var& args)
 {
@@ -1230,46 +1269,67 @@ juce::var MoshOps::cmdLoopAgain (const juce::var& args)
 
     const auto label = loopLabelFor (targetId);
     const double entryQn = (double) clip->state.getProperty (ids::moshLoopEntryQn, 0.0);
+    const auto clipId = clip->itemID.toString();
+    // The WAV stays on disk (in the song's Recordings folder): removing a clip never deletes
+    // its source, and Undo needs that file to bring the take back. Never the discard route
+    // (transport.stop with discardRecordings deletes the file), which would make Again
+    // impossible to undo.
+    juce::String file;
+    if (auto* wave = dynamic_cast<te::WaveAudioClip*> (clip))
+        file = wave->getCurrentSourceFile().getFullPathName();
 
-    // Already rejected, already muted, already on takes? Then Again has nothing to edit
-    // and opening a transaction for it would put an empty step in the producer's history.
-    const bool changes = ! (bool) clip->state.getProperty (ids::moshLoopRejected, false)
-                      || (bool) clip->state.getProperty (ids::moshLoopKeeper, false)
-                      || ! clip->isMuted()
-                      || clip->getTrack() != takes;
+    // DELETE, in ONE transaction. Whatever the pass was -- the newest unkept take, a keeper
+    // on the Lead, an old rejected one -- Again removes it. The target always exists by here,
+    // so this transaction always has content: never an empty undo step.
+    beginTxn (kName);
+    clip->removeFromParent();
+    clip = nullptr;
 
-    if (changes)
-    {
-        beginTxn (kName);
-        clip->state.setProperty (ids::moshLoopRejected, true, &undoManager());
-        clip->state.setProperty (ids::moshLoopKeeper, false, &undoManager());
-        if (! clip->isMuted())
-            clip->setMuted (true);
-        if (clip->getTrack() != takes)
-            clip->moveTo (*takes);
-    }
-
-    // Preferences, after the undoable writes. Rewinding to the pass's OWN entry is what
-    // makes "again" mean again: the next attempt starts exactly where the last one did.
+    // Preferences, after the undoable write (the G14 rule). Rewinding to the pass's OWN entry
+    // is what makes "again" mean again: the next attempt starts exactly where that one did.
+    // The last/review ids that named the deleted pass move to the newest surviving pass.
     auto node = projectSettingsTree();
     node.setProperty (ids::loopListeningQn, entryQn, nullptr);
     node.setProperty (ids::loopEntryQn, entryQn, nullptr);
-    node.setProperty (ids::loopReviewId, targetId, nullptr);
+    {
+        std::vector<recording::LoopPassRef> survivors;
+        for (auto* track : { loopLeadTrack(), loopTakesTrack() })
+            if (track != nullptr)
+                for (auto* c : track->getClips())
+                    if (c != nullptr && c->state.hasProperty (ids::moshLoopPassId))
+                        survivors.push_back ({ c->state.getProperty (ids::moshLoopPassId, var()).toString(),
+                                               (int) c->state.getProperty (ids::moshLoopOrder, 0) });
+        const auto repointed = recording::loopIdsAfterDelete (survivors, targetId,
+                                                         node.getProperty (ids::loopLastId, var()).toString(),
+                                                         node.getProperty (ids::loopReviewId, var()).toString());
+        auto writeId = [&node] (const juce::Identifier& key, const juce::String& value)
+        {
+            if (value.isEmpty()) node.removeProperty (key, nullptr);
+            else                 node.setProperty (key, value, nullptr);
+        };
+        writeId (ids::loopLastId, repointed.lastId);
+        writeId (ids::loopReviewId, repointed.reviewId);
+    }
+    if (loopAuditionedId_ == targetId)
+        loopAuditionedId_.clear();
     eng.markDirty();
 
     juce::String reason;
     LoopClaim claim;
     const bool restarted = loopStartCapture (entryQn, /*bypassCountIn=*/ true, reason, claim);
 
-    logLine (kName, args, true, {}, changes);   // honest: no transaction ⇒ nothing to undo
+    logLine (kName, args, true, {}, true);   // the removal is one undo step
     emitSnapshotInvalidated();
     emit ("transport", transportToVar());
     emit ("loop", loopStateVar());
 
-    // applied:true for the same reason Keep is — the REJECT is the primary effect, and by
-    // here it has committed (or was already true, which is the same outcome).
+    // applied:true for the same reason Keep is -- the DELETE is the primary effect, and by
+    // here it has committed. rejectedId stays for existing consumers (it names the same pass).
     auto* data = new DynamicObject();
+    data->setProperty ("deletedId", targetId);
     data->setProperty ("rejectedId", targetId);
+    data->setProperty ("clipId", clipId);
+    data->setProperty ("file", file);
     data->setProperty ("listeningQn", entryQn);
     data->setProperty ("currentId", loopCurrentIdVar());
     data->setProperty ("applied", true);
@@ -1277,8 +1337,8 @@ juce::var MoshOps::cmdLoopAgain (const juce::var& args)
     if (! restarted) data->setProperty ("reason", reason);
     loopStampClaim (*data, claim, restarted);
     return loopOk (kName, data, actionId,
-                   restarted ? "Redoing " + label + " from bar " + String (loopQnToBar (entryQn))
-                             : "Rejected " + label + "; recording did not restart: " + reason);
+                   restarted ? "Deleted " + label + "; recording from bar " + String (loopQnToBar (entryQn))
+                             : "Deleted " + label + "; recording did not restart: " + reason);
 }
 
 // ── loop_hear ────────────────────────────────────────────────────────────────────────
