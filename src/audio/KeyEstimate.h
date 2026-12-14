@@ -4,7 +4,8 @@
 // MoshTests can unit it (tests/test_key_estimate.cpp). It shares the FFT in BpmEstimate.h.
 //
 // What it does, in order:
-//   1. low-passes and decimates to about 11 kHz, and reads at most the first 45 s;
+//   1. low-passes and decimates to about 11 kHz the parts of the beat mosh::bpm::plan names
+//      (all of it up to 120 s, else 8 evenly spaced 15 s windows), each on its own;
 //   2. takes a Hann STFT (4096 points, ~0.37 s, a quarter-frame hop) and keeps, per frame,
 //      the spectral peaks up to 2000 Hz that stand well above the median of the spectrum
 //      around them, have a valley on both sides, and are there in a neighbouring frame too;
@@ -14,7 +15,8 @@
 //   4. finds how far the beat sits from A = 440 Hz (kept internal), discounts peaks that
 //      a lower peak (down to 27 Hz: an 808's root) explains as its overtone, folds the rest
 //      to twelve pitch classes, and correlates that profile with the 24 rotations of one
-//      major and one minor profile.
+//      major and one minor profile. The windows' frames are pooled: the gate counts them
+//      all and the profile sums them, so a drumless opening does not hide a later key.
 //
 // Why the gate is not the correlation: the best of 24 correlations over twelve random
 // bins is typically 0.5 to 0.7, so "r below some floor" cannot tell noise from music.
@@ -46,7 +48,9 @@
 //     out of tune with itself to pass the gate.
 //   - A beat halfway between two tunings (about 50 cents off A = 440) reports one of the
 //     two neighbouring keys.
-//   - Only the first 45 s is heard; a key change is not followed.
+//   - The windows are pooled into one profile: a key change is not followed, and a song
+//     that moves between two keys reports a blend (often one of them, sometimes a
+//     neighbour of both).
 //   - Accuracy on real beats is unproven: the tests are synthesised progressions.
 
 #include "audio/BpmEstimate.h"
@@ -73,7 +77,6 @@ struct Estimate
 // strict ISO mode).
 constexpr double kPi = 3.14159265358979323846;
 
-constexpr double kMaxSeconds = 45.0;
 constexpr double kTargetRate = 11025.0;
 constexpr int kFftSize = 4096;
 constexpr int kHop = 1024;
@@ -192,18 +195,45 @@ inline std::vector<double> decimate (const float* mono, int numSamples, int fact
     return y;
 }
 
-inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
+} // namespace detail
+
+/** A part of the signal to read (see mosh::bpm::plan). */
+struct Segment
+{
+    const float* samples = nullptr;
+    int numSamples = 0;
+};
+
+namespace detail
+{
+inline Analysis analyseSegments (const std::vector<Segment>& segments, double sampleRate)
 {
     Analysis out;
-    if (mono == nullptr || numSamples <= 0 || ! (sampleRate >= 4000.0) || ! std::isfinite (sampleRate)) return out;
+    if (! (sampleRate >= 4000.0) || ! std::isfinite (sampleRate)) return out;
 
-    numSamples = (int) std::min ((double) numSamples, kMaxSeconds * sampleRate);
+    // Each segment is decimated on its own; frames never straddle two segments, and a
+    // peak is "stable" only against a neighbouring frame of the same segment.
     const int factor = std::max (1, (int) std::lround (sampleRate / kTargetRate));
-    const auto x = decimate (mono, numSamples, factor);
     const double rate = sampleRate / (double) factor;
-    const int n = (int) x.size();
-    if (n < kFftSize) return out;
-    const int frames = 1 + (n - kFftSize) / kHop;
+    std::vector<double> x;
+    std::vector<size_t> frameStart;
+    std::vector<int> frameSeg;
+    for (size_t si = 0; si < segments.size(); ++si)
+    {
+        const auto& seg = segments[si];
+        if (seg.samples == nullptr || seg.numSamples <= 0) continue;
+        const auto part = decimate (seg.samples, seg.numSamples, factor);
+        if ((int) part.size() < kFftSize) continue;
+        const size_t base = x.size();
+        x.insert (x.end(), part.begin(), part.end());
+        for (size_t at = 0; at + (size_t) kFftSize <= part.size(); at += (size_t) kHop)
+        {
+            frameStart.push_back (base + at);
+            frameSeg.push_back ((int) si);
+        }
+    }
+    const int frames = (int) frameStart.size();
+    if (frames == 0) return out;
 
     const double binHz = rate / (double) kFftSize;
     const int valley = 6;
@@ -237,7 +267,7 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
 
     for (int f = 0; f < frames; ++f)
     {
-        const double* s = x.data() + (size_t) f * (size_t) kHop;
+        const double* s = x.data() + frameStart[(size_t) f];
         double energy = 0.0;
         for (int i = 0; i < kFftSize; ++i)
         {
@@ -284,9 +314,9 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
     }
 
     // Stable: the same partial is in the previous or the next frame too.
-    auto hasNear = [&] (int f, double pitch)
+    auto hasNear = [&] (int f, int segment, double pitch)
     {
-        if (f < 0 || f >= frames) return false;
+        if (f < 0 || f >= frames || frameSeg[(size_t) f] != segment) return false;
         for (const auto& p : peaks[(size_t) f])
             if (std::abs (p.pitch - pitch) <= kStableSemitones) return true;
         return false;
@@ -304,7 +334,7 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
         double frameRe = 0.0, frameIm = 0.0, frameWeight = 0.0;
         for (auto& p : peaks[(size_t) f])
         {
-            p.stable = hasNear (f - 1, p.pitch) || hasNear (f + 1, p.pitch);
+            p.stable = hasNear (f - 1, frameSeg[(size_t) f], p.pitch) || hasNear (f + 1, frameSeg[(size_t) f], p.pitch);
             if (! p.stable || p.sub) continue;
             const double turn = 2.0 * kPi * (p.pitch - std::round (p.pitch));
             const double w = std::sqrt (p.mag);
@@ -431,11 +461,37 @@ inline Estimate keyOfChroma (const std::array<double, 12>& chroma)
 }
 } // namespace detail
 
-/** Key of a mono signal, or tonic -1 when it carries no pitch to name one from. */
-inline Estimate estimate (const float* mono, int numSamples, double sampleRate)
+/** Key of parts of one signal, their frames pooled; tonic -1 when they carry no pitch. */
+inline Estimate estimateSegments (const std::vector<Segment>& segments, double sampleRate)
 {
-    const auto a = detail::analyse (mono, numSamples, sampleRate);
+    const auto a = detail::analyseSegments (segments, sampleRate);
     if (! a.tonal) return {};
     return detail::keyOfChroma (a.chroma);
 }
+
+/** The parts of a mono signal of this length that are read: mosh::bpm::plan's windows. */
+inline std::vector<Segment> planSegments (const float* mono, int numSamples, double sampleRate)
+{
+    std::vector<Segment> segments;
+    if (mono == nullptr || numSamples <= 0 || ! (sampleRate > 0.0) || ! std::isfinite (sampleRate)) return segments;
+    for (const auto& s : bpm::plan (numSamples, sampleRate))
+        segments.push_back ({ mono + s.start, (int) s.length });
+    return segments;
+}
+
+/** Key of a mono signal, or tonic -1 when it carries no pitch to name one from. Reads the
+    parts mosh::bpm::plan names: all of it up to 120 s, else evenly spaced windows. */
+inline Estimate estimate (const float* mono, int numSamples, double sampleRate)
+{
+    return estimateSegments (planSegments (mono, numSamples, sampleRate), sampleRate);
+}
+
+namespace detail
+{
+/** The analysis of a mono signal over the parts mosh::bpm::plan names (for tests). */
+inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
+{
+    return analyseSegments (planSegments (mono, numSamples, sampleRate), sampleRate);
+}
+} // namespace detail
 } // namespace mosh::key

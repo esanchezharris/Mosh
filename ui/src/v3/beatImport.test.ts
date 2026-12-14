@@ -59,7 +59,7 @@ describe("proposeTempo", () => {
   });
 
   it("takes detection alone, sure exactly at the BPM_SURE threshold and not below it", () => {
-    expect(proposeTempo({ bpm: 93.27, confidence: BPM_SURE }, "beat.wav", 120)).toEqual({ bpm: 93.3, source: "detected", sure: true });
+    expect(proposeTempo({ bpm: 93.27, confidence: BPM_SURE }, "beat.wav", 120)).toEqual({ bpm: 93.27, source: "detected", sure: true });
     expect(proposeTempo({ bpm: 93, confidence: BPM_SURE - 0.01 }, "beat.wav", 120)).toEqual({ bpm: 93, source: "detected", sure: false });
   });
 
@@ -72,12 +72,14 @@ describe("proposeTempo", () => {
 });
 
 describe("clampBpm / halve / double / format", () => {
-  it("clamps to 40..240 and rounds to one decimal", () => {
+  it("clamps to 40..240 and keeps 0.01 BPM (a detected tempo that did not snap)", () => {
     expect(clampBpm(10)).toBe(MIN_BPM);
     expect(clampBpm(500)).toBe(MAX_BPM);
     expect(clampBpm(40)).toBe(40);
     expect(clampBpm(240)).toBe(240);
-    expect(clampBpm(93.27)).toBe(93.3);
+    expect(clampBpm(93.27)).toBe(93.27);
+    expect(clampBpm(139.874)).toBe(139.87);
+    expect(clampBpm(139.876)).toBe(139.88);
   });
   it("answers 120 for NaN and infinities", () => {
     expect(clampBpm(Number.NaN)).toBe(120);
@@ -90,10 +92,17 @@ describe("clampBpm / halve / double / format", () => {
     expect(halveBpm(60)).toBe(MIN_BPM);
     expect(doubleBpm(150)).toBe(MAX_BPM);
   });
-  it("shows whole tempos whole and others with one decimal", () => {
+  it("shows whole tempos whole and others with up to two decimals", () => {
     expect(formatBpm(88)).toBe("88");
     expect(formatBpm(93.3)).toBe("93.3");
     expect(formatBpm(87.5)).toBe("87.5");
+    expect(formatBpm(139.87)).toBe("139.87");
+    expect(formatBpm(139.8700001)).toBe("139.87");
+  });
+  it("a detected 139.87 reaches the form text and back unrounded", () => {
+    const p = proposeTempo({ bpm: 139.87, confidence: 0.9 }, "beat.wav", 120);
+    expect(p.bpm).toBe(139.87);
+    expect(Number(formatBpm(p.bpm))).toBe(139.87);
   });
 });
 

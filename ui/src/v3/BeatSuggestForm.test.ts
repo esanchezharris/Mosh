@@ -38,8 +38,8 @@ describe("beatFormKey", () => {
 
 describe("readBeatForm", () => {
   it("reads the tempo clamped as set_tempo takes it, and the key", () => {
-    expect(readBeatForm({ bpmText: "87.96", keyLabel: "F", scale: "Minor" }, 120))
-      .toEqual({ bpmTyped: true, bpm: 88, key: { tonic: "F", mode: "minor" } });
+    expect(readBeatForm({ bpmText: "87.964", keyLabel: "F", scale: "Minor" }, 120))
+      .toEqual({ bpmTyped: true, bpm: 87.96, key: { tonic: "F", mode: "minor" } });
     expect(readBeatForm({ bpmText: "500", keyLabel: "C#/Db", scale: "Major" }, 120))
       .toEqual({ bpmTyped: true, bpm: 240, key: { tonic: "C#", mode: "major" } });
   });

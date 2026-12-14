@@ -2734,6 +2734,11 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         // Tempo control.
         check (ok (cmd (ops, "set_tempo", args1 ("bpm", 140.0))), "set_tempo ok");
         check (std::abs ((double) sess().getProperty ("tempo", 0.0) - 140.0) < 0.5, "snapshot tempo reflects set_tempo");
+        // A detected tempo that did not snap (139.87) is stored as it is, not rounded: the
+        // first-beat card sends 0.01 BPM precision (ui/src/v3/beatImport.ts clampBpm).
+        check (ok (cmd (ops, "set_tempo", args1 ("bpm", 139.87))), "set_tempo 139.87 ok");
+        check (std::abs ((double) sess().getProperty ("tempo", 0.0) - 139.87) < 1.0e-6,
+               "set_tempo keeps a fractional BPM exactly (" + juce::String ((double) sess().getProperty ("tempo", 0.0), 4) + ")");
         cmd (ops, "set_tempo", args1 ("bpm", 99999.0));
         check ((double) sess().getProperty ("tempo", 0.0) <= 999.0, "set_tempo clamps absurd BPM to <= 999");
 
@@ -15409,7 +15414,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         auto det = cmd (ops, "detect_clip_bpm", args1 ("clipId", clickId));
         check (ok (det), "detect: 120bpm click detected ok");
         const double dbpm = (double) det["data"].getProperty ("bpm", 0.0);
-        check (std::abs (dbpm - 120.0) < 3.0, "detect: reported BPM ~120");
+        check (dbpm == 120.0, "detect: reported BPM exactly 120 (" + juce::String (dbpm, 2) + ")");
         check ((double) det["data"].getProperty ("confidence", 0.0) > 0.2, "detect: strong pulse -> good confidence");
 
         // Enabling warp with detect:true on the click locks sourceBpm to the detected
@@ -15424,7 +15429,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 for (auto& c : *arr)
                     if (c.getProperty ("id", var()).toString() == clickId)
                         srcBpm = (double) c.getProperty ("sourceBpm", 0.0);
-            check (std::abs (srcBpm - 120.0) < 3.0, "detect: warp detect locked sourceBpm to ~120");
+            check (srcBpm == 120.0, "detect: warp detect locked sourceBpm to exactly 120 (" + juce::String (srcBpm, 2) + ")");
         }
         check (! ok (cmd (ops, "detect_clip_bpm", args1 ("clipId", "no-such"))), "detect: bad clipId rejected");
 

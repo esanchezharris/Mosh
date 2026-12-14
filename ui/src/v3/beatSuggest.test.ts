@@ -155,7 +155,8 @@ describe("the words", () => {
     expect(formatKey({ tonic: "F", mode: "minor" })).toBe("F minor");
     expect(formatKey({ tonic: "G#", mode: "major" })).toBe("G#/Ab major");
     expect(acceptLabel(140, { tonic: "F", mode: "minor" })).toBe("Use 140 BPM, F minor");
-    expect(acceptLabel(87.96, { tonic: "C#", mode: "major" })).toBe("Use 88 BPM, C#/Db major");
+    expect(acceptLabel(87.996, { tonic: "C#", mode: "major" })).toBe("Use 88 BPM, C#/Db major");
+    expect(acceptLabel(139.87, null)).toBe("Use 139.87 BPM");
     expect(acceptLabel(92.5, null)).toBe("Use 92.5 BPM");
   });
 
@@ -499,7 +500,7 @@ describe("acceptSuggestion", () => {
     const s = await song();
     await acceptSuggestion(s.io, { bpm: 88, key: F_MINOR, ids: s.ids });
     s.calls.length = 0;
-    const again = await acceptSuggestion(s.io, { bpm: 88.04, key: F_MINOR, ids: s.ids });   // rounds to the session's 88
+    const again = await acceptSuggestion(s.io, { bpm: 88.004, key: F_MINOR, ids: s.ids });   // rounds to the session's 88
     expect(again).toEqual({ ok: true, error: null, tempoSet: false, tuned: [], skipped: [], keySet: true });
     expect(s.calls).toEqual([{ command: "set_key", args: { tonic: "F", mode: "minor" } }]);
     // …and no key chosen at the same tempo runs nothing at all
@@ -608,8 +609,8 @@ describe("acceptSuggestion", () => {
 
   it("the tempo is clamped and rounded as the card shows it", async () => {
     const s = await song();
-    await acceptSuggestion(s.io, { bpm: 87.96, key: null, ids: s.ids });
-    expect(s.calls.find((c) => c.command === "set_tempo")!.args).toEqual({ bpm: 88 });
+    await acceptSuggestion(s.io, { bpm: 139.874, key: null, ids: s.ids });
+    expect(s.calls.find((c) => c.command === "set_tempo")!.args).toEqual({ bpm: 139.87 });
     s.calls.length = 0;
     await acceptSuggestion(s.io, { bpm: 300, key: null, ids: s.ids });
     expect(s.calls.find((c) => c.command === "set_tempo")!.args).toEqual({ bpm: 240 });

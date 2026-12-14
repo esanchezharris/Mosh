@@ -23,9 +23,12 @@ export const DROP_CAP_BYTES = 64 * 1024 * 1024;
 export const AUDIO_EXTENSIONS = [".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg"] as const;
 export const AUDIO_FILTERS = AUDIO_EXTENSIONS.map((e) => `*${e}`).join(";");
 
+/** To 0.01 BPM: a detected tempo that did not snap to a whole number (139.87) keeps its
+ *  precision, because 0.1 BPM still drifts about a tenth of a beat over a 4-minute beat.
+ *  set_tempo stores the double as given. */
 export function clampBpm(bpm: number): number {
   if (!Number.isFinite(bpm)) return 120;
-  return Math.min(MAX_BPM, Math.max(MIN_BPM, Math.round(bpm * 10) / 10));
+  return Math.min(MAX_BPM, Math.max(MIN_BPM, Math.round(bpm * 100) / 100));
 }
 
 /** "late night 88bpm.wav" → 88. Only plausible tempos count. */
@@ -64,8 +67,9 @@ export function proposeTempo(detected: Detected | null, fileName: string, sessio
 
 export const halveBpm = (bpm: number) => clampBpm(bpm / 2);
 export const doubleBpm = (bpm: number) => clampBpm(bpm * 2);
-/** What the card shows: whole numbers stay whole, otherwise one decimal. */
-export const formatBpm = (bpm: number) => (Number.isInteger(bpm) ? String(bpm) : bpm.toFixed(1));
+/** What the card shows: whole numbers stay whole, otherwise up to two decimals (139.5,
+ *  139.87), so the text the form parses back is the tempo that was detected. */
+export const formatBpm = (bpm: number) => (Number.isInteger(bpm) ? String(bpm) : String(Math.round(bpm * 100) / 100));
 
 export function looksLikeAudioName(name: string): boolean {
   const n = name.toLowerCase();

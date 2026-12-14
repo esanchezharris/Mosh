@@ -652,16 +652,41 @@ TEST_CASE ("key estimate: i-VI-VII gives the key or its relative major", "[key]"
     }
 }
 
-TEST_CASE ("key estimate: only the first 45 seconds are heard", "[key]")
+// Retired on purpose 2026-12-14 (friends round 2): "only the first 45 seconds are heard".
+// The key now reads the same parts as the tempo (mosh::bpm::plan: all of it up to 120 s,
+// else 8 evenly spaced 15 s windows), so a beat whose harmony comes in late gets a key.
+TEST_CASE ("key estimate: harmony that starts after 50 seconds of drums is heard", "[key]")
 {
     constexpr double sr = 22050.0;
-    auto y = progression (5, true, sr, 440.0, 45.0);
-    const auto first = keyOf (y, sr);
-    CHECK (first.tonic == 5);
-    CHECK (first.minor);
-    const auto later = progression (11, false, sr, 440.0, 60.0); // a minute of B major after it
+    std::vector<float> y ((size_t) (50.0 * sr), 0.0f);
+    addDrums (y, sr);
+    CHECK (keyOf (y, sr).tonic == -1); // the drums alone: no key, as before
+    const auto later = progression (5, true, sr, 440.0, 40.0);
     y.insert (y.end(), later.begin(), later.end());
-    CHECK (same (keyOf (y, sr), first));
+    const auto e = keyOf (y, sr);
+    INFO ("heard " << name (e));
+    CHECK (e.tonic == 5);
+    CHECK (e.minor);
+}
+
+TEST_CASE ("key estimate: a long beat is read in windows across its whole length", "[key]")
+{
+    // 200 s: 70 s of drums, then F minor to the end. Past 120 s only 8 windows of 15 s are
+    // read, spread from the start to the end; the late ones carry the key.
+    constexpr double sr = 22050.0;
+    std::vector<float> y ((size_t) (70.0 * sr), 0.0f);
+    addDrums (y, sr);
+    const auto later = progression (5, true, sr, 440.0, 130.0);
+    y.insert (y.end(), later.begin(), later.end());
+    const auto e = keyOf (y, sr);
+    INFO ("heard " << name (e));
+    CHECK (e.tonic == 5);
+    CHECK (e.minor);
+
+    // The windows are what is read: the same answer from the windows handed over directly.
+    const auto segments = mosh::key::planSegments (y.data(), (int) y.size(), sr);
+    CHECK (segments.size() == (size_t) mosh::bpm::kWindowCount);
+    CHECK (same (mosh::key::estimateSegments (segments, sr), e));
 }
 
 TEST_CASE ("key estimate: short, empty and broken input is safe", "[key]")

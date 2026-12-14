@@ -367,8 +367,8 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
         // detectBpm (beatImport.ts): read-only, and it may hear the double.
         const auto detected = command (ops, "detect_clip_bpm", object ({ { "clipId", clipId } }));
         const double bpm = (double) dataOf (detected).getProperty ("bpm", 0.0);
-        check (ok (detected) && ((bpm >= 86.0 && bpm <= 90.0) || (bpm >= 172.0 && bpm <= 180.0)),
-               "detect_clip_bpm hears 88 BPM or its octave (" + String (bpm, 2) + ")" + why (detected));
+        check (ok (detected) && (bpm == 88.0 || bpm == 176.0),
+               "detect_clip_bpm hears exactly 88 BPM or its octave (" + String (bpm, 2) + ")" + why (detected));
 
         // confirmTempo (beatImport.ts): the tempo, then the loop to the clip as the snapshot has it.
         const auto tempo = command (ops, "set_tempo", object ({ { "bpm", 88 } }));
@@ -721,8 +721,8 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
         const auto mode = key.getProperty ("mode", var()).toString();
         check (ok (analysed) && analysis.getProperty ("clipId", var()).toString() == clipId,
                "detect_clip_analysis ok, and it names the clip" + why (analysed));
-        check ((bpm >= 86.0 && bpm <= 90.0) || (bpm >= 172.0 && bpm <= 180.0),
-               "it hears 88 BPM or its octave, not the ACID chunk's 110 (" + String (bpm, 2) + ")");
+        check (bpm == 88.0 || bpm == 176.0,
+               "it hears exactly 88 BPM or its octave, not the ACID chunk's 110 (" + String (bpm, 2) + ")");
         {
             const double confidence = (double) analysis.getProperty ("bpmConfidence", -1.0);
             check (confidence > 0.0 && confidence <= 1.0, "bpmConfidence is in 0..1 (" + String (confidence, 3) + ")");
@@ -748,11 +748,10 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
                "the read adds no line to the command log (" + String (logTotal()) + " vs " + String (logBeforeRead) + ")");
         check (songText() == songBeforeRead, "the read leaves the session block and every track exactly as they were");
 
-        // detect_clip_bpm keeps its shape, and the two commands agree on this file (it is
-        // shorter than the 30 s both read the tempo from). They share one decode now, so
-        // this cannot show that detect_clip_bpm's numbers did not move: that is pinned
-        // against a copy of the old decode in tests/test_clip_analysis.cpp ("the shared
-        // decode gives detect_clip_bpm the numbers it always gave").
+        // detect_clip_bpm keeps its shape, and the two commands agree on this file. They
+        // share one windowed read and one estimate (src/audio/ClipAnalysis.h); the bit-for-
+        // bit agreement on longer files is pinned in tests/test_clip_analysis.cpp
+        // ("detect_clip_bpm's read and detect_clip_analysis agree bit for bit").
         {
             const auto plain = command (ops, "detect_clip_bpm", object ({ { "clipId", clipId } }));
             check (ok (plain) && (double) dataOf (plain).getProperty ("bpm", 0.0) == bpm

@@ -166,3 +166,125 @@ TEST_CASE ("bpm estimate: silence and too little audio give no tempo", "[bpm]")
     CHECK (mosh::bpm::estimate (blip.data(), (int) blip.size(), kSr).bpm == 0.0);
     CHECK (mosh::bpm::estimate (nullptr, 0, kSr).bpm == 0.0);
 }
+
+// Precision (friends round 2, 2026-12-14). The owner's Life2.wav is 250 s, exactly 146 bars
+// at 140, and read 139.5: the click drifted two beats late by the end. The checks above
+// allow 2.5% and 24 s, which is why they never saw it. These hold the answer to the exact
+// tempo over a beat as long as a song.
+namespace
+{
+/** The tempo, exactly, or exactly its octave. */
+bool exactOrOctave (double est, double truth)
+{
+    for (double m : { 0.5, 1.0, 2.0 })
+        if (std::abs (est - m * truth) < 1.0e-9) return true;
+    return false;
+}
+
+mosh::bpm::Estimate estimateOf (const std::vector<float>& y)
+{
+    return mosh::bpm::estimate (y.data(), (int) y.size(), kSr);
+}
+} // namespace
+
+TEST_CASE ("bpm estimate: a 240 second trap beat at 140 reads exactly 140", "[bpm]")
+{
+    const auto e = estimateOf (beat (Kind::trap, 140.0, 240.0));
+    INFO ("estimate " << e.bpm << " (coarse " << e.coarseBpm << ", fit " << e.fit << ", steady " << e.steady << ")");
+    CHECK (e.bpm == 140.0);
+    CHECK (e.snapped);
+    CHECK (e.steady);
+    CHECK (e.confidence > 0.0);
+}
+
+TEST_CASE ("bpm estimate: whole-number tempos from 70 to 180 over 200 s read exactly", "[bpm]")
+{
+    // Spread across the range, odd ones included: the hop-lag bias pulled most whole tempos
+    // to a 0.5-grid neighbour. (A trap beat at 180 reads 120, a 2:3 level the coarse stage
+    // and its 120 BPM prior choose; the refine keeps the level it is given. Known limit.)
+    for (const double bpm : { 70.0, 77.0, 84.0, 88.0, 93.0, 99.0, 104.0, 110.0, 117.0, 128.0, 133.0, 140.0, 151.0, 160.0, 171.0, 176.0 })
+    {
+        const auto kind = bpm < 100.0 ? Kind::boomBap : bpm < 125.0 ? Kind::house : Kind::trap;
+        const auto e = estimateOf (beat (kind, bpm, 200.0));
+        INFO ("truth " << bpm << " -> " << e.bpm << " (coarse " << e.coarseBpm << ", fit " << e.fit << ", steady " << e.steady << ")");
+        CHECK (exactOrOctave (e.bpm, bpm));
+    }
+}
+
+TEST_CASE ("bpm estimate: a fractional tempo held steady is not snapped", "[bpm]")
+{
+    // Each is within the snap distance of a whole number (139.85 of 140, 123.4 of 123, 92.5
+    // of 92 and 93); over 200 s those grids are a third of a beat off or more by the end,
+    // so the fit refuses them.
+    for (const double bpm : { 92.5, 123.4, 139.85 })
+    {
+        const auto e = estimateOf (beat (bpm < 100.0 ? Kind::boomBap : Kind::trap, bpm, 200.0));
+        INFO ("truth " << bpm << " -> " << e.bpm << " (coarse " << e.coarseBpm << ", fit " << e.fit << ")");
+        CHECK_FALSE (e.snapped);
+        CHECK (std::abs (e.bpm - bpm) <= 0.03);
+    }
+}
+
+TEST_CASE ("bpm estimate: a beat after a 40 second drumless intro still reads exactly", "[bpm]")
+{
+    const auto e = estimateOf (beat (Kind::trap, 140.0, 200.0, 40.0));
+    INFO ("estimate " << e.bpm << " (coarse " << e.coarseBpm << ", fit " << e.fit << ", steady " << e.steady << ")");
+    CHECK (e.bpm == 140.0);
+    CHECK (e.steady);
+}
+
+TEST_CASE ("bpm estimate: below 90 the half of an odd tempo is a snap target", "[bpm]")
+{
+    // A kick on every beat at 72.5 is 145 read in half time: 72.5 exactly, so x2 gives 145.
+    const auto half = estimateOf (beat (Kind::sparse, 72.5, 200.0));
+    INFO ("72.5 -> " << half.bpm << " (coarse " << half.coarseBpm << ", fit " << half.fit << ")");
+    CHECK (half.bpm == 72.5);
+    CHECK (half.snapped);
+    // ... but 72.6 is not 72.5: a tenth of a BPM is a third of a beat over 200 s.
+    const auto off = estimateOf (beat (Kind::sparse, 72.6, 200.0));
+    INFO ("72.6 -> " << off.bpm << " (fit " << off.fit << ")");
+    CHECK_FALSE (off.snapped);
+    CHECK (std::abs (off.bpm - 72.6) <= 0.03);
+}
+
+TEST_CASE ("bpm estimate: a beat that changes tempo is not averaged, and asks", "[bpm]")
+{
+    // 100 s at 88, then 100 s at 104: the windows disagree, so the answer is the tempo the
+    // beat starts at, with half the confidence, and steady is false. (Not 88 then 131: 131
+    // is within 1% of 3:2 of 88, a hemiola, the same pulse counted another way.)
+    auto y = beat (Kind::boomBap, 88.0, 100.0);
+    const auto tail = beat (Kind::house, 104.0, 100.0);
+    y.insert (y.end(), tail.begin(), tail.end());
+    const auto e = estimateOf (y);
+    const auto steady = estimateOf (beat (Kind::boomBap, 88.0, 200.0));
+    INFO ("two tempos -> " << e.bpm << " conf " << e.confidence << " steady " << e.steady << "; 88 alone conf " << steady.confidence);
+    CHECK_FALSE (e.steady);
+    CHECK (exactOrOctave (std::round (e.bpm), 88.0));
+    CHECK (std::abs (e.bpm - std::round (e.bpm)) <= 0.05);
+    CHECK (e.confidence < 0.75 * steady.confidence);
+    CHECK (steady.steady);
+}
+
+TEST_CASE ("bpm estimate: plan reads the whole signal up to 120 s, else 8 windows of 15 s", "[bpm]")
+{
+    using mosh::bpm::plan;
+    const auto whole = plan ((long long) (119.0 * kSr), kSr);
+    REQUIRE (whole.size() == 1);
+    CHECK (whole[0].start == 0);
+    CHECK (whole[0].length == (long long) (119.0 * kSr));
+
+    const long long total = (long long) (250.2857 * kSr);
+    const auto windows = plan (total, kSr);
+    REQUIRE (windows.size() == (size_t) mosh::bpm::kWindowCount);
+    const long long hop = mosh::bpm::hopFor (kSr);
+    for (size_t i = 0; i < windows.size(); ++i)
+    {
+        CHECK (windows[i].start % hop == 0);
+        CHECK (windows[i].length == (long long) std::llround (15.0 * kSr));
+        if (i > 0) CHECK (windows[i].start > windows[i - 1].start + windows[i - 1].length); // spread out, not overlapping
+    }
+    CHECK (windows.front().start == 0);
+    CHECK (total - (windows.back().start + windows.back().length) < hop);
+    CHECK (plan (0, kSr).empty());
+    CHECK (plan (1000, 0.0).empty());
+}
