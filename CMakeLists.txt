@@ -282,6 +282,7 @@ if (MOSH_BUILD_APP)
         src/app/WebViewShell.cpp
         src/app/SelfTest.cpp
         src/app/LiveInstrumentSmoke.cpp
+        src/app/MasterPluginRemoveSmoke.cpp
         src/app/selftest/MultiplayerAudioRefSelfTest.cpp
         src/app/selftest/VocalPresetSelfTest.cpp
         src/app/selftest/TunedLeadPresetSelfTest.cpp
