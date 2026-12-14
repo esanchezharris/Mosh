@@ -6,7 +6,7 @@ import { projectLabel } from "../projectFile";
 import { runAction } from "../menuActions";
 import type { Snapshot } from "../types";
 import { TRAINING_TRIGGER_ID, useV3 } from "./shellState";
-import { FileMenu } from "./FileMenu";
+import { SongTitle } from "./SongTitle";
 import { useStartMemory } from "./startMemory";
 import { IconClick, IconCountIn, IconLoop } from "./icons";
 import { RecPill } from "./LiveTake";
@@ -37,7 +37,7 @@ export function TopBar({ snapshot }: { snapshot: Snapshot }) {
 
   return (
     <div className="top" data-testid="v3-topbar">
-      <FileMenu title={name} />
+      <SongTitle title={name} />
       <div className="tp">
         <button type="button" className={`rec${rec ? " on" : ""}`} aria-label="Record"
           data-testid="v3-record"

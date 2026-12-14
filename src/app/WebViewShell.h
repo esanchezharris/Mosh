@@ -5,6 +5,8 @@
 
 namespace mosh
 {
+struct WebViewRefocusToken;
+
 /** Hosts the JUCE 8 WebBrowserComponent that runs the React/Vite UI, and owns
     the WebBridge (the swappable seam). In dev, set MOSH_UI_DEV_SERVER (e.g.
     http://localhost:5173) to point at the Vite dev server; otherwise the staged
@@ -28,6 +30,7 @@ private:
     int webviewInstallAttempts = 0;
     bool camInstalled = false;
     bool kbdInstalled = false;
+    WebViewRefocusToken* refocusOnKey = nullptr;   // macOS: Space after Cmd+Tab (WebViewKeyboardFocus.h)
     WebBridge webBridge;
     std::unique_ptr<juce::WebBrowserComponent> webView;
 

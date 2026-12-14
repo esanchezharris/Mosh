@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { bootV3 } from "./helpers";
+import { bootV3, nativeMenu } from "./helpers";
 
 // V3 parity brief rows 2–3: drop in a beat (one command, one undo) and generate one from the
 // Moshi dock (the deterministic loop script; the brain proxy is unreachable under Playwright).
@@ -57,8 +57,7 @@ test("+ Drum beat lands a four-bar drum clip, selects it with no editor modal, a
 
 test("in an empty session + Drum beat lands at bar 1 and sets the loop region to the clip; Loop then arms exactly it", async ({ page }) => {
   await bootV3(page);
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByRole("menuitem", { name: "New Session" }).click();
+  await nativeMenu(page, "new_project");   // File › New Song ⌘N (the native menu bar)
   await expect(page.getByTestId("v3-track")).toHaveCount(0);
   await store(page).seek(5.3);                                   // a playhead past bar 1 (anti-vacuity)
   expect(await store(page).loop()).toEqual({ looping: false, loopStart: 0, loopEnd: 0 });

@@ -1130,8 +1130,12 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         // one out and the count stands still. So the count may be steps or steps + 1; that
         // adopting added EXACTLY one step is proved by the two undos below (the first takes
         // only the tags off, the second reverts the rename).
+        // Re-specified again 2026-12-14: JUCE trims by units, so one new step can push out
+        // SEVERAL small old ones and the count drops (seen: 159 -> 153 once the run grew
+        // the DELETE-TRACK, RENAME-PROJECT and TUNED-PRESET KEY sections). With a full
+        // history any count up to steps + 1 is honest; the two undos below still prove it.
         const int grew = undoSteps() - steps;
-        check ((grew == 1 || (grew == 0 && steps >= 30)) && eng.edit().getUndoManager().getNumActionsInCurrentTransaction() > 0,
+        check ((grew == 1 || (grew <= 0 && steps >= 30)) && eng.edit().getUndoManager().getNumActionsInCurrentTransaction() > 0,
                "...as one undo step, and not an empty one (history " + String (steps) + " -> " + String (undoSteps()) + " steps)");
         const auto logged = lastLogLine();
         check (str (logged, "command") == "apply_track_preset" && (bool) logged.getProperty ("undoable", false),

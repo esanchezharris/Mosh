@@ -414,6 +414,73 @@ struct TrackPreset
     std::vector<Stage> stages;
 };
 
+// ── an AutoTune keeps its key (2026-12-14) ──────────────────────────────────────────
+// The owner's rule: applying a preset never changes an AutoTune's Key or Scale. When the
+// preset has an AutoTune and the track already has one, that tuner is KEPT and the preset's
+// other AutoTune settings are written onto it in place; no second tuner is added. A file's
+// root/scale only seed a NEWLY inserted tuner (and the song's explicit key wins over them).
+
+inline constexpr const char* kTunerType = "moshAutoTune";
+
+/** True for exactly the two AutoTune parameters that make its key: root (Key) and scale. */
+inline bool isTunerKeyParam (const ProcessorSpec& processor, const ParamSpec& param)
+{
+    if (juce::String (processor.type) != kTunerType)
+        return false;
+    const juce::String id (param.id);
+    return id == "root" || id == "scale";
+}
+
+/** The first stage of `preset` that is an AutoTune, or -1. */
+inline int firstTunerStage (const TrackPreset& preset)
+{
+    for (size_t i = 0; i < preset.stages.size(); ++i)
+        if (preset.stages[i].processor != nullptr && juce::String (preset.stages[i].processor->type) == kTunerType)
+            return (int) i;
+    return -1;
+}
+
+/** One plugin of the rack the producer sees, as the planner needs it. */
+struct RackEntry
+{
+    juce::String type;       // the engine's plugin type
+    juce::String presetId;   // its ownership tag, empty when it is the user's own
+};
+
+/** Which AutoTune already in `rack` (the visible chain, in order) a preset apply keeps, or
+    -1. -1 when the preset has no AutoTune or the rack has none. Otherwise the first tuner
+    that carries any preset's tag, else the first untagged one. */
+inline int tunerToKeep (const std::vector<RackEntry>& rack, const TrackPreset& preset)
+{
+    if (firstTunerStage (preset) < 0)
+        return -1;
+    int untagged = -1;
+    for (size_t i = 0; i < rack.size(); ++i)
+    {
+        if (rack[i].type != kTunerType)
+            continue;
+        if (rack[i].presetId.isNotEmpty())
+            return (int) i;
+        if (untagged < 0)
+            untagged = (int) i;
+    }
+    return untagged;
+}
+
+/** The AutoTune Key/Scale a NEWLY inserted tuner takes from the song: the song key when it
+    is explicit and its mode is major or minor, as {root 0..11, scale 1 major | 2 minor};
+    {-1, -1} otherwise (the file's values stand). `tonicPitchClass` is the tonic's pitch
+    class (0 = C), or -1 for a name that is not one. */
+struct TunerKeySeed { int root = -1; int scale = -1; };
+inline TunerKeySeed tunerSeedFromSongKey (bool keyExplicit, int tonicPitchClass, const juce::String& mode)
+{
+    if (! keyExplicit || tonicPitchClass < 0 || tonicPitchClass > 11)
+        return {};
+    if (mode == "major") return { tonicPitchClass, 1 };
+    if (mode == "minor") return { tonicPitchClass, 2 };
+    return {};
+}
+
 struct ParseResult
 {
     bool ok = false;

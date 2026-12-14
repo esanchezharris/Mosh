@@ -143,21 +143,35 @@ inline juce::var liveStateValue (te::Plugin& plugin, const Stage& stage, const S
     The filter slope: a schema-2 stage states it and it is compared like any other
     integer. A schema-1 stage cannot name one, so its low/high-pass is 12 dB/oct
     (makeStageState writes no "moshFilterSlope" for it); one the user steepened is not
-    the preset any more, and re-applying the preset replaces it at 12. */
-inline juce::String stageMismatch (te::Plugin& plugin, const Stage& stage)
+    the preset any more, and re-applying the preset replaces it at 12.
+
+    TunerKey::ignore (2026-12-14, an AutoTune keeps its key): an AutoTune's Key and Scale
+    are not compared, and a parameter with automation is not compared either (apply leaves
+    an automated parameter of a kept tuner alone and says so). Every other processor, and
+    every other parameter, is compared exactly as with TunerKey::compare. */
+enum class TunerKey { compare, ignore };
+
+inline juce::String stageMismatch (te::Plugin& plugin, const Stage& stage, TunerKey tunerKey = TunerKey::compare)
 {
     if (plugin.getPluginType() != stage.processor->type)
         return "expected a " + juce::String (stage.processor->type) + " but found " + plugin.getPluginType();
     if (plugin.isEnabled() == stage.bypassed)
         return juce::String (stage.processor->type) + (stage.bypassed ? " should be bypassed" : " should be enabled");
 
+    const bool lenientTuner = tunerKey == TunerKey::ignore && juce::String (stage.processor->type) == kTunerType;
     for (const auto& p : stage.params)
     {
+        if (lenientTuner && isTunerKeyParam (*stage.processor, *p.spec))
+            continue;
         auto param = plugin.getAutomatableParameterByID (p.spec->id);
         if (param == nullptr)
             return juce::String (stage.processor->type) + " has no '" + p.spec->id + "' parameter";
         if (param->hasAutomationPoints())
+        {
+            if (lenientTuner)
+                continue;
             return juce::String (p.spec->id) + " is automated";
+        }
         if (! nativeMatches (param->getCurrentValue(), p.native))
             return juce::String (p.spec->id) + " reads " + param->getCurrentValueAsString()
                  + " (native " + juce::String (param->getCurrentValue(), 6)

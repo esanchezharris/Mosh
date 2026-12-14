@@ -11183,6 +11183,72 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // identity and adoption, the keeper/rejected undo posture, the listening-start
     // arithmetic, the authority handshake the phone depends on, and persistence across a
     // save/reload. Real capture (a mic, a landed wave clip) is hardware-gated.
+    // Delete track (the V3 track right-click menu, 2026-12-14) is remove_track: one undo
+    // step, NO cascade to the paired vocal lane, and refused while recording onto the track.
+    section ("DELETE-TRACK: a paired Lead or Takes lane deletes alone, one undo re-engages the loop");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto steps = [&] { return um.getUndoDescriptions().size(); };
+        auto loopData = [&] { return cmd (ops, "loop_state")["data"]; };
+        auto exists = [&] (const String& id) { return trackById (id).isObject(); };
+        auto armedOf = [&] (const String& id) { return (bool) trackById (id).getProperty ("armed", false); };
+        for (const bool deleteLead : { true, false })
+        {
+            const String which = deleteLead ? "Lead" : "Takes";
+            const auto leadId = cmd (ops, "create_track", args1 ("name", "Del " + which))["data"].getProperty ("trackId", var()).toString();
+            const auto setup = cmd (ops, "loop_setup", args1 ("trackId", leadId));
+            const auto takesId = setup["data"].getProperty ("takesTrackId", var()).toString();
+            check (ok (setup) && takesId.isNotEmpty(), "DELETE-TRACK (" + which + "): the vocal pair is set up");
+            check ((bool) loopData().getProperty ("engaged", false), "DELETE-TRACK (" + which + "): the loop is engaged before");
+            const bool takesArmedBefore = armedOf (takesId);
+            const auto gone = deleteLead ? leadId : takesId;
+            const auto partner = deleteLead ? takesId : leadId;
+            check (ok (cmd (ops, "rename_track", objN ({ { "trackId", partner }, { "name", "Del partner " + which } }))),
+                   "DELETE-TRACK (" + which + "): a real edit is the newest step");
+            const auto before = steps();
+            const auto removed = cmd (ops, "remove_track", args1 ("trackId", gone));
+            check (ok (removed), "DELETE-TRACK (" + which + "): remove_track ok");
+            check (! exists (gone) && exists (partner), "DELETE-TRACK (" + which + "): only that row is gone (no cascade)");
+            check (steps() == before + 1, "DELETE-TRACK (" + which + "): exactly one undo step");
+            const auto after = loopData();
+            check (! (bool) after.getProperty ("engaged", true) && after.getProperty ("phase", var()).toString() == "setup_required",
+                   "DELETE-TRACK (" + which + "): the loop disengages (setup_required)");
+            check (ok (cmd (ops, "undo")), "DELETE-TRACK (" + which + "): undo ok");
+            check (exists (gone), "DELETE-TRACK (" + which + "): one undo brings the track back with the same id");
+            const auto back = loopData();
+            check ((bool) back.getProperty ("engaged", false)
+                       && back.getProperty ("leadTrackId", var()).toString() == leadId
+                       && back.getProperty ("takesTrackId", var()).toString() == takesId,
+                   "DELETE-TRACK (" + which + "): ...and the loop re-engages with the same ids");
+            check (trackById (partner).getProperty ("name", var()).toString() == "Del partner " + which,
+                   "DELETE-TRACK (" + which + "): the undo did not take the rename before it");
+            check (armedOf (takesId) == takesArmedBefore,
+                   "DELETE-TRACK (" + which + "): the Takes lane's arm state after the undo is what it was ("
+                       + String (takesArmedBefore ? "armed" : "not armed") + ")");
+        }
+
+        // Refused while recording onto the track. A headless run has no device to record
+        // with, so the hook stands in for the WHOLE recording-onto predicate
+        // (MoshOps::isRecordingOnto returns early on it): this proves only that cmdRemoveTrack
+        // refuses when the predicate is true, and that another track is still deletable. The
+        // predicate itself (transport recording, an input device targeting this track,
+        // count-in and loop-record included) is covered only by VERIFICATION.md WS-delete-track.
+        const auto recId = cmd (ops, "create_track", args1 ("name", "Del rec"))["data"].getProperty ("trackId", var()).toString();
+        const auto otherId = cmd (ops, "create_track", args1 ("name", "Del other"))["data"].getProperty ("trackId", var()).toString();
+        check (ok (cmd (ops, "rename_track", objN ({ { "trackId", recId }, { "name", "Del rec named" } }))), "DELETE-TRACK: a real edit first");
+        const auto before = steps();
+        ops.setRemoveTrackRecordingForSelfTest (recId);
+        const auto refused = cmd (ops, "remove_track", args1 ("trackId", recId));
+        const auto allowed = cmd (ops, "remove_track", args1 ("trackId", otherId));
+        ops.setRemoveTrackRecordingForSelfTest ({});
+        check (! ok (refused) && refused.getProperty ("error", var()).toString().contains ("stop recording first"),
+               "DELETE-TRACK: remove_track is refused while recording onto that track");
+        check (exists (recId), "DELETE-TRACK: ...and the track is still there");
+        check (ok (allowed) && ! exists (otherId), "DELETE-TRACK: a track not being recorded onto still deletes");
+        check (steps() == before + 1, "DELETE-TRACK: the refusal opened no undo step (only the allowed delete is one)");
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", recId))), "DELETE-TRACK: after recording it deletes (fixture cleanup)");
+    }
+
     section ("MOSHI-LOOP: phone loop model (headless)");
     {
         auto& tempoSeq = eng.edit().tempoSequence;
@@ -11915,6 +11981,200 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         // at startup, so idempotency across runs does not depend on this.)
         check (ok (cmd (ops, "open_project", args1 ("file", sessionEdit.getFullPathName()))), "restored the session edit (clean teardown)");
         npFile.deleteFile(); npFile2.deleteFile(); saFile.deleteFile();
+    }
+
+    // ─── rename_project: the V3 song title (friends round 2, 2026-12-14) ───
+    // The song saved as a sibling under the new name (same extension), the old file to the
+    // Trash, the editFile and Recent list re-pointed, the undo history untouched, the dirty
+    // flag cleared. Everything stays in the session dir: the Trash is swapped for a mover
+    // into <session>/selftest-trash, because JUCE ignores $HOME and the real Trash is the
+    // owner's.
+    section ("RENAME-PROJECT: the song title renames the file, old one to the Trash, undo untouched");
+    {
+        const auto sessionEdit = eng.editFile();
+        const auto dir = eng.sessionDir().getChildFile ("selftest-rename");
+        dir.deleteRecursively();
+        dir.createDirectory();
+        const auto trash = eng.sessionDir().getChildFile ("selftest-trash");
+        trash.deleteRecursively();
+        trash.createDirectory();
+        juce::StringArray trashed;
+        ops.setRenameTrashForSelfTest ([&] (const File& f)
+        {
+            trashed.add (f.getFullPathName());
+            return f.moveFileTo (trash.getChildFile (f.getFileName()));
+        });
+        auto& um = eng.edit().getUndoManager();
+        auto recentPaths = [&]
+        {
+            juce::StringArray out;
+            auto rp = eng.recentProjects();
+            if (auto* arr = rp.getArray())
+                for (auto& e : *arr) out.add (e.getProperty ("path", var()).toString());
+            return out;
+        };
+        const auto first = dir.getChildFile ("Rename me.mosh");
+        check (ok (cmd (ops, "save_as", args1 ("file", first.getFullPathName()))) && eng.editFile() == first,
+               "RENAME-PROJECT: fixture saved as Rename me.mosh");
+        check (ok (cmd (ops, "create_track", args1 ("name", "Rename probe"))), "RENAME-PROJECT: an undoable edit first");
+        const int nTracks = tracks (ops);
+        const auto undoBefore = um.getUndoDescriptions();
+
+        const auto r = cmd (ops, "rename_project", args1 ("name", "  Night drive "));
+        const auto renamed = dir.getChildFile ("Night drive.mosh");
+        check (ok (r), "RENAME-PROJECT: rename_project ok");
+        check (r["data"].getProperty ("file", var()).toString() == renamed.getFullPathName()
+                   && r["data"].getProperty ("name", var()).toString() == "Night drive",
+               "RENAME-PROJECT: result names the new sibling file and its name (trimmed)");
+        check (eng.editFile() == renamed && renamed.existsAsFile(), "RENAME-PROJECT: the new file exists and is the song's file");
+        check (! first.exists() && trashed.contains (first.getFullPathName())
+                   && trash.getChildFile (first.getFileName()).existsAsFile(),
+               "RENAME-PROJECT: the old file went to the Trash (the selftest's stand-in)");
+        check (ops.snapshot()["session"].getProperty ("editFile", var()).toString() == renamed.getFullPathName(),
+               "RENAME-PROJECT: snapshot.session.editFile is the new file");
+        check (recentPaths().contains (renamed.getFullPathName()) && ! recentPaths().contains (first.getFullPathName()),
+               "RENAME-PROJECT: Recent lists the new file and not the old one");
+        check (um.getUndoDescriptions() == undoBefore, "RENAME-PROJECT: the undo history is untouched (no step added or lost)");
+        check (! (bool) ops.snapshot()["session"].getProperty ("dirty", true), "RENAME-PROJECT: the song is saved (not dirty)");
+        check (tracks (ops) == nTracks, "RENAME-PROJECT: the song's tracks are all there");
+        check (ok (cmd (ops, "undo")) && tracks (ops) == nTracks - 1, "RENAME-PROJECT: undo still takes back the edit before the rename");
+        check (eng.editFile() == renamed, "RENAME-PROJECT: ...and does not move the file back");
+
+        // Same name: ok, nothing changes. Empty: refused. A name another file has: refused,
+        // nothing written.
+        trashed.clear();
+        check (ok (cmd (ops, "rename_project", args1 ("name", "Night drive"))) && eng.editFile() == renamed && trashed.isEmpty(),
+               "RENAME-PROJECT: the same name is ok and does nothing");
+        const auto empty = cmd (ops, "rename_project", args1 ("name", "   "));
+        check (! ok (empty) && eng.editFile() == renamed, "RENAME-PROJECT: an empty name is refused");
+        const auto other = dir.getChildFile ("Taken.mosh");
+        other.replaceWithText ("not a song");
+        const auto filesBefore = dir.findChildFiles (File::findFiles, false).size();
+        const auto clash = cmd (ops, "rename_project", args1 ("name", "Taken"));
+        check (! ok (clash) && clash.getProperty ("error", var()).toString() == "a song called \"Taken\" is already there",
+               "RENAME-PROJECT: a name another file has is refused (got: " + clash.getProperty ("error", var()).toString() + ")");
+        check (other.loadFileAsString() == "not a song" && eng.editFile() == renamed
+                   && dir.findChildFiles (File::findFiles, false).size() == filesBefore && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // Refused while recording: saveProjectAs stops the transport first, which would cut
+        // the take mid-pass. Nothing written, moved or trashed.
+        auto errOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        auto noFileNamed = [&] (const String& name)
+        {
+            for (const auto& f : dir.findChildFiles (File::findFiles, false))
+                if (f.getFileName() == name) return false;
+            return true;
+        };
+        ops.setRenamePretendRecordingForSelfTest (true);
+        const auto recRefused = cmd (ops, "rename_project", args1 ("name", "Mid take"));
+        ops.setRenamePretendRecordingForSelfTest (false);
+        check (! ok (recRefused) && errOf (recRefused) == "cannot rename the song while recording -- stop recording first",
+               "RENAME-PROJECT: refused while recording (got: " + errOf (recRefused) + ")");
+        check (eng.editFile() == renamed && noFileNamed ("Mid take.mosh") && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // Refused in a shared (multiplayer) session: the song's path is the stem base both
+        // sides use.
+        ops.lockManager().activate ("selftest-peer");
+        const auto mpRefused = cmd (ops, "rename_project", args1 ("name", "Shared name"));
+        ops.lockManager().deactivate();
+        check (! ok (mpRefused) && errOf (mpRefused) == "leave the shared session before renaming the song",
+               "RENAME-PROJECT: refused in a shared session (got: " + errOf (mpRefused) + ")");
+        check (eng.editFile() == renamed && noFileNamed ("Shared name.mosh") && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // A case-only change renames the file. juce::File's == ignores case on macOS, so this
+        // used to answer ok and change nothing.
+        const auto recase = cmd (ops, "rename_project", args1 ("name", "night Drive"));
+        check (ok (recase) && recase["data"].getProperty ("name", var()).toString() == "night Drive"
+                   && eng.editFile().getFileName() == "night Drive.mosh",
+               "RENAME-PROJECT: a case-only change is a rename (got: " + eng.editFile().getFileName() + ")");
+        check (! noFileNamed ("night Drive.mosh") && noFileNamed ("Night drive.mosh"),
+               "RENAME-PROJECT: ...the file on disk is spelled the new way and the old spelling is gone");
+
+        // Takes: a rename copies the song's takes into "<new name> Recordings" and leaves the
+        // old folder where it is (the undo history can still bring back a take that lives only
+        // there). Renaming BACK to the first name must not pick up a take still in that name's
+        // folder that has this take's name and size but other audio.
+        {
+            const double rate = eng.edit().engine.getDeviceManager().getSampleRate() > 0.0
+                              ? eng.edit().engine.getDeviceManager().getSampleRate() : 44100.0;
+            auto writeWav = [&] (const File& f, float w)
+            {
+                f.deleteFile();
+                WavAudioFormat wav;
+                std::unique_ptr<AudioFormatWriter> wr (wav.createWriterFor (new FileOutputStream (f), rate, 1, 24, {}, 0));
+                AudioBuffer<float> buf (1, (int) (rate * 0.5));
+                for (int i = 0; i < buf.getNumSamples(); ++i)
+                    buf.setSample (0, i, 0.2f * std::sin (w * (float) i));
+                const bool okw = wr != nullptr && wr->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
+                wr.reset();
+                check (okw, "RENAME-PROJECT: take fixture written: " + f.getFileName());
+            };
+            auto sourceOf = [&] (const String& clipId)
+            {
+                for (auto* t : te::getAudioTracks (eng.edit()))
+                    for (auto* c : t->getClips())
+                        if (c->itemID.toString() == clipId)
+                            if (auto* w = dynamic_cast<te::WaveAudioClip*> (c))
+                                return w->getCurrentSourceFile();
+                return File();
+            };
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song"))), "RENAME-PROJECT: renamed to Take song");
+            const auto folderA = mosh::recordings::folderFor (dir.getChildFile ("Take song.mosh"));
+            folderA.createDirectory();
+            const auto take1 = folderA.getChildFile ("Lead_Take_1.wav");
+            const auto staleA2 = folderA.getChildFile ("Lead_Take_2.wav");   // Again's deleted pass: its WAV stays
+            writeWav (take1, 0.03f);
+            writeWav (staleA2, 0.05f);
+            const auto ad1 = cmd (ops, "adopt_recording_residue", args1 ("file", take1.getFullPathName()));
+            const auto clip1 = ad1["data"].getProperty ("clipId", var()).toString();
+            check (ok (ad1) && sourceOf (clip1) == take1, "RENAME-PROJECT: a take in the song's Recordings folder is on the song");
+
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song B"))), "RENAME-PROJECT: renamed to Take song B");
+            const auto folderB = mosh::recordings::folderFor (dir.getChildFile ("Take song B.mosh"));
+            check (sourceOf (clip1) == folderB.getChildFile ("Lead_Take_1.wav") && sourceOf (clip1).hasIdenticalContentTo (take1),
+                   "RENAME-PROJECT: the take was copied into Take song B Recordings and the clip plays the copy");
+            check (take1.existsAsFile() && staleA2.existsAsFile(),
+                   "RENAME-PROJECT: the old Recordings folder is left in place (the undo history can still reach it)");
+
+            const auto takeB2 = folderB.getChildFile ("Lead_Take_2.wav");   // a new take in B: number 2 is free there
+            writeWav (takeB2, 0.07f);
+            check (takeB2.getSize() == staleA2.getSize() && ! takeB2.hasIdenticalContentTo (staleA2),
+                   "RENAME-PROJECT: fixture: B's take 2 and A's stale take 2 have one size and other audio");
+            const auto ad2 = cmd (ops, "adopt_recording_residue", args1 ("file", takeB2.getFullPathName()));
+            const auto clip2 = ad2["data"].getProperty ("clipId", var()).toString();
+            check (ok (ad2) && sourceOf (clip2) == takeB2, "RENAME-PROJECT: B's new take is on the song");
+
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song"))),
+                   "RENAME-PROJECT: renamed back to Take song (its old file is in the Trash)");
+            const auto back2 = sourceOf (clip2);
+            check (back2.isAChildOf (folderA) && back2.hasIdenticalContentTo (takeB2) && back2 != staleA2,
+                   "RENAME-PROJECT: the clip still plays B's take, not Take song's stale take of the same name and size (plays "
+                       + back2.getFileName() + ")");
+            check (staleA2.existsAsFile() && ! staleA2.hasIdenticalContentTo (takeB2),
+                   "RENAME-PROJECT: ...and the stale take was not overwritten");
+        }
+
+        // A legacy .tracktionedit keeps its extension.
+        const auto legacy = dir.getChildFile ("Old song.tracktionedit");
+        check (ok (cmd (ops, "save_as", args1 ("file", legacy.getFullPathName()))) && eng.editFile() == legacy,
+               "RENAME-PROJECT: legacy fixture saved as .tracktionedit");
+        const auto lr = cmd (ops, "rename_project", args1 ("name", "Older song"));
+        check (ok (lr) && eng.editFile() == dir.getChildFile ("Older song.tracktionedit") && ! legacy.exists(),
+               "RENAME-PROJECT: a .tracktionedit stays a .tracktionedit");
+
+        // Logged undoable:false.
+        bool logged = false;
+        for (auto& ln : juce::StringArray::fromLines (eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString()))
+            if (ln.contains ("\"command\": \"rename_project\"") && ln.contains ("\"undoable\": false")) logged = true;
+        check (logged, "RENAME-PROJECT: logged undoable:false");
+
+        ops.setRenameTrashForSelfTest ({});
+        check (ok (cmd (ops, "open_project", args1 ("file", sessionEdit.getFullPathName()))), "RENAME-PROJECT: restored the session edit");
+        dir.deleteRecursively();
+        trash.deleteRecursively();
     }
 
     // ─── Project safety: auto-save / dirty flag (DATA-LOSS gap 1) ───

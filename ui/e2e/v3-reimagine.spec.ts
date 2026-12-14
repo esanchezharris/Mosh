@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { bootV3 } from "./helpers";
+import { bootV3, nativeMenu, expectDispatched } from "./helpers";
 
 for (const width of [900, 1440]) {
   test(`V3 direct fixture, pinned target and inspector fit at ${width}`, async ({ page }, info) => {
@@ -47,12 +47,13 @@ for (const width of [900, 1440]) {
   });
 }
 
-test("V3 File exposes existing save, export and browser import actions", async ({ page }) => {
+// Save As… and Export Audio… are native menu items now (src/app/MenuModel.h; the Catch2
+// test_menu_model.cpp pins them). Import audio is the browser pane's Files tab.
+test("V3 reaches save from the native menu (no title dropdown), and the browser's Files tab", async ({ page }) => {
   await bootV3(page);
-  await page.getByTestId("v3-file-trigger").click();
-  await expect(page.getByRole("menuitem", { name: "Save As…" })).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: "Export audio…" })).toBeVisible();
-  await page.getByRole("menuitem", { name: "Import audio…" }).click();
+  await expect(page.getByTestId("v3-file-trigger")).toHaveCount(0);
+  await nativeMenu(page, "save");
+  await expectDispatched(page, "save");
+  await page.getByTestId("v3-rail-browser").click();
   await expect(page.getByTestId("v3-browser")).toBeVisible();
-  await expect(page.getByTestId("v3-file-menu")).toHaveAttribute("aria-hidden", "true");
 });

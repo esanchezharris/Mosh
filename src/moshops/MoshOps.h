@@ -193,6 +193,25 @@ public:
         trackPresetPretendRecording_ = pretendRecording;
     }
 
+    /** remove_track's recording guard (cmdRemoveTrack): a headless --selftest has no device
+        to record with, so this names the track "being recorded onto" instead. It replaces the
+        whole isRecordingOnto predicate (transport and input-device scan are skipped), so a
+        selftest using it proves the refusal wiring only; the real predicate is checked by
+        VERIFICATION.md WS-delete-track. Empty = the real check. Not reachable from the
+        command surface. */
+    void setRemoveTrackRecordingForSelfTest (const juce::String& trackId) { removeTrackPretendRecordingOnto_ = trackId; }
+
+    /** rename_project sends the old file to the Trash. A selftest must not fill the owner's
+        real Trash (JUCE ignores $HOME), so it swaps in a mover that keeps the file inside the
+        session dir. Empty = File::moveToTrash. Not reachable from the command surface. */
+    void setRenameTrashForSelfTest (std::function<bool (const juce::File&)> mover) { renameTrash_ = std::move (mover); }
+
+    /** rename_project's recording guard: a headless --selftest has no device to record with,
+        so this stands in for a rolling record (OR-ed with the transport's isRecording() in
+        cmdRenameProject: the selftest proves the refusal and that nothing is written, not the
+        transport read). Not reachable from the command surface. */
+    void setRenamePretendRecordingForSelfTest (bool on) { renamePretendRecording_ = on; }
+
     /** The playback timer's spectrum step (timerCallback → emitSpectrum), which headless
         runs never reach because it is gated on a live playback context. Lets --selftest
         drive the production tap insertion without an audio device. */
@@ -685,6 +704,7 @@ private:
     // pre-validates the file exists; commandName tags the log + result envelope.
     juce::var openProjectFile     (const juce::File& file, const juce::var& args, const char* commandName);
     juce::var cmdSaveAs           (const juce::var& args);   // persists + re-points (undoable:false)
+    juce::var cmdRenameProject    (const juce::var& args);   // the song title: save under a new sibling name, old file to the Trash (undoable:false)
     // PRJ-008 — per-project format / time-base intent (undoable:false preference,
     // stored on a MOSH_PROJECT child of the Edit tree; saves/reloads with the edit).
     juce::var cmdSetProjectSettings (const juce::var& args);
@@ -1152,6 +1172,12 @@ private:
     DefaultTrackChain    defaultTrackChain (const juce::String& role) const;
     int                  trackPresetFaultPoint_ = 0;          // selftest only; see setTrackPresetHooksForSelfTest
     bool                 trackPresetPretendRecording_ = false;
+    juce::String         removeTrackPretendRecordingOnto_;     // selftest only; see setRemoveTrackRecordingForSelfTest
+    std::function<bool (const juce::File&)> renameTrash_;      // selftest only; see setRenameTrashForSelfTest
+    bool                 renamePretendRecording_ = false;      // selftest only; see setRenamePretendRecordingForSelfTest
+    /** True while the transport records onto `track` (an input device has it as a target and
+        is recording or record-active for it). remove_track refuses then. */
+    bool                 isRecordingOnto (te::AudioTrack& track);
     // True when at least one bundled pad is resolvable — guard mutations that load
     // the kit so a missing/broken kit is a clean no-op, not a partial insert/wipe.
     bool                 drumKitAvailable (const juce::String& kitId = {}) const;

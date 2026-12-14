@@ -1,14 +1,16 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3, expectDispatched, commandTrace } from "./helpers";
+import { bootV3, expectDispatched, commandTrace, nativeMenu } from "./helpers";
 
 // Ported from session-lifecycle.spec.ts and export-dialog.spec.ts (v2 shell, retired).
 //
-// Session lifecycle: V3 reaches it from the File menu (New Session / Open… / Save / Save As…)
-// and the first-run Start flow (covered by v3-checklist / v3-start specs). The browser mock's
-// file pickers answer deterministically (bridge.mock + bridge.pickers.test.ts), so the menu
-// items dispatch real commands here.
+// Session lifecycle: V3 reaches it from the native menu bar's File menu (New Song / Open… /
+// Save / Save As…; src/app/MenuModel.h, driven here through the mock's __moshMockMenuForTests
+// because the browser has no native menu) and the first-run Start flow (covered by
+// v3-checklist / v3-start specs). The browser mock's file pickers answer deterministically
+// (bridge.mock + bridge.pickers.test.ts), so the menu items dispatch real commands here. The
+// song's name at the left of the top bar renames it (rename_project), by mouse and keyboard.
 //
-// Export: V3's only export surface is File ▸ Export audio… (a save-file pick, then
+// Export: V3's only export surface is File ▸ Export Audio… (a save-file pick, then
 // export_audio at the file's format / 24-bit). The v2 dialog's range / tail / loop / stems /
 // bit-depth controls (ui/src/ui/ExportControls.tsx) are not mounted anywhere in V3, so those
 // behaviours are kept by driving the same commands through the store (the path the UI uses),
@@ -25,27 +27,57 @@ const snap = (page: Page) => page.evaluate(() => (window as unknown as MoshWindo
 const exec = (page: Page, command: string, args: object = {}) =>
   page.evaluate(([c, a]) => (window as unknown as MoshWindow).__moshStore.getState().exec(c as string, a as object), [command, args] as const);
 
-// Item names carry their shortcut ("Save ⌘S"), so match the label up to its shortcut glyph.
-const item = (page: Page, name: string) =>
-  page.getByTestId("v3-file-menu").getByRole("menuitem", { name: new RegExp(`^${name.replace(/[.…]/g, "\\$&")}(\\s*[⌘⇧]|$)`) });
-async function menu(page: Page, name: string) {
-  await page.getByTestId("v3-file-trigger").click();
-  await item(page, name).click();
-}
-
-test("the File menu carries the project actions", async ({ page }) => {
+test("the song title renames the song: click, type, Enter; the file on disk follows and Recent names only the new one", async ({ page }) => {
   await bootV3(page);
-  await page.getByTestId("v3-file-trigger").click();
-  for (const name of ["New Session", "Open…", "Save", "Save As…", "Export audio…"]) {
-    await expect(item(page, name)).toBeVisible();
-  }
+  await expect(page.getByTestId("v3-file-trigger")).toHaveCount(0);          // the old dropdown is gone
+  const before = (await snap(page)).session.editFile;
+  const title = page.getByTestId("v3-song-title");
+  await expect(title).toHaveText(before.split("/").pop()!.replace(/\.[^.]+$/, ""));   // anti-vacuity
+  await title.click();
+  const input = page.getByTestId("v3-song-title-input");
+  await expect(input).toBeFocused();
+  await input.fill("Night drive");
+  await input.press("Enter");
+  await expectDispatched(page, "rename_project", { name: "Night drive" });
+  const dir = before.slice(0, before.lastIndexOf("/"));
+  const ext = before.slice(before.lastIndexOf("."));
+  await expect.poll(async () => (await snap(page)).session.editFile).toBe(`${dir}/Night drive${ext}`);
+  await expect(title).toHaveText("Night drive");
+  const recents = ((await snap(page)).session.recentProjects ?? []).map((p) => p.path);
+  expect(recents).toContain(`${dir}/Night drive${ext}`);
+  expect(recents).not.toContain(before);
 });
 
-test("new_project: New Session gives a genuinely empty arrangement, and the session you left stays in Recent", async ({ page }) => {
+test("rename_project: Escape cancels, and a name another song has is refused with the reason shown", async ({ page }) => {
+  await bootV3(page);
+  const title = page.getByTestId("v3-song-title");
+  const name = (await title.textContent())!;
+  await title.click();
+  await page.getByTestId("v3-song-title-input").fill("Never mind");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("v3-song-title-input")).toHaveCount(0);
+  await expect(title).toHaveText(name);
+  expect((await commandTrace(page)).some((c) => c.command === "rename_project")).toBe(false);
+
+  // Another song "Taken" next to this one (Save As, then back).
+  const here = (await snap(page)).session.editFile;
+  const taken = here.slice(0, here.lastIndexOf("/") + 1) + "Taken" + here.slice(here.lastIndexOf("."));
+  expect((await exec(page, "save_as", { file: taken })).ok).toBe(true);
+  expect((await exec(page, "open_project", { file: here })).ok).toBe(true);
+  await expect(title).toHaveText(name);
+  await title.click();
+  await page.getByTestId("v3-song-title-input").fill("Taken");
+  await page.getByTestId("v3-song-title-input").press("Enter");
+  await expect(page.getByText('a song called "Taken" is already there')).toBeVisible();
+  expect((await snap(page)).session.editFile).toBe(here);
+  await expect(title).toHaveText(name);
+});
+
+test("new_project: File › New Song gives a genuinely empty arrangement, and the session you left stays in Recent", async ({ page }) => {
   await bootV3(page);
   await expect(page.getByTestId("v3-track")).toHaveCount(3);               // anti-vacuity: the seed has tracks
   const left = (await snap(page)).session.editFile;
-  await menu(page, "New Session");
+  await nativeMenu(page, "new_project");
   await expectDispatched(page, "new_project");
   await expect(page.getByTestId("v3-track")).toHaveCount(0);
   expect((await snap(page)).tracks).toHaveLength(0);
@@ -57,7 +89,7 @@ test("new_project: New Session gives a genuinely empty arrangement, and the sess
 test("open_recent reopens the session you left, with its tracks", async ({ page }) => {
   await bootV3(page);
   const left = (await snap(page)).session.editFile;
-  await menu(page, "New Session");
+  await nativeMenu(page, "new_project");
   await expect(page.getByTestId("v3-track")).toHaveCount(0);
   const idx = ((await snap(page)).session.recentProjects ?? []).findIndex((p) => p.path === left);
   expect(idx).toBeGreaterThanOrEqual(0);
@@ -72,24 +104,24 @@ test("open_recent reopens the session you left, with its tracks", async ({ page 
 
 test("open_project: Open… opens the picked project", async ({ page }) => {
   await bootV3(page);
-  await menu(page, "Open…");
+  await nativeMenu(page, "open_project");
   await expectDispatched(page, "open_project", { file: "/mock/sessions/protools-tonight.mosh" });
   await expect.poll(async () => (await snap(page)).session.editFile).toBe("/mock/sessions/protools-tonight.mosh");
 });
 
 test("save and save_as: the menu dispatches both, and Save As renames the open project", async ({ page }) => {
   await bootV3(page);
-  await menu(page, "Save");
+  await nativeMenu(page, "save");
   await expectDispatched(page, "save");
-  await menu(page, "Save As…");
+  await nativeMenu(page, "save_as");
   await expectDispatched(page, "save_as", { file: "/mock/sessions/protools-tonight.mosh" });
   await expect.poll(async () => (await snap(page)).session.editFile).toBe("/mock/sessions/protools-tonight.mosh");
-  await expect(page.getByTestId("v3-file-trigger")).toContainText("protools-tonight");
+  await expect(page.getByTestId("v3-song-title")).toHaveText("protools-tonight");
 });
 
-test("export_audio: File ▸ Export audio… renders the mix at the picked file's format", async ({ page }) => {
+test("export_audio: File ▸ Export Audio… renders the mix at the picked file's format", async ({ page }) => {
   await bootV3(page);
-  await menu(page, "Export audio…");
+  await nativeMenu(page, "export_audio");
   await expectDispatched(page, "export_audio", { file: "/mock/exports/mix.wav", format: "wav", bitDepth: 24 });
 });
 

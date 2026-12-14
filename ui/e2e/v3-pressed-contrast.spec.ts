@@ -1,5 +1,5 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
-import { bootV3, useHeadphones, enterBooth } from "./helpers";
+import { bootV3, useHeadphones, enterBooth, nativeMenu } from "./helpers";
 
 // Round-2 review (U4): the Booth's "Hear myself: On" was unreadable — lime text on a lime fill.
 // mosh.css paints every pressed .btn (`.btn.on`, `.btn[aria-pressed=true]`) with a --lime fill,
@@ -66,8 +66,7 @@ async function hearMyselfOn(page: Page): Promise<Locator> {
 test("Hear myself: On is readable in every colorway", async ({ page }) => {
   await bootV3(page);
   const hear = await hearMyselfOn(page);
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-open-settings").click();
+  await nativeMenu(page, "open_settings");   // Mosh › Settings… ⌘, (the native menu bar)
   await expect(page.getByTestId("v3-settings")).toBeVisible();
 
   const seen: string[] = [];

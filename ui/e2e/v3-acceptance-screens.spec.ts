@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3Start, enterBooth } from "./helpers";
+import { bootV3Start, enterBooth, nativeMenu } from "./helpers";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -84,16 +84,11 @@ test.describe("V3-feel: every surface in every colorway", () => {
       await expect(page.getByTestId("v3-plugins-pane")).toHaveCount(0);
       await enterBooth(page);
       await expect(page.getByTestId("v3-booth")).toBeVisible();
-      await expect(page.getByTestId("v3-file-menu")).toHaveAttribute("aria-hidden", "true");   // the menu stays mounted…
-      await expect.poll(() => page.getByTestId("v3-file-menu").evaluate((el) => {                // …and fades: wait for the fade
-        const cs = getComputedStyle(el); return cs.visibility === "hidden" || Number(cs.opacity) === 0 || cs.display === "none";
-      })).toBe(true);
       await shot("07-booth");
       await page.getByTestId("v3-booth-studio").click();
       await expect(page.getByTestId("v3-arrangement")).toBeVisible();
 
-      await page.getByTestId("v3-file-trigger").click();
-      await page.getByTestId("v3-open-settings").click();
+      await nativeMenu(page, "open_settings");   // Mosh › Settings… ⌘, (the native menu bar)
       await expect(page.getByTestId("v3-settings")).toBeVisible();
       await shot("08-settings");
     });

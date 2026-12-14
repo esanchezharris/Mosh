@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3, bootV3Start } from "./helpers";
+import { bootV3, bootV3Start, nativeMenu } from "./helpers";
 
 // The friends-first first launch (StartChecklist.tsx + RecordingSetup.tsx): Mosh opens into
 // the regular workspace with the recording template already made (Recording, Lead vocal,
@@ -73,9 +73,8 @@ test("a fresh install opens into the workspace with the recording song and the c
 
   // It is a panel, not a modal: the workspace behind it still takes clicks.
   await expect(page.locator(".scrim")).toHaveCount(0);
-  await page.getByTestId("v3-file-trigger").click();
-  await expect(page.getByTestId("v3-file-menu")).toBeVisible();
-  await expect(page.getByTestId("v3-file-menu")).not.toContainText("Booth");
+  await page.getByTestId("v3-history").click();
+  await expect(page.getByTestId("v3-history-flyout")).toBeVisible();
   await page.keyboard.press("Escape");
   for (const key of ["beat", "voice", "phone"] as const) await expect(item(page, key)).toHaveAttribute("data-state", "todo");
 });
@@ -346,7 +345,7 @@ test("phone: the code sets the remote up on the Lead vocal with its tuned chain 
   await expect(page.getByTestId("v3-arrangement")).toBeVisible();
 });
 
-test("the checklist can be dismissed and reopened from the File menu and the Start button; dismissed survives a reload", async ({ page }) => {
+test("the checklist can be dismissed and reopened from Help › Getting Started Checklist and the Start button; dismissed survives a reload", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
   await page.getByTestId("v3-check-skip-beat").click();
   await page.getByTestId("v3-check-dismiss").click();
@@ -354,8 +353,7 @@ test("the checklist can be dismissed and reopened from the File menu and the Sta
   await expect(page.getByTestId("v3-arrangement")).toBeVisible();
   await expect(page.getByTestId("v3-start-trigger")).toHaveAttribute("aria-pressed", "false");
 
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-open-checklist").click();
+  await nativeMenu(page, "open_checklist");   // Help › Getting Started Checklist (the native menu bar)
   await expect(list(page)).toBeVisible();
   await expect(item(page, "beat")).toHaveAttribute("data-state", "skipped");
 
@@ -398,13 +396,12 @@ test("unticking 'Set up a song when Mosh opens' survives a reload: a plain empty
   await noBooth(page);
 });
 
-test("a session that already has tracks is left alone, and File › New Recording Song makes the song on request", async ({ page }) => {
+test("a session that already has tracks is left alone, and File › New Vocal Song makes the song on request", async ({ page }) => {
   await bootV3(page);
   const before = (await snap(page)).tracks.map((t) => t.name);
   expect(before).not.toContain("Lead vocal");
   await expect(list(page)).toHaveCount(0);   // "set up a song when Mosh opens" is off in workspace specs
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-new-vocal").click();
+  await nativeMenu(page, "new_vocal_song");   // File › New Vocal Song (the native menu bar)
   await expect.poll(async () => (await snap(page)).tracks.map((t) => t.name)).toEqual(["Recording", "Lead vocal", "Ad-libs", "Beat"]);
 });
 

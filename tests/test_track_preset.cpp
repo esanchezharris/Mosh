@@ -1074,3 +1074,87 @@ TEST_CASE ("slugForName: a name with nothing to keep gets a stable hash slug", "
         CHECK (parseTrackPreset (d).ok);
     }
 }
+
+// ── an AutoTune keeps its key (2026-12-14) ──────────────────────────────────────────────
+TEST_CASE ("isTunerKeyParam: true for exactly the AutoTune's root and scale", "[track-preset][autotune][key]")
+{
+    int keyParams = 0;
+    for (const auto& processor : kProcessors)
+        for (int i = 0; i < processor.numParams; ++i)
+        {
+            const auto& param = processor.params[i];
+            const bool expected = juce::String (processor.type) == "moshAutoTune"
+                               && (juce::String (param.id) == "root" || juce::String (param.id) == "scale");
+            INFO (processor.type << "." << param.id);
+            CHECK (isTunerKeyParam (processor, param) == expected);
+            keyParams += isTunerKeyParam (processor, param) ? 1 : 0;
+        }
+    CHECK (keyParams == 2);
+}
+
+namespace
+{
+    TrackPreset presetOf (std::initializer_list<const char*> types)
+    {
+        TrackPreset p;
+        for (auto* t : types)
+        {
+            Stage s;
+            s.processor = findProcessor (t);
+            REQUIRE (s.processor != nullptr);
+            p.stages.push_back (s);
+        }
+        return p;
+    }
+}
+
+TEST_CASE ("firstTunerStage: the first AutoTune stage, or -1", "[track-preset][autotune][key]")
+{
+    CHECK (firstTunerStage (presetOf ({ "lowpass", "compressor" })) == -1);
+    CHECK (firstTunerStage (presetOf ({ "moshAutoTune", "lowpass", "compressor" })) == 0);
+    CHECK (firstTunerStage (presetOf ({ "lowpass", "moshAutoTune", "moshAutoTune" })) == 1);
+}
+
+TEST_CASE ("tunerToKeep: which AutoTune already on the track an apply keeps", "[track-preset][autotune][key]")
+{
+    const auto tuned = presetOf ({ "moshAutoTune", "lowpass", "compressor" });
+    const auto clean = presetOf ({ "lowpass", "compressor" });
+    const std::vector<RackEntry> userTuner { { "lowpass", "" }, { "moshAutoTune", "" } };
+
+    SECTION ("a preset without an AutoTune keeps none")
+    {
+        CHECK (tunerToKeep (userTuner, clean) == -1);
+    }
+    SECTION ("a rack without an AutoTune has none to keep")
+    {
+        CHECK (tunerToKeep ({ { "lowpass", "mosh.clean-lead" }, { "compressor", "mosh.clean-lead" } }, tuned) == -1);
+        CHECK (tunerToKeep ({}, tuned) == -1);
+    }
+    SECTION ("an untagged-only rack keeps the first of the user's tuners")
+    {
+        CHECK (tunerToKeep (userTuner, tuned) == 1);
+        CHECK (tunerToKeep ({ { "moshAutoTune", "" }, { "moshAutoTune", "" } }, tuned) == 0);
+    }
+    SECTION ("a tagged tuner wins over an earlier untagged one")
+    {
+        CHECK (tunerToKeep ({ { "moshAutoTune", "" }, { "lowpass", "" }, { "moshAutoTune", "user.my-lead" } }, tuned) == 2);
+    }
+    SECTION ("with two tagged tuners the first wins")
+    {
+        CHECK (tunerToKeep ({ { "moshAutoTune", "mosh.tuned-lead" }, { "moshAutoTune", "user.x" } }, tuned) == 0);
+    }
+}
+
+TEST_CASE ("tunerSeedFromSongKey: a new tuner takes an explicit major or minor song key", "[track-preset][autotune][key]")
+{
+    const auto fMinor = tunerSeedFromSongKey (true, 5, "minor");
+    CHECK (fMinor.root == 5);
+    CHECK (fMinor.scale == 2);
+    const auto dMajor = tunerSeedFromSongKey (true, 2, "major");
+    CHECK (dMajor.root == 2);
+    CHECK (dMajor.scale == 1);
+    CHECK (tunerSeedFromSongKey (false, 5, "minor").root == -1);   // nobody chose a key: the file's stands
+    CHECK (tunerSeedFromSongKey (true, -1, "minor").root == -1);   // not a pitch class
+    CHECK (tunerSeedFromSongKey (true, 12, "minor").root == -1);
+    CHECK (tunerSeedFromSongKey (true, 5, "dorian").root == -1);   // no AutoTune scale for it
+}

@@ -33,6 +33,10 @@ void WebViewShell::load()
 
 WebViewShell::~WebViewShell()
 {
+   #if JUCE_MAC
+    mosh::removeWebViewRefocusOnKey (refocusOnKey);
+    refocusOnKey = nullptr;
+   #endif
     webBridge.detach();
     webView.reset();
 }
@@ -53,13 +57,18 @@ void WebViewShell::timerCallback()
     // each failure is logged individually so a dead webview is diagnosable).
     const bool camDone = camInstalled || (camInstalled = mosh::installWebViewCameraPermission (*webView));
     const bool kbdDone = kbdInstalled || (kbdInstalled = mosh::installWebViewKeyboardFocus (*webView));
-    if (camDone && kbdDone) { stopTimer(); return; }
+    // Once the WKWebView first holds the keyboard, keep it across window activations
+    // (Cmd+Tab back, the Dock, a closed dialog or plugin editor): Space after Cmd+Tab.
+    if (kbdDone && refocusOnKey == nullptr)
+        refocusOnKey = mosh::installWebViewRefocusOnKey (*webView);
+    if (camDone && kbdDone && refocusOnKey != nullptr) { stopTimer(); return; }
 
     if (++webviewInstallAttempts >= 20)
     {
         stopTimer();
         if (! camDone) juce::Logger::writeToLog ("[webview] camera permission delegate: WKWebView not found (camera disabled)");
         if (! kbdDone) juce::Logger::writeToLog ("[webview] keyboard focus: WKWebView never became first responder (DOM keyboard input dead)");
+        if (refocusOnKey == nullptr) juce::Logger::writeToLog ("[webview] keyboard focus: no window-became-key observer (Space after Cmd+Tab may beep)");
     }
    #else
     stopTimer();

@@ -2,6 +2,7 @@ import { useStore } from "../store";
 import { useSettings } from "../settings/store";
 import { isNative } from "../bridge";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
+import { useV3NativeMenu } from "./nativeMenu";
 import { useQwertyMidi } from "../hooks/useQwertyMidi";
 import { useFileDrop } from "../hooks/useFileDrop";
 import { useNativeContextMenuGuard } from "../hooks/useNativeContextMenuGuard";
@@ -51,6 +52,7 @@ export function AppV3() {
   const colorway = colorwayAttr(useSettings((s) => s.get("colorway")));
 
   useKeyboardShortcuts();
+  useV3NativeMenu();
   useNativeContextMenuGuard();
   useQwertyMidi();
   // The veil stays away while the checklist's Beat step owns drops: its card lights instead.

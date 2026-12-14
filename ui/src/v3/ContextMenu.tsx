@@ -3,6 +3,7 @@ import { pickFiles, pickSaveFile } from "../bridge";
 import { pushEscapeHandler } from "../hooks/escapeStack";
 import { runAction, type RunActionOptions } from "../menuActions";
 import { useStore } from "../store";
+import { isTrackLockedByOther } from "../multiplayer/sync";
 import { useAgentTaskLive } from "./agentTask";
 import { chainCommands } from "./pluginChain";
 import { useV3, type V3ContextMenu } from "./shellState";
@@ -19,6 +20,7 @@ export function clampMenu(x: number, y: number, width: number, height: number, v
 }
 
 type ClipMenu = Extract<V3ContextMenu, { kind: "clip" }>;
+type ArrangeMenu = Extract<V3ContextMenu, { kind: "arrange" }>;
 type PluginMenu = Extract<V3ContextMenu, { kind: "plugin" }>;
 
 // The V3 context menu: one component, one open menu at a time (useV3.context), branching on
@@ -26,8 +28,9 @@ type PluginMenu = Extract<V3ContextMenu, { kind: "plugin" }>;
 // closes), on a pointer press anywhere outside it, when the pointer leaves it, and after any
 // item runs. No item may use window.confirm / window.prompt: JUCE's macOS WKWebView
 // delegate implements neither (confirm answers false, prompt null), so a dialog-gated item does
-// nothing in the packaged app. Delete is one undo step, so ⌘Z is its safety net; there is no
-// Rename here until V3 has an inline field for it.
+// nothing in the packaged app. Delete (a clip) and Delete track are each one undo step, so ⌘Z
+// is their safety net and neither asks to confirm; there is no track Rename here until V3 has
+// an inline field for it.
 export function ContextMenu() {
   const ctx = useV3((s) => s.context);
   const setContext = useV3((s) => s.setContext);
@@ -70,7 +73,7 @@ export function ContextMenu() {
       onContextMenu={(e) => e.preventDefault()}>
       {ctx.kind === "clip" ? <ClipItems ctx={ctx} close={close} />
         : ctx.kind === "plugin" ? <PluginItems ctx={ctx} close={close} />
-        : <ArrangeItems close={close} />}
+        : <ArrangeItems ctx={ctx} close={close} />}
     </div>
   );
 }
@@ -115,16 +118,35 @@ function ClipItems({ ctx, close }: { ctx: ClipMenu; close: () => void }) {
 
 /** The arrangement's own menu: a right-click on a track header, a lane outside its clips, or
  *  the empty space under the rows. The same two actions as the "+ Audio track" / "+ MIDI
- *  track" buttons above the tracks, with the same wait while Moshi holds an undo step. */
-function ArrangeItems({ close }: { close: () => void }) {
+ *  track" buttons above the tracks, with the same wait while Moshi holds an undo step. On a
+ *  row it also offers a red Delete track: remove_track, one undo step, no confirm. It deletes
+ *  that row only, never the vocal lane it is paired with (the loop disengages and ⌘Z
+ *  re-engages it). It waits while Moshi works, while another person holds the track, and
+ *  while recording (the engine refuses a delete of the track being recorded onto too). */
+function ArrangeItems({ ctx, close }: { ctx: ArrangeMenu; close: () => void }) {
   const taskLive = useAgentTaskLive();
   const agentBusy = useStore((s) => s.agentBusy);
+  const track = useStore((s) => (ctx.trackId ? s.snapshot?.tracks.find((t) => t.id === ctx.trackId) : undefined));
+  const lockedByOther = useStore((s) => isTrackLockedByOther(track, s.locksByLogicalId, s.mp.selfPeer));
+  const recording = useStore((s) => s.transport.recording);
   const editLocked = taskLive || agentBusy;
   const add = (id: "insert_audio_track" | "insert_midi_track") => {
     void runAction(id, { store: useStore.getState(), pickFiles, pickSaveFile });
     close();
   };
   const wait = editLocked ? "Moshi is working — add a track when it finishes" : undefined;
+  const deleteWhy = editLocked ? "Moshi is working — delete the track when it finishes"
+    : lockedByOther ? "Someone else is working on this track"
+    : recording ? "Stop recording first"
+    : undefined;
+  const deleteTrack = () => {
+    const trackId = track?.id;
+    close();
+    if (!trackId) return;
+    void useStore.getState().exec("remove_track", { trackId }).then((r) => {
+      if (r?.ok && useStore.getState().selectedTrackId === trackId) useStore.setState({ selectedTrackId: null });
+    });
+  };
   return (
     <>
       <button type="button" className="mi" role="menuitem" data-testid="v3-context-add-audio"
@@ -135,6 +157,15 @@ function ArrangeItems({ close }: { close: () => void }) {
         disabled={editLocked} title={wait} onClick={() => add("insert_midi_track")}>
         <span>Add MIDI track</span>
       </button>
+      {track && (
+        <>
+          <div className="sep" />
+          <button type="button" className="mi danger" role="menuitem" data-testid="v3-context-delete-track"
+            disabled={deleteWhy !== undefined} title={deleteWhy} onClick={deleteTrack}>
+            <span>Delete track</span>
+          </button>
+        </>
+      )}
     </>
   );
 }

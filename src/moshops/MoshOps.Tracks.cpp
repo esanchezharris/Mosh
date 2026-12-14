@@ -353,6 +353,20 @@ juce::var MoshOps::cmdSetTrackIcon (const juce::var& args)
     return okResult ("set_track_icon");
 }
 
+bool MoshOps::isRecordingOnto (te::AudioTrack& track)
+{
+    if (removeTrackPretendRecordingOnto_.isNotEmpty())
+        return removeTrackPretendRecordingOnto_ == track.itemID.toString();
+    if (! eng.edit().getTransport().isRecording())
+        return false;
+    for (auto* inst : eng.edit().getAllInputDevices())
+        if (inst != nullptr)
+            for (auto target : inst->getTargets())
+                if (target == track.itemID && (inst->isRecording (target) || inst->isRecordingActive (target)))
+                    return true;
+    return false;
+}
+
 juce::var MoshOps::cmdRemoveTrack (const juce::var& args)
 {
     // A2 — pre-risky-op save, matching cmdRemovePlugin/cmdLoadPlugin. deleteTrack() below
@@ -360,9 +374,18 @@ juce::var MoshOps::cmdRemoveTrack (const juce::var& args)
     // SIGSEGV the process on teardown — the same in-process-crash class remove_plugin already
     // guards. Persisting first means such a crash recovers to the pre-removal state instead of
     // also losing unrelated unsaved work made before this command.
+    //
+    // Refused, before anything else, while the transport records onto this track
+    // (2026-12-14, the V3 track menu's Delete track): deleting the lane a take is landing on
+    // is not something this repo has proven safe. The menu greys the item while recording;
+    // this covers Moshi and the phone too. Nothing cascades to a paired vocal lane: the loop
+    // disengages, and the undo that brings the track back re-engages it.
+    const auto id = args.getProperty ("trackId", var()).toString();
+    if (auto* t = findTrack (id); t != nullptr && isRecordingOnto (*t))
+        return errResult ("remove_track", "cannot delete a track while recording onto it -- stop recording first");
+
     eng.saveIfDirty();
 
-    const auto id = args.getProperty ("trackId", var()).toString();
     auto* track = findTrack (id);
     if (track == nullptr) return errResult ("remove_track", "no track: " + id);
 

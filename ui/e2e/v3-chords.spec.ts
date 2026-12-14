@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { bootV3 } from "./helpers";
+import { bootV3, nativeMenu } from "./helpers";
 
 // A20 (demo readiness): "+ Chords" gives the Presets moment notes to play. From an EMPTY session
 // (the demo opens on ⌘N), one click lands a Keys track holding ONE four-bar MIDI clip of twelve
@@ -19,8 +19,7 @@ const snap = (page: Parameters<typeof bootV3>[0]) =>
 
 test("+ Chords from an empty session: a Keys track with 12 notes over 4 bars, Presets open on it, one undo removes it", async ({ page }) => {
   await bootV3(page);
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByRole("menuitem", { name: "New Session" }).click();
+  await nativeMenu(page, "new_project");   // File › New Song ⌘N (the native menu bar)
   const tracks = page.getByTestId("v3-track");
   await expect(tracks).toHaveCount(0);
   await expect(page.getByTestId("v3-browser")).toHaveCount(0);

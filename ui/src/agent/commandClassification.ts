@@ -15,6 +15,7 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
   open_project: "replaces the open project — project-lifecycle decisions stay with the producer",
   open_recent: "replaces the open project — project-lifecycle decisions stay with the producer",
   save_as: "picks a filesystem destination — a file-picker decision, not a musical move (plain save IS agent-callable)",
+  rename_project: "renames the song's file on disk and trashes the old one — the song's name is the producer's call, from the V3 title",
   reload: "discards unsaved changes back to the last save — a data-loss gate that stays human",
   recover_session: "crash-recovery acceptance is an explicit human decision",
   discard_recovery: "throwing away a recovery point is an explicit human decision",
@@ -395,6 +396,8 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   // in the same change). 50 → 45 on 2026-12-01: V3's Master row (Arrangement.tsx) and the
   // master inspector reach bypass / open-editor / remove / reorder / set-param on the
   // master chain (v3/pluginChain.ts; ui/e2e/v3-master.spec.ts drives them by mouse).
+  // 45 → 44 on 2026-12-14: remove_track, from the track right-click menu's Delete track
+  // (v3/ContextMenu.tsx; ui/e2e/v3-tracks.spec.ts drives it by mouse).
   accept_lyric_proposal: RETIRED_SHELL_GAP,
   add_automation_point: RETIRED_SHELL_GAP,
   assert_lyric_line: RETIRED_SHELL_GAP,
@@ -418,7 +421,6 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   remove_section: RETIRED_SHELL_GAP,
   remove_send: RETIRED_SHELL_GAP,
   remove_tempo_change: RETIRED_SHELL_GAP,
-  remove_track: RETIRED_SHELL_GAP,
   rename_bus: RETIRED_SHELL_GAP,
   rename_clip: RETIRED_SHELL_GAP,
   rename_section: RETIRED_SHELL_GAP,

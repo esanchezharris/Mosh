@@ -89,6 +89,18 @@ export async function commandTrace(page: Page): Promise<TracedCommand[]> {
 
 /** A real click path proves a control is reachable; this pins WHICH command it sent.
  *  Passes once the trace holds a successful `command` whose args include `args`. */
+/** A click in the native macOS menu bar (src/app/MenuModel.h): the browser has no native
+ *  menu, so this delivers the `mosh_menu` event `{ action, file? }` the real one sends.
+ *  Actions: new_project, new_vocal_song, open_project, save, save_as, export_audio,
+ *  template_studio, open_checklist, open_settings, undo, redo, … */
+export async function nativeMenu(page: Page, action: string, file?: string): Promise<void> {
+  await page.evaluate(([a, f]) => {
+    const hook = (window as unknown as { __moshMockMenuForTests?: (a: string, f?: string) => void }).__moshMockMenuForTests;
+    if (!hook) throw new Error("the mock's native-menu hook is missing");
+    hook(a as string, (f as string | undefined) || undefined);
+  }, [action, file ?? ""] as const);
+}
+
 export async function expectDispatched(page: Page, command: string, args: Record<string, unknown> = {}): Promise<void> {
   await expect
     .poll(() => commandTrace(page), { message: `the UI dispatches ${command}` })

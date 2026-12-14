@@ -92,8 +92,11 @@ inline constexpr const char* kFolderSuffix = " Recordings";
 
 /** Save As: where a source that lives in the LEAVING song's takes folder is carried, or
     {} when it is not one of that song's takes (or the folder does not change). The file
-    name is kept; a same-named file of a different size gets "_2", "_3"… (the
-    consolidateAudioInto de-dupe rule), and a same-named, same-size file is reused. */
+    name is kept; a same-named file is reused only when its bytes are the source's (a
+    repeated Save As), and any other same-named file gets "_2", "_3"…. Size alone is not
+    enough (2026-12-14): two takes of one loop length at one format have the same size, so a
+    rename back to an earlier song name reused that song's stale take and the clip played
+    the wrong audio with no error. */
 [[nodiscard]] inline juce::File carriedTakeDestination (const juce::File& source,
                                                         const juce::File& leavingEdit,
                                                         const juce::File& newEdit)
@@ -105,7 +108,7 @@ inline constexpr const char* kFolderSuffix = " Recordings";
     if (! source.existsAsFile() || ! source.isAChildOf (from))
         return {};
     auto dest = to.getChildFile (source.getFileName());
-    for (int n = 2; dest.existsAsFile() && dest.getSize() != source.getSize(); ++n)
+    for (int n = 2; dest.existsAsFile() && ! dest.hasIdenticalContentTo (source); ++n)
         dest = to.getChildFile (source.getFileNameWithoutExtension()
                                 + "_" + juce::String (n) + source.getFileExtension());
     return dest;

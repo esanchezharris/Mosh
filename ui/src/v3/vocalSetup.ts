@@ -335,7 +335,9 @@ export async function writeTunerKey(run: VocalSetupIO["run"], laneId: string, tu
  *  (just the Lead when the phone remote's Takes lane does not exist yet):
  *  inside batch_begin/batch_end, every preset stage on each lane is removed
  *  (highest index first: this also clears a stacked or half-lost chain), the chosen preset
- *  is applied, and for Tuned Lead the AutoTune Key and Scale are set.
+ *  is applied, and for Tuned Lead the AutoTune Key and Scale are set. Going Tuned, nothing
+ *  is removed first: apply_track_preset replaces the old stages itself and keeps the lane's
+ *  AutoTune with its key (2026-12-14).
  *
  *  Failure rule: an ok:false inside the batch ends it and undoes it ONLY when something in
  *  it actually landed. A legacy batch is a lazy transaction, so undoing an empty one would
@@ -367,14 +369,20 @@ export async function switchVocalPreset(io: VocalSetupIO, opts: {
   for (const laneId of lanes) {
     const lane = io.snapshot()?.tracks.find((t) => t.id === laneId);
     if (!lane) return fail("The vocal track went missing. Start the song again.");
-    for (const index of vocalPresetStageIndices(lane)) {
+    // Going Tuned, nothing is removed first: apply_track_preset replaces every other preset
+    // stage itself (one preset per track) and KEEPS the lane's AutoTune, so its Key and
+    // Scale stay, the preset's other settings land on it in place, and no second tuner is
+    // added (2026-12-14). A keyed Tuned Lead switched to Tuned again is then a no-op.
+    const removals = opts.to === "tuned" ? [] : vocalPresetStageIndices(lane);
+    for (const index of removals) {
       const removed = await io.run("remove_plugin", { trackId: laneId, index });
       if (!removed?.ok) return fail(removed?.error ?? "Couldn't remove the old vocal chain");
       landed = true;
     }
     const applied = await io.run("apply_track_preset", { trackId: laneId, file });
     if (!applied?.ok) return fail(applied?.error ?? "Couldn't add the vocal chain");
-    landed = true;
+    // A no-op apply (changed:false) put nothing in the batch to undo.
+    if ((applied.data as { changed?: unknown } | undefined)?.changed !== false) landed = true;
 
     if (opts.to === "tuned") {
       // Tuned Lead without its AutoTune is not Tuned Lead (a build or project that drops the
@@ -382,7 +390,13 @@ export async function switchVocalPreset(io: VocalSetupIO, opts: {
       const tuner = io.snapshot()?.tracks.find((t) => t.id === laneId)?.plugins?.find((p) => p.type === "moshAutoTune");
       if (!tuner) return fail("The tuner didn't load. Try again.");
       if (!opts.key || opts.key.scale === "Chromatic") continue;
-      const keyed = await writeTunerKey(io.run, laneId, tuner.index, opts.key);
+      // Only the values that differ are written (set_plugin_param has no same-value guard:
+      // every write is an undo action), so a keyed Tuned Lead re-applied writes nothing.
+      const keyed = await writeTunerKey(io.run, laneId, tuner.index, opts.key, {
+        key: tuner.params?.find((p) => p.index === 0)?.value,
+        scale: tuner.params?.find((p) => p.index === 1)?.value,
+      });
+      if (keyed.wrote > 0) landed = true;
       if (!keyed.ok) return fail(keyed.error ?? "Couldn't set the key");
     }
   }

@@ -141,7 +141,18 @@ TEST_CASE ("Save As carries only the leaving song's takes, by name", "[recfolder
     REQUIRE (folderFor (newSong).createDirectory());
     REQUIRE (folderFor (newSong).getChildFile ("Vox_Take_3.wav").replaceWithText ("a different take"));
     CHECK (carriedTakeDestination (take, oldSong, newSong).getFileName() == "Vox_Take_3_2.wav");
-    // The same file already there (same size) is reused.
+    // The same file already there (same bytes) is reused.
     REQUIRE (folderFor (newSong).getChildFile ("Vox_Take_3.wav").replaceWithText ("take"));
     CHECK (carriedTakeDestination (take, oldSong, newSong).getFileName() == "Vox_Take_3.wav");
+    // A same-named file of the SAME size but other bytes is another take (one loop length at
+    // one format: every take has the same size), so it is never reused: renaming a song back
+    // to an earlier name must not pick up that name's stale take.
+    REQUIRE (folderFor (newSong).getChildFile ("Vox_Take_3.wav").replaceWithText ("tank"));
+    REQUIRE (folderFor (newSong).getChildFile ("Vox_Take_3.wav").getSize() == take.getSize());
+    CHECK (carriedTakeDestination (take, oldSong, newSong).getFileName() == "Vox_Take_3_2.wav");
+    // ...and the "_2" slot itself is reused only when it holds this take.
+    REQUIRE (folderFor (newSong).getChildFile ("Vox_Take_3_2.wav").replaceWithText ("take"));
+    CHECK (carriedTakeDestination (take, oldSong, newSong).getFileName() == "Vox_Take_3_2.wav");
+    REQUIRE (folderFor (newSong).getChildFile ("Vox_Take_3_2.wav").replaceWithText ("tack"));
+    CHECK (carriedTakeDestination (take, oldSong, newSong).getFileName() == "Vox_Take_3_3.wav");
 }
