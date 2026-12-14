@@ -349,6 +349,13 @@ juce::WebBrowserComponent::Options WebBridge::buildOptions()
                 }
             })
         .withNativeFunction (
+            juce::Identifier ("reveal_audio_stall_report"),
+            [this] (const juce::Array<juce::var>&,
+                    juce::WebBrowserComponent::NativeFunctionCompletion completion)
+            {
+                completion (revealAudioStallReportHandler ? revealAudioStallReportHandler() : juce::var());
+            })
+        .withNativeFunction (
             juce::Identifier ("get_snapshot"),
             [this] (const juce::Array<juce::var>&,
                     juce::WebBrowserComponent::NativeFunctionCompletion completion)

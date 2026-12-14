@@ -104,8 +104,29 @@ public:
     /** Open (or focus) the native editor window for a hosted plugin (03 §4).
         Parameter gestures are mirrored through callback for the lifetime of the window. */
     void openEditor (te::Plugin&, EditorParameterCallback = {});
-    void closeEditor (te::Plugin&);
+    /** Close the plugin's editor. With discardPending, a gesture still in flight in it
+        (a drag the user has not let go of) is dropped instead of being delivered through
+        the callback: a plugin being removed must not write a parameter step on its way
+        out (friends round 2: remove_master_plugin used to add a stray
+        set_master_plugin_param undo step and log line). */
+    void closeEditor (te::Plugin&, bool discardPending = false);
+    /** Close every editor and test mirror, discarding pending gestures: at teardown and
+        before MoshOps replaces the Edit (an editor holds its plugin, which must be released
+        while its Edit still exists). */
     void closeAllEditors();
+    /** Close, discarding pending gestures, every editor (and test mirror) whose plugin is
+        not in `live`: after undo / redo / a history jump took a plugin out of the Edit.
+        `beforeClosing` runs once, only when there is something to close (MoshOps waits
+        there for the audio thread to leave the old graph). */
+    void closeEditorsNotIn (const juce::Array<te::Plugin*>& live, std::function<void()> beforeClosing = {});
+    /** How many editor windows are open (selftests). */
+    int numOpenEditors() const { return editorWindows.size(); }
+    /** TEST-ONLY: the parameter mirror an editor window would attach, without a window (a
+        headless selftest has no native editor; built-in plugins have none either). It
+        lives until closeEditor / closeEditorsNotIn for that plugin, exactly like an
+        editor's mirror. */
+    void attachParameterMirrorForTests (te::Plugin&, EditorParameterCallback);
+    int numTestMirrors() const { return testMirrors.size(); }
 
     static juce::String idFor (const juce::PluginDescription&);
 
@@ -121,7 +142,7 @@ private:
     juce::File catalogFile()   const;
     juce::File deadMansPedal() const;
     juce::File readableStateFile (const juce::File& own) const;   // own copy, else the seed's
-    void closeEditorByKey (const juce::String& key);
+    void closeEditorByKey (const juce::String& key, bool discardPending = false);
 
     // FIT-003 — WHY each blocklist entry was added, keyed by the raw fileOrIdentifier
     // (the same key blocklist()/blockPlugin() use). "crash_or_hang" | "manual".
@@ -138,6 +159,8 @@ private:
     const juce::File seedDir;
     juce::OwnedArray<juce::DocumentWindow> editorWindows;
     juce::HashMap<juce::String, juce::DocumentWindow*> windowByPlugin;
+    struct TestMirror;
+    juce::OwnedArray<TestMirror> testMirrors;
     bool initialised = false;
     bool vst3SlowScan = false;   // set during a rescan(slowVST3=true): scanFile loads modules
     // Bumped per plugin (scanFile + the AU sweep): progress for UI/checkpoints and the

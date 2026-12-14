@@ -172,6 +172,9 @@ public:
 
     /** Full session snapshot — bound to the WebView's get_snapshot. */
     juce::var snapshot();
+    /** The audio-stall notice's "Reveal report": shows the pending report in Finder. Not a
+        command (it changes nothing); reached through a WebBridge native function. */
+    juce::var revealAudioStallReport();
 
     /** True while any Direct Re-Imagine work could still land: MoshOps holds a request
         (generation or decision validation) or a worker is still running, including one whose
@@ -205,6 +208,32 @@ public:
         real Trash (JUCE ignores $HOME), so it swaps in a mover that keeps the file inside the
         session dir. Empty = File::moveToTrash. Not reachable from the command surface. */
     void setRenameTrashForSelfTest (std::function<bool (const juce::File&)> mover) { renameTrash_ = std::move (mover); }
+
+    /** Friends round 2: attach the master editor's parameter mirror to master plugin
+        `index` without a window (PluginHost::attachParameterMirrorForTests), so a headless
+        selftest can leave a gesture in flight and prove remove_master_plugin discards it.
+        False when there is no such plugin. */
+    bool attachMasterEditorMirrorForSelfTest (int index)
+    {
+        auto* plugin = findMasterPlugin (index);
+        if (plugin == nullptr) return false;
+        pluginHost.attachParameterMirrorForTests (*plugin, [this] (te::AutomatableParameter& p, float before, float after)
+                                                  { return mirrorMasterEditorParameter (p, before, after); });
+        return true;
+    }
+    /** The track-side twin: the mirror open_plugin_editor would attach to plugin `index` on
+        `trackId` (remove_track and an Edit swap must close it). False when there is none. */
+    bool attachTrackEditorMirrorForSelfTest (const juce::String& trackId, int index)
+    {
+        auto* plugin = findPlugin (trackId, index);
+        if (plugin == nullptr) return false;
+        pluginHost.attachParameterMirrorForTests (*plugin, [this, trackId] (te::AutomatableParameter& p, float before, float after)
+                                                  { return mirrorTrackEditorParameter (trackId, p, before, after); });
+        return true;
+    }
+    /** Callbacks the audio thread ran between the last plugin removal's graph rebuild and
+        its editor closing (-1 headless or without a watchdog). */
+    int lastRemovalCallbacksForSelfTest() const noexcept { return lastRemovalCallbacks_; }
 
     /** rename_project's recording guard: a headless --selftest has no device to record with,
         so this stands in for a rolling record (OR-ed with the transport's isRecording() in
@@ -1319,6 +1348,22 @@ private:
     te::Plugin*      findMasterPlugin (int index);
     bool             masterBusFull();   // no room for another VISIBLE master plugin
     bool             mirrorMasterEditorParameter (te::AutomatableParameter&, float before, float after);
+    // Friends round 2 — a plugin leaves the Edit and the playback graph before its editor
+    // closes (pending gestures discarded); see MoshOps.Plugins.cpp.
+    void             removeThenCloseEditor (te::Plugin&);
+    int              waitForAudioCallbacks (int count, double timeoutMs);
+    void             closeEditorsWhosePluginLeft();
+    // A command that deleted a track (remove_track, remove_bus, ungroup_track) took that
+    // track's plugins out with it: rebuild the graph without them, then close their
+    // editors exactly as an undo does (closeEditorsWhosePluginLeft). An editor holds its
+    // plugin (PluginHost::EditorWindow), so without this it would outlive its place.
+    void             closeEditorsAfterTrackRemoval() { synchronisePlaybackGraph(); closeEditorsWhosePluginLeft(); }
+    // Before the Edit is REPLACED (new_project, open_project/open_recent, reload,
+    // open_without_plugins): close every editor, pending gestures discarded, while the old
+    // Edit still exists. An editor holds its plugin, and a plugin released after its Edit
+    // is gone unregisters itself from that freed Edit in its destructor.
+    void             closeEditorsForEditSwap() { pluginHost.closeAllEditors(); }
+    int              lastRemovalCallbacks_ = -1;
     void  emitSpectrum (bool playing);                    // drain tap → Goertzel bands → emit
     std::array<float, 1024> spectralRing {};              // rolling mono history
     int   spectralRingPos = 0;
@@ -1728,6 +1773,15 @@ private:
     juce::var  substituteRecoveryIds (const juce::var& args, const juce::HashMap<juce::String, juce::String>& idMap);
     juce::var  cmdRecoverSession (const juce::var& args);
     juce::var  cmdDiscardRecovery (const juce::var& args);
+    // Friends round 2 — the audio-stall watchdog's notice (MoshOps.AudioStall.cpp).
+    juce::var  cmdDismissAudioStall (const juce::var& args);
+    void       wireAudioStallWatchdog();
+    void       unwireAudioStallWatchdog();
+    juce::var  pendingAudioStall();   // snapshot.session.lastAudioStall (cached per file stat)
+    juce::File stallJsonlFile_;
+    juce::int64 stallJsonlSize_ = -2;
+    juce::int64 stallJsonlModified_ = 0;
+    juce::var  stallPending_;
     juce::var  cmdOpenWithoutPlugins (const juce::var& args);   // FS-T2 — plugin-crash safe mode
     bool        wasPlaying = false;
     // CAP-AUT-006 — did last tick's "mute_automation" rail carry anything? Drives the

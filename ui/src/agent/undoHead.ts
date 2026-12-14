@@ -47,6 +47,8 @@ export const KEEPS_UNDO_HEAD: ReadonlySet<string> = new Set([
   // on the Edit's own UndoManager as a new step even when nothing is recording.
   "save", "export_audio", "export_stems",
   "report_issue", "update_issue", "export_issue", "attach_issue_file",
+  // The audio-stall notice's Dismiss: an ack line in the logs dir, no transaction.
+  "dismiss_audio_stall",
   // Multiplayer signalling. store/mp.ts claims the track on every track click; the claim only
   // stamps a logical id (null UndoManager). Deliberately NOT here: mp_commit_track, which
   // store/mp.ts sends every 20 s in a session — it repoints each wave clip to its by-hash copy

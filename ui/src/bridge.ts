@@ -264,6 +264,17 @@ export async function stopRemoteCompanion(): Promise<RemoteResult> {
   return { ok: false, error: "remote companion unavailable in dev" };
 }
 
+/** The audio-stall notice's "Reveal report": native shows the pending stall report in
+ *  Finder (WebBridge reveal_audio_stall_report; it takes no path from the page). There is
+ *  no Finder outside the app. */
+export async function revealAudioStallReport(): Promise<{ ok: boolean; error?: string }> {
+  if (realNative()) {
+    const r = (await native("reveal_audio_stall_report")({})) as { ok?: boolean; error?: string } | null;
+    return { ok: Boolean(r?.ok), ...(r?.error ? { error: String(r.error) } : {}) };
+  }
+  return { ok: false, error: "Reveal works in the Mosh app" };
+}
+
 export async function getRemoteStatus(): Promise<RemoteResult<RemoteStatus>> {
   if (realNative()) return (await native("remote_status")()) as RemoteResult<RemoteStatus>;
   if (MOCK_ENABLED) return mockRemoteStatus();

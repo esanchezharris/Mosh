@@ -17,7 +17,7 @@ import { isTrackPatch, applyTrackPatch } from "../snapshotPatch";
 import { pruneOfflineLocks, type PeerInfo, type PeerPresence } from "../multiplayer/sync";
 // Type-only imports from the store module (erased at compile time — no runtime cycle).
 import type { State, Spectrum } from "../store";
-import type { TunerReading, PluginMeterReading, LiveTakeWave, Snapshot, AudioRouteEvent } from "../types";
+import type { TunerReading, PluginMeterReading, LiveTakeWave, Snapshot, AudioRouteEvent, AudioStallEvent } from "../types";
 import { pluginKey, tunerKey } from "../ui/tuner";
 
 type Set = StoreApi<State>["setState"];
@@ -31,6 +31,20 @@ export function onSnapshotInvalidated(ev: MoshEvent, set: Set, get: Get): void {
     if (patched) { set({ snapshot: patched, ...(adoptLiveTakes(patched, get()) ?? {}) }); return; }
   }
   void get().refresh();   // full invalidation (or a scoped target not in the snapshot → resync)
+}
+
+/** A well-formed "audio_stall" payload, or null. */
+export function audioStallOf(payload: unknown): AudioStallEvent | null {
+  const p = payload as Partial<AudioStallEvent> | null | undefined;
+  if (!p || typeof p.id !== "string" || typeof p.reportPath !== "string") return null;
+  if (p.kind !== "callback_stuck" && p.kind !== "playhead_stuck") return null;
+  return { id: p.id, kind: p.kind, reportPath: p.reportPath, sinceMs: Number(p.sinceMs) || 0 };
+}
+
+/** The stall id of a well-formed "audio_stall_recovered" payload {id}, or null. */
+export function audioStallRecoveredIdOf(payload: unknown): string | null {
+  const id = (payload as { id?: unknown } | null | undefined)?.id;
+  return typeof id === "string" && id !== "" ? id : null;
 }
 
 /** A well-formed "audio_route" payload, or null. */

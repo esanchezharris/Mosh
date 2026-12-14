@@ -391,6 +391,7 @@ juce::var MoshOps::cmdRemoveTrack (const juce::var& args)
 
     beginTxn ("remove_track");
     eng.edit().deleteTrack (track);
+    closeEditorsAfterTrackRemoval();   // its plugins' editors must not outlive their place
     logLine ("remove_track", args, true, {}, true);
     emitSnapshotInvalidated();
     return okResult ("remove_track");
@@ -683,6 +684,7 @@ juce::var MoshOps::cmdUngroupTrack (const juce::var& args)
         preceding = c;
     }
     edit.deleteTrack (folder);
+    closeEditorsAfterTrackRemoval();   // a folder's own plugins went with it
 
     // Deliberately NO message-loop pump here: EditItemID assignment is synchronous
     // (edit.createNewItemID() runs inline), and a mid-command pump re-enters queued

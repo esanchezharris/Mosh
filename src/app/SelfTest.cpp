@@ -6,6 +6,8 @@
 #include "selftest/UserPresetSelfTest.h"
 #include "selftest/MoshGateSelfTest.h"
 #include "selftest/MoshOttSelfTest.h"
+#include "plugins/moshfx/MoshFxDsp.h"
+#include "selftest/AudioStallSelfTest.h"
 #include "selftest/TunedLeadPresetSelfTest.h"
 #include "selftest/VocalPresetSelfTest.h"
 #include "plugins/hosting/SidechainBuses.h"
@@ -20717,6 +20719,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
 
+    // The audio-stall notice: session.lastAudioStall from the logs dir, dismiss_audio_stall
+    // (no undo step, undoable:false), and a missing or corrupt file publishing nothing.
+    runAudioStallSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
     // The user's preset library: where a harness engine keeps it, what list_presets says
     // about it, save_track_preset / delete_track_preset, apply_track_preset's replace and
     // adopt rules, and set_default_track_preset with the template that reads it. Its files
@@ -20725,6 +20734,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // left open and then opens template projects of its own; every section after it opens
     // its own project.
     runUserPresetSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Plugin editors close before their plugin's place goes: remove_track and every Edit
+    // swap (new_project, open_project, reload). Opens its own projects.
+    runEditorLifetimeSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
@@ -21938,9 +21954,12 @@ int runLatencyCalibrationSmoke (MoshEngine& eng, MoshOps& ops)
     check (ok (cmd (ops, "move_clip", objN ({{ "clipId", clickId }, { "start", 1.0 }}))), "click moved to 1.0 s");
 
     // Where the click landed on `trackId`: the first clip's WAV, first sample over the floor,
-    // as an error against 1.0 s. Returns the landed clip's id.
+    // as an error against 1.0 s. Returns the landed clip's id; the error is left in
+    // lastLandingErrorMs (NaN when nothing landed).
+    double lastLandingErrorMs = std::numeric_limits<double>::quiet_NaN();
     auto checkLanding = [&] (const String& trackId, const String& suffix) -> String
     {
+        lastLandingErrorMs = std::numeric_limits<double>::quiet_NaN();
         var landed;
         {
             auto snap = ops.snapshot();
@@ -21979,6 +21998,7 @@ int runLatencyCalibrationSmoke (MoshEngine& eng, MoshOps& ops)
             {
                 const double onsetEditSeconds = clipStart + ((double) onset / reader->sampleRate - clipOffset);
                 const double errorMs = (onsetEditSeconds - 1.0) * 1000.0;
+                lastLandingErrorMs = errorMs;
                 std::cerr << "  ..   landed: clipStart=" << clipStart << " offset=" << clipOffset
                           << " onsetSample=" << onset << " onset=" << onsetEditSeconds
                           << " s error=" << errorMs << " ms\n";
@@ -22025,6 +22045,131 @@ int runLatencyCalibrationSmoke (MoshEngine& eng, MoshOps& ops)
     // ── 4. the calibrated take: record, then where did it land? ──
     const auto firstTakeClipId = recordTakeAndCheckLanding (0, {});
 
+    // ── 4b. (MOSH_LAT_MOSH_OTT=1) a take through Mosh OTT lands where a plain one does ──
+    // Friends round 2: Mosh OTT reports a real 2-sample lookahead. Tracktion must delay
+    // everything else by those 2 samples and land the take where the sound is heard. The
+    // 1 ms budget above cannot see 2 samples (0.04 ms), so two takes of a noise burst (one
+    // plain, one through Mosh OTT at Depth 0) are compared by cross-correlation (noise: one
+    // peak, where a tone's would repeat every cycle). Even at Depth 0 the crossover moves the
+    // burst a little; that is measured offline by running the burst's own WAV through
+    // moshfx::OTTCore (less its 2 samples), and the takes must differ by exactly it.
+    // Opt-in: it adds two takes and changes nothing in the default run.
+    bool firstTakeGone = false;
+    if (SystemStats::getEnvironmentVariable ("MOSH_LAT_MOSH_OTT", {}) == "1" && firstTakeClipId.isNotEmpty())
+    {
+        const String suffix (" (Mosh OTT)");
+        auto firstClipFile = [&] (const String& trackId)
+        {
+            auto tracksVar = ops.snapshot().getProperty ("tracks", var());
+            if (auto* tracks = tracksVar.getArray())
+                for (auto& t : *tracks)
+                    if (t.getProperty ("id", var()).toString() == trackId)
+                        if (auto* clips = t.getProperty ("clips", var()).getArray())
+                            if (! clips->isEmpty())
+                                return File (clips->getFirst().getProperty ("sourceFile", var()).toString());
+            return File();
+        };
+        auto readMono = [] (const File& f)
+        {
+            std::vector<float> out;
+            AudioFormatManager fm; fm.registerBasicFormats();
+            std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (f));
+            if (reader == nullptr || reader->lengthInSamples <= 0) return out;
+            AudioBuffer<float> buf ((int) reader->numChannels, (int) reader->lengthInSamples);
+            reader->read (&buf, 0, buf.getNumSamples(), 0, true, true);
+            out.assign (buf.getReadPointer (0), buf.getReadPointer (0) + buf.getNumSamples());
+            return out;
+        };
+        // Lag of b behind a in samples, to a fraction (parabola through the correlation peak).
+        auto lagOf = [] (const std::vector<float>& a, const std::vector<float>& b)
+        {
+            const int maxLag = 48, n = (int) jmin (a.size(), b.size());
+            std::vector<double> r;
+            for (int lag = -maxLag; lag <= maxLag; ++lag)
+            {
+                double sum = 0.0;
+                for (int i = maxLag; i + maxLag < n; ++i)
+                    sum += (double) b[(size_t) i] * (double) a[(size_t) (i - lag)];
+                r.push_back (sum);
+            }
+            int best = 1;
+            for (int k = 1; k + 1 < (int) r.size(); ++k)
+                if (r[(size_t) k] > r[(size_t) best]) best = k;
+            const double y0 = r[(size_t) best - 1], y1 = r[(size_t) best], y2 = r[(size_t) best + 1];
+            const double den = y0 - 2.0 * y1 + y2;
+            return (double) (best - maxLag) + (std::abs (den) > 1.0e-30 ? 0.5 * (y0 - y2) / den : 0.0);
+        };
+
+        // The burst: 2 ms of seeded noise at 1.0 s in a 2.5 s file, on its own track; the
+        // click track is muted, and the first take is removed (it would play into the next).
+        const File noiseFile = eng.sessionDir().getChildFile ("lat-ott-noise.wav");
+        {
+            AudioBuffer<float> noise (1, (int) (2.5 * rate));
+            noise.clear();
+            Random random (0x5eed);
+            const int at = (int) rate, length = (int) (0.002 * rate);
+            for (int i = 0; i < length; ++i)
+                noise.setSample (0, at + i, (float) (0.25 * (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / (length - 1)))
+                                                     * (2.0 * random.nextDouble() - 1.0)));
+            noiseFile.deleteFile();
+            WavAudioFormat wav;
+            if (auto os = std::unique_ptr<FileOutputStream> (noiseFile.createOutputStream()))
+                if (std::unique_ptr<AudioFormatWriter> writer (wav.createWriterFor (os.get(), rate, 1u, 24, {}, 0)); writer != nullptr)
+                {
+                    os.release();
+                    writer->writeFromAudioSampleBuffer (noise, 0, noise.getNumSamples());
+                }
+        }
+        check (ok (cmd (ops, "remove_clip", args1 ("clipId", firstTakeClipId))), "first take removed" + suffix);
+        check (ok (cmd (ops, "set_track_mute", objN ({{ "trackId", clickTrackId }, { "mute", true }}))), "click track muted" + suffix);
+        const auto noiseTrackId = cmd (ops, "create_track", args1 ("name", "Noise"))["data"].getProperty ("trackId", var()).toString();
+        check (ok (cmd (ops, "import_clip", objN ({{ "trackId", noiseTrackId }, { "file", noiseFile.getFullPathName() }, { "startSeconds", 0.0 }}))),
+               "the noise burst on its own track" + suffix);
+        double crossoverLag = std::nan ("");
+        if (const auto burst = readMono (noiseFile); ! burst.empty())
+        {
+            moshfx::OTTCore core;
+            core.prepare (rate);
+            moshfx::OTTSettings settings;
+            settings.amount = 0.0f;
+            std::vector<float> l (burst), r (burst);
+            float* channels[2] = { l.data(), r.data() };
+            core.processBlock (channels, 2, (int) l.size(), settings);
+            crossoverLag = lagOf (burst, l) - (double) moshfx::OTTCore::latencySamples();
+        }
+        pump (500);
+
+        const auto plainClipId = recordTakeAndCheckLanding (0, " (noise burst, plain)");
+        const auto plainTake = readMono (firstClipFile (takeTrackId));
+        if (plainClipId.isNotEmpty())
+            check (ok (cmd (ops, "remove_clip", args1 ("clipId", plainClipId))), "plain noise take removed" + suffix);
+        check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", noiseTrackId }, { "type", "moshOTT" }}))), "Mosh OTT on the noise track" + suffix);
+        check (ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", noiseTrackId }, { "index", 0 }, { "paramIndex", 0 }, { "value", 0.0 }}))),
+               "Depth 0: the crossover and the lookahead, no dynamics" + suffix);
+        pump (800);   // the graph rebuild with the new latency
+        const auto ottClipId = recordTakeAndCheckLanding (0, " (noise burst through Mosh OTT)");
+        const auto ottTake = readMono (firstClipFile (takeTrackId));
+        if (! plainTake.empty() && ! ottTake.empty() && std::isfinite (crossoverLag))
+        {
+            const double lag = lagOf (plainTake, ottTake);
+            std::cerr << "  ..   take through Mosh OTT behind the plain take: " << lag << " samples (the crossover alone: "
+                      << crossoverLag << ")\n";
+            check (std::abs (lag - crossoverLag) < 0.5,
+                   "the take through Mosh OTT lands where the plain one did, give or take the crossover's own phase ("
+                       + String (lag, 2) + " samples behind; the crossover alone " + String (crossoverLag, 2)
+                       + "; uncompensated it would be " + String (crossoverLag + 2.0, 2) + ")");
+        }
+        else
+            check (false, "both noise takes and the offline reference read back" + suffix);
+        if (ottClipId.isNotEmpty())
+            check (ok (cmd (ops, "remove_clip", args1 ("clipId", ottClipId))), "OTT noise take removed" + suffix);
+        check (ok (cmd (ops, "set_track_mute", objN ({{ "trackId", noiseTrackId }, { "mute", true }})))
+                   && ok (cmd (ops, "set_track_mute", objN ({{ "trackId", clickTrackId }, { "mute", false }}))),
+               "noise track muted, click track back" + suffix);
+        firstTakeGone = true;
+        pump (500);
+    }
+
     // ── 5. arm, then record, with no message-loop turn in between ──
     // Any caller that arms and records back to back does this. Tracktion applies an arm on
     // the NEXT message-loop turn (te::InputDeviceInstance's deferred record-status update).
@@ -22035,7 +22180,8 @@ int runLatencyCalibrationSmoke (MoshEngine& eng, MoshOps& ops)
     // the audio callback that only goes wrong some of the time.
     const int busyMs = 150;
     check (ok (cmd (ops, "arm_track", objN ({{ "trackId", takeTrackId }, { "armed", false }}))), "take track disarmed");
-    check (ok (cmd (ops, "remove_clip", args1 ("clipId", firstTakeClipId))), "first take removed (it must not play into the second)");
+    if (! firstTakeGone)
+        check (ok (cmd (ops, "remove_clip", args1 ("clipId", firstTakeClipId))), "first take removed (it must not play into the second)");
     pump (500);   // everything above settles: only the arm below is still pending at Record
     auto rearm = cmd (ops, "arm_track", objN ({{ "trackId", takeTrackId }, { "armed", true }}));
     check (ok (rearm) && (bool) rearm["data"].getProperty ("applied", false), "take track re-armed");

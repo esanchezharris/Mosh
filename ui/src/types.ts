@@ -774,6 +774,21 @@ export type OutputRoute = "speakers" | "headphones" | "unknown";
  *  comes WITHOUT a snapshot_invalidated -- the listener does its own one refresh. */
 export type AudioRouteEvent = { outputRoute: OutputRoute; outputDevice: string };
 
+/** What the audio-stall watchdog saw (src/audio/AudioStallWatchdog.h): the audio callback
+ *  stopped coming back ("callback_stuck"), or it ran while the playhead stood still
+ *  ("playhead_stuck"). */
+export type AudioStallKind = "callback_stuck" | "playhead_stuck";
+
+/** The "audio_stall" event, sent once per stall episode with a snapshot_invalidated after
+ *  it. `reportPath` is the report the watchdog wrote. `recovered` is set here (store.ts) when
+ *  the "audio_stall_recovered" event {id} for it arrives: the audio came back by itself. */
+export type AudioStallEvent = { id: string; kind: AudioStallKind; reportPath: string; sinceMs: number; recovered?: boolean };
+
+/** snapshot.session.lastAudioStall: the newest stall nobody dismissed, this run's or a
+ *  previous one's (dismiss_audio_stall acknowledges it). `suspects` are the third-party
+ *  plugins that were in the song; `recovered` is true once that episode ended. */
+export type AudioStallInfo = AudioStallEvent & { at: string; suspects?: string[] };
+
 export type AudioSelection = {
   type: string;
   outputDevice: string;
@@ -1160,6 +1175,8 @@ export type Snapshot = {
     // the engine refuses every transactional skill batch, so the notice must be able to see it;
     // it needs no crash, so it is independent of recoveryAvailable. Absent when nothing blocks.
     unresolvedTransactions?: { count: number; ids: string[] };
+    // Friends round 2 — an audio stall nobody dismissed yet (additive; absent when none).
+    lastAudioStall?: AudioStallInfo;
     recentProjects?: { path: string; name: string }[]; // gap 2 — Recent list (newest-first)
     projectExtension?: string; // backend-owned project container extension (no leading dot)
     // SES-001 — the tempo MAP (additive; tempo/timeSig* above stay point 0).

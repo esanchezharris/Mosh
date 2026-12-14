@@ -11,6 +11,7 @@
 // looksLikeCommandLogRecord (only consumer here) moved into this TU's
 // anonymous namespace, verbatim.
 
+#include "audio/AudioStallWatchdog.h"
 #include "MoshOps.h"
 #include "BoundedRender.h"
 #include "files/DirectoryListing.h"
@@ -440,6 +441,7 @@ juce::var MoshOps::cmdReload (const juce::var& args)
     releaseAllVoices();                 // silence held notes while their Edit still exists
     unregisterAllMeterClients();        // old measurers are still valid here
     endGestureWindow();                 // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();          // an editor holds its plugin; the plugin must not outlive its Edit
     // PRJ-FMT — a newer-format file on disk is refused; the current Edit is kept untouched.
     if (auto refusal = eng.reloadFromFile(); refusal.isNotEmpty())   // reconcileMeterClients() re-registers next frame
     {
@@ -663,6 +665,7 @@ juce::var MoshOps::cmdImportLoraAdapter (const juce::var& args)
 // own sound) but not the master. Rate follows the project setting, else the device.
 juce::var MoshOps::cmdExportClipConsolidated (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     auto& edit = eng.edit();
     const auto clipId = args.getProperty ("clipId", var()).toString();
     auto* clip = findClip (clipId);
@@ -780,6 +783,8 @@ juce::var MoshOps::cmdExportClipConsolidated (const juce::var& args)
 
 juce::var MoshOps::cmdExportAudio (const juce::var& args)
 {
+    // The audio-stall watchdog holds off while this detaches or reopens the device.
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());
     auto& edit = eng.edit();
 
     // ── Format / extension resolution ────────────────────────────────────────
@@ -1164,6 +1169,7 @@ bool MoshOps::writeSilentStemFile (const juce::File& dest, juce::AudioFormat* fo
 // ─────────────────────────────────────────────────────────────────────────────
 juce::var MoshOps::cmdExportStems (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     auto& edit = eng.edit();
 
     // ── Format / extension resolution (trimmed-down cmdExportAudio copy — stems
@@ -1756,6 +1762,7 @@ juce::String MoshOps::applyAudioDeviceSetup (const juce::var& args)
 
 juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     // Graceful degradation: a HEADLESS / no-audio session has no device to drive.
     // Log the failed attempt (undoable:false) so the JSONL trail records it, then
     // return a real, honest error (NOT a crash). The DEGRADED state (audio was
@@ -1826,6 +1833,7 @@ juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
 
 juce::var MoshOps::cmdRetryAudioDevice (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     // AUD-017 — the recovery half of the bounded device open. When startup could not
     // open the device inside its timeout the app runs WITHOUT audio and says so
     // (snapshot.session.audioDeviceError); this lets the user fix the hardware and get
@@ -1855,6 +1863,7 @@ juce::var MoshOps::cmdRetryAudioDevice (const juce::var& args)
 
 juce::var MoshOps::cmdSetBufferSize (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     // Thin convenience wrapper = a bufferSize-only device-setup. Maps 1:1 to a UI
     // control; shares the no-device guard + non-undoable logging. Logs exactly ONE
     // JSONL line under set_buffer_size (it applies the setup directly, not via
@@ -1961,6 +1970,7 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
     }
 
     endGestureWindow();                    // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();             // an editor holds its plugin; the plugin must not outlive its Edit
     eng.newProject (file);                 // stops transport + frees ctx before swap, re-points retriever
     logFile = eng.sessionDir().getChildFile ("mosh-log.jsonl");
     invalidateCommandLogCache();
@@ -2127,6 +2137,7 @@ juce::var MoshOps::openProjectFile (const File& file, const juce::var& args, con
     closeBatchForEditSwap();
     unregisterAllMeterClients();           // old measurers valid here; dead after the swap
     endGestureWindow();                    // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();             // an editor holds its plugin; the plugin must not outlive its Edit
     // PRJ-FMT — a newer-format file is refused; the current project stays loaded + saveable.
     if (auto refusal = eng.openProject (file); refusal.isNotEmpty())  // else: stops transport + frees ctx before swap
     {

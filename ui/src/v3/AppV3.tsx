@@ -9,6 +9,7 @@ import { useNativeContextMenuGuard } from "../hooks/useNativeContextMenuGuard";
 import { formatPeerError } from "../multiplayer/peerErrors";
 import { RecoveryNotice } from "../ui/RecoveryNotice";
 import { AudioDeviceNotice } from "../ui/AudioDeviceNotice";
+import { AudioStallNotice } from "./AudioStallNotice";
 import { FeltWrongDialog } from "../ui/FeltWrongDialog";
 import { MissingMediaBanner } from "../ui/MissingMediaBanner";
 import { useV3 } from "./shellState";
@@ -80,6 +81,7 @@ export function AppV3() {
       {displayError && <WorkspaceNotice text={displayError} guard={isGuardNote(lastError)} />}
       <RecoveryNotice compact />
       <AudioDeviceNotice />
+      <AudioStallNotice />
       <MissingMediaBanner />
       <FeltWrongDialog />
       <div className={`body${posture === "booth" ? " booth-morph" : ""}`}>

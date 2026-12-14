@@ -54,6 +54,10 @@ public:
     void setRemoteStopHandler (RemoteHandler h) { remoteStopHandler = std::move (h); }
     void setRemoteStatusProvider (RemoteStatusProvider p) { remoteStatusProvider = std::move (p); }
     void setBrainRuntimeStatusProvider (RuntimeStatusProvider p) { brainRuntimeStatusProvider = std::move (p); }
+    /** The audio-stall notice's "Reveal report" (MoshOps::revealAudioStallReport): shows
+        the pending report in Finder. Not a command; it changes nothing and takes no path
+        from the page. */
+    void setRevealAudioStallReportHandler (RuntimeStatusProvider p) { revealAudioStallReportHandler = std::move (p); }
     /** Owner-driven Local AI switch. The brain no longer starts itself at launch
         (OwnerRuntimeConfig::autoStart defaults false), so these are how it is
         turned on and off during a session. Both return the runtime status. */
@@ -121,6 +125,7 @@ private:
     RemoteHandler     remoteStopHandler;
     RemoteStatusProvider remoteStatusProvider;
     RuntimeStatusProvider brainRuntimeStatusProvider;
+    RuntimeStatusProvider revealAudioStallReportHandler;
     RuntimeStatusProvider brainRuntimeStartHandler;
     RuntimeStatusProvider brainRuntimeStopHandler;
     RuntimeStatusProvider aiToolsStatusProvider;

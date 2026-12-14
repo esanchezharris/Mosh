@@ -7,6 +7,7 @@
 #include "app/RecentMenuSignature.h"
 #include "app/SelfTest.h"
 #include "app/LiveInstrumentSmoke.h"
+#include "app/MasterPluginRemoveSmoke.h"
 #include "engine/AudioDeviceStartup.h"
 #include "app/SparkleUpdater.h"
 #include "engine/MoshEngine.h"
@@ -163,6 +164,9 @@ public:
         const bool goldenSelfTest = commandLine.contains ("--golden-selftest");
         const bool liveAudioSmoke = commandLine.contains ("--live-audio-smoke");
         const bool liveInstrumentSmoke = commandLine.contains ("--live-instrument-smoke");
+        // Friends round 2 — the master-chain removal stall, reproduced on a real device
+        // (src/app/MasterPluginRemoveSmoke.h; driven by scripts/master-plugin-remove-gate.sh).
+        const bool masterPluginRemoveSmoke = commandLine.contains ("--master-plugin-remove-smoke");
         // REC-002 — live MIDI capture end-to-end. Needs a REAL device (no device ⇒ no
         // input instances ⇒ the routing fork is never taken), so it joins liveAudio below.
         const bool midiRecordSmoke = commandLine.contains ("--midi-record-smoke");
@@ -188,7 +192,7 @@ public:
                           || commandLine.contains ("--demo5")
                           || commandLine.contains ("--demo6");
         const bool envNoAudio = juce::SystemStats::getEnvironmentVariable ("MOSH_NO_AUDIO", "0") == "1";
-        const bool liveAudio = liveAudioSmoke || liveInstrumentSmoke || midiRecordSmoke || recordHoldSmoke || latencyCalibrationSmoke || v3VocalSmoke || v3BoothSmoke || chordsStress || directReimagineAudioSmoke || disarmAfterExportSmoke;
+        const bool liveAudio = liveAudioSmoke || liveInstrumentSmoke || masterPluginRemoveSmoke || midiRecordSmoke || recordHoldSmoke || latencyCalibrationSmoke || v3VocalSmoke || v3BoothSmoke || chordsStress || directReimagineAudioSmoke || disarmAfterExportSmoke;
         const bool headless = undoSelfTest || goldenSelfTest
                            || commandLine.contains ("--selftest")
                            || audioRecoverySmoke || audioRecoveryIsolationSmoke;
@@ -240,7 +244,7 @@ public:
         modes.selfTest       = commandLine.contains ("--selftest");   // also true for --selftest-undo
         modes.undoSelfTest   = undoSelfTest;                          // ...so undo is matched FIRST
         modes.goldenSelfTest = goldenSelfTest;
-        modes.liveAudioSmoke = liveAudioSmoke || liveInstrumentSmoke || v3VocalSmoke || v3BoothSmoke || chordsStress || directReimagineAudioSmoke || disarmAfterExportSmoke;
+        modes.liveAudioSmoke = liveAudioSmoke || liveInstrumentSmoke || masterPluginRemoveSmoke || v3VocalSmoke || v3BoothSmoke || chordsStress || directReimagineAudioSmoke || disarmAfterExportSmoke;
         modes.midiRecordSmoke = midiRecordSmoke;
         modes.scanDeep       = scanDeep;
         modes.runScript      = runScript;
@@ -592,6 +596,14 @@ public:
             return;
         }
 
+        if (masterPluginRemoveSmoke)
+        {
+            const int fails = runMasterPluginRemoveSmoke (*engine, *moshOps);
+            setApplicationReturnValue (fails);
+            quit();
+            return;
+        }
+
         if (latencyCalibrationSmoke)
         {
             const int fails = runLatencyCalibrationSmoke (*engine, *moshOps);
@@ -684,6 +696,7 @@ public:
             return MoshOps::clipAnalysisResult (clipId, juce::File (filePath));
         });
         bridge.setSnapshotProvider([this] { return moshOps->snapshot(); });
+        bridge.setRevealAudioStallReportHandler ([this] { return moshOps->revealAudioStallReport(); });
         bridge.setRemoteStartHandler ([this] (const juce::var& args) { return remoteServer->startPairing (args); });
         bridge.setRemoteStopHandler  ([this] (const juce::var&) { return remoteServer->stopServer(); });
         bridge.setRemoteStatusProvider ([this] { return remoteServer->status(); });

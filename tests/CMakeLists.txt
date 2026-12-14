@@ -42,6 +42,9 @@ target_sources(MoshTests PRIVATE
     # Low/high-pass slope: the Butterworth cascade MoshLowPassPlugin runs
     # (plugins/moshfx/MoshFilterDesign.h, header-only, juce_audio_basics).
     test_lowpass_design.cpp
+    # The audio-stall watchdog's detectors, frame walk, report and pending reader
+    # (src/audio/AudioStallDetector.h, header-only, juce_core).
+    test_audio_stall.cpp
     # Offline tempo estimate behind detect_clip_bpm (src/audio/BpmEstimate.h, header-only).
     test_bpm_estimate.cpp
     # Offline key estimate behind detect_clip_analysis (src/audio/KeyEstimate.h, header-only).

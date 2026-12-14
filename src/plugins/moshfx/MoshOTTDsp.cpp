@@ -72,7 +72,6 @@ void OTTCore::prepare (double newSampleRate)
         butterworth (kOttCrossoverHz[x], sampleRate, true, highpass[x].b0, highpass[x].b1, highpass[x].b2, highpass[x].a1, highpass[x].a2);
     }
     detectorCoeff = 1.0 - std::exp (-1.0 / (kOttDetectorMs * 0.001 * sampleRate));
-    predictCoeff = 1.0 - std::exp (-(double) kOttPredictSamples / (kOttDetectorMs * 0.001 * sampleRate));
     smoothCoeff = 1.0 - std::exp (-1.0 / (kSmoothingMs * 0.001 * sampleRate));
     reset();
 }
@@ -80,6 +79,11 @@ void OTTCore::prepare (double newSampleRate)
 void OTTCore::reset()
 {
     channelState = {};
+    for (auto& channel : delayLine)
+        for (auto& band : channel)
+            for (auto& sample : band)
+                sample = 0.0;
+    delayPos = 0;
     for (int b = 0; b < 3; ++b)
         power[b] = held[b] = 0.0;
     primed = false;
@@ -123,12 +127,9 @@ void OTTCore::processBlock (float* const* channels, int numChannels, int numSamp
                                         std::clamp (finiteOr (settings.highThresholdDb, 0.0), -200.0, 200.0) };
     // The hold falls by a fixed number of dB per sample: a fixed factor on the power.
     const double timeMs = std::max (1.0e-3, finiteOr (settings.timeMs, kOttTimeRefMs));
-    double fall[3], fallAhead[3];
+    double fall[3];
     for (int b = 0; b < 3; ++b)
-    {
         fall[b] = std::exp (-(kOttReleaseDbPerMs[b] * (kOttTimeRefMs / timeMs) * 1000.0 / sampleRate) * 2.0 * kLn10Over20);
-        fallAhead[b] = std::pow (fall[b], (double) kOttPredictSamples);
-    }
 
     if (! primed)
     {
@@ -191,18 +192,25 @@ void OTTCore::processBlock (float* const* channels, int numChannels, int numSamp
             power[b] += detectorCoeff * (p - power[b]);
             held[b] = std::max (power[b], held[b] * fall[b]);
             peakPower[b] = std::max (peakPower[b], held[b]);
-            // What the detector would read kOttPredictSamples from now if the band held
-            // its present power: the stand-in for the reference's lookahead.
-            const double ahead = std::max (power[b] + predictCoeff * (p - power[b]), held[b] * fallAhead[b]);
-            const double levelDb = 10.0 * std::log10 (ahead) + kDbPerLog2;
+            // The detector has seen kOttLookaheadSamples more than the audio it gains.
+            const double levelDb = 10.0 * std::log10 (held[b]) + kDbPerLog2;
             dyn[b] = ottDynamicGainDb (b, levelDb, depth, upwardNow, downwardNow, thresholdNow[b]);
             gain[b] = ampOfDb (dyn[b]) * (1.0 + depth * makeupK[b]) * bandGain[b] * drive;
         }
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
-            const double dry = bands[ch][0] + bands[ch][1] + bands[ch][2];
-            const double wet = bands[ch][0] * gain[0] + bands[ch][1] * gain[1] + bands[ch][2] * gain[2];
+            // The lookahead: swap this sample's bands into the ring and take out the ones
+            // from kOttLookaheadSamples ago. Dry and wet both come from the delayed bands.
+            double delayed[3];
+            for (int b = 0; b < 3; ++b)
+            {
+                auto& slot = delayLine[ch][b][delayPos];
+                delayed[b] = slot;
+                slot = bands[ch][b];
+            }
+            const double dry = delayed[0] + delayed[1] + delayed[2];
+            const double wet = delayed[0] * gain[0] + delayed[1] * gain[1] + delayed[2] * gain[2];
             double out = (dry + (wet - dry) * mix) * outGain;
             // Not a number, or a decaying tail so small a float could only hold it as a
             // denormal: silence. (The filters' own states are doubles; the plugin runs this
@@ -214,6 +222,7 @@ void OTTCore::processBlock (float* const* channels, int numChannels, int numSamp
                 out = std::clamp (out, (double) -kOttSanityClamp, (double) kOttSanityClamp);
             channels[ch][i] = (float) out;
         }
+        delayPos = (delayPos + 1) % kOttLookaheadSamples;
     }
 
     meter.dynamicsRan = depthTarget > 0.0001;

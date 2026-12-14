@@ -19,6 +19,7 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
   reload: "discards unsaved changes back to the last save — a data-loss gate that stays human",
   recover_session: "crash-recovery acceptance is an explicit human decision",
   discard_recovery: "throwing away a recovery point is an explicit human decision",
+  dismiss_audio_stall: "acknowledging the audio-stopped notice is the producer's own reading of a report about this Mac; it edits nothing in the song",
   list_recording_residue: "CAP-001 — read-only feed for the recovery notice's orphan-take list",
   adopt_recording_residue: "CAP-001 — landing a take the crash left on disk is an explicit human decision from the recovery notice",
   quarantine_recording_residue: "CAP-001 — setting a torn take aside (renamed, never deleted) is an explicit human decision from the recovery notice",

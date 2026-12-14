@@ -49,6 +49,9 @@ LockManager::Scope LockManager::classify (const juce::String& command)
         "stop_audition", "export_audio", "export_stems", "export_clip_consolidated", "save", "reload", "save_as", "rename_project", "new_project",
         // CAP-001 — local file recovery: reads/renames under the project dir, never a track edit.
         "list_recording_residue", "adopt_recording_residue", "quarantine_recording_residue",
+        // Friends round 2 — acknowledging this Mac's audio-stall notice: a line in the local
+        // logs, no Edit state, nothing a peer could hold.
+        "dismiss_audio_stall",
         "open_project", "set_transport", "stop_recording", "undo", "redo",
         // MOSHI-LOOP — the phone-pad / Booth recording loop. Same posture as
         // set_transport/stop_recording directly above: these drive the LOCAL transport

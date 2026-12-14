@@ -7,16 +7,18 @@
 // mirror the tool's (tools/ott-measure/main.cpp), so a difference here is a difference in
 // the DSP, not in how it was measured.
 //
-// Two deliberate differences from the measured plugin are pinned rather than hidden: Mosh
-// OTT has no latency (the reference's audio is two samples behind its gain), and it holds
-// its output at +12 dBFS as a fault guard (the reference has no ceiling at all), so the few
-// fixture points whose output would pass +11.5 dBFS are skipped, and counted.
+// Like the measured plugin, Mosh OTT runs its audio two samples behind its detector (a real
+// lookahead, reported as 2 samples of latency). One deliberate difference is pinned rather
+// than hidden: it holds its output at +12 dBFS as a fault guard (the reference has no
+// ceiling at all), so the few fixture points whose output would pass +11.5 dBFS are
+// skipped, and counted.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
 #include <juce_core/juce_core.h>
 
 #include "plugins/moshfx/MoshFxDsp.h"
+#include "../tools/ott-measure/TransientStimuli.h"
 
 #include <algorithm>
 #include <cmath>
@@ -582,40 +584,103 @@ TEST_CASE ("Mosh OTT release: a fixed number of dB per millisecond, slower with 
     CHECK (slopeDbPerMs (1, 500.0, 60.0) == Catch::Approx (0.1341 * 0.99 * 2.0).epsilon (0.03));
 }
 
-TEST_CASE ("Mosh OTT's gain looks two samples ahead, standing in for the reference's lookahead", "[moshfx][ott][reference]")
+TEST_CASE ("Mosh OTT looks two samples ahead: the audio is delayed, the detector is not", "[moshfx][ott][reference]")
 {
-    // The measured plugin delays its audio two samples behind its gain. Mosh OTT has no
-    // latency, so instead its gain is the law at what the detector WILL read two samples
-    // on if the band holds its present power. One sample per block: the meter's level is
-    // the detector now, its gain is the gain applied now.
+    const auto& ref = fixture ("reference-48k.json");
+    REQUIRE (mosh::moshfx::kOttLookaheadSamples == 2);
+    REQUIRE (OTTCore::latencySamples() == (int) ref["reportedLatencySamples"]);
+
+    // An impulse comes out where the reference's does, at every Depth, Mix and block size.
+    for (const double depth : { 0.0, 0.5, 1.0 })
+        for (const int block : { 1, 3, 512 })
+        {
+            auto s = full();
+            s.amount = (float) depth;
+            Stereo io (256);
+            io.l[0] = io.r[0] = 0.25f;
+            OTTCore core;
+            core.prepare (48000.0);
+            run (core, io, s, block);
+            size_t first = 0;
+            while (first < io.size() && std::abs (io.l[first]) < 1.0e-6f) ++first;
+            INFO ("Depth " << depth << ", block " << block);
+            CHECK ((int) first == (int) ref["neutral"]["defaults"]["impulseFirstSample"]);
+        }
+
+    // One sample per block: the meter's level is the detector after this sample, and its
+    // gain is what this block's output sample got. That output sample is the input from
+    // two samples ago, so a hit's first samples leave already turned down by the detector
+    // that has heard two more of them.
     auto s = isolate (full (0.0, 1.0), 1);
-    OTTCore core;
+    auto flat = s;
+    flat.upward = flat.downward = 0.0f;   // same path, no dynamics
+    OTTCore core, flatCore;
     core.prepare (48000.0);
+    flatCore.prepare (48000.0);
     auto in = tone (200.0, -6.0, 0.05);
-    std::vector<double> level, gain;
+    auto ref2 = in;
+    std::vector<double> level, gain, ratio;
     for (size_t i = 0; i < in.size(); ++i)
     {
         float* channels[2] = { in.l.data() + i, in.r.data() + i };
         core.processBlock (channels, 2, 1, s);
+        float* flatChannels[2] = { ref2.l.data() + i, ref2.r.data() + i };
+        flatCore.processBlock (flatChannels, 2, 1, flat);
         level.push_back (dbOf (core.lastBlockMeter().peakEnvelope[1]));
         gain.push_back (core.lastBlockMeter().gainDb[1]);
+        ratio.push_back (std::abs (ref2.l[i]) > 1.0e-4f ? dbOf (std::abs ((double) in.l[i] / (double) ref2.l[i])) : std::nan (""));
     }
-    // While the cut is coming on (the first 10 ms), the gain is far nearer the law at the
-    // level two samples later than the law at the level now.
-    double fromNow = 0.0, fromTwoOn = 0.0;
-    for (size_t i = 24; i + 2 < 480; ++i)
+    double worstLaw = 0.0, worstApplied = 0.0;
+    int compared = 0;
+    for (size_t i = 24; i < 480; ++i)
     {
-        const double now = mosh::moshfx::ottDynamicGainDb (1, level[i], 1.0, 0.0, 1.0, 0.0);
-        const double twoOn = mosh::moshfx::ottDynamicGainDb (1, level[i + 2], 1.0, 0.0, 1.0, 0.0);
-        fromNow += std::abs (gain[i] - now);
-        fromTwoOn += std::abs (gain[i] - twoOn);
+        worstLaw = std::max (worstLaw, std::abs (gain[i] - mosh::moshfx::ottDynamicGainDb (1, level[i], 1.0, 0.0, 1.0, 0.0)));
+        if (std::isfinite (ratio[i]))
+        {
+            worstApplied = std::max (worstApplied, std::abs (ratio[i] - gain[i]));
+            ++compared;
+        }
     }
-    INFO ("summed distance from the law now: " << fromNow << " dB; from the law two samples on: " << fromTwoOn << " dB");
-    CHECK (fromNow > 1.0);
-    CHECK (fromTwoOn < 0.25 * fromNow);
-    // Settled, the two are the same thing.
-    CHECK (gain.back() == Catch::Approx (mosh::moshfx::ottDynamicGainDb (1, level.back(), 1.0, 0.0, 1.0, 0.0)).margin (0.05));
-    CHECK (mosh::moshfx::kOttPredictSamples == 2);
+    INFO ("gain vs the law at the detector now: " << worstLaw << " dB; applied vs metered: " << worstApplied << " dB over " << compared);
+    CHECK (worstLaw < 1.0e-4);        // no prediction any more: the law at what was heard
+    CHECK (compared > 300);
+    CHECK (worstApplied < 0.01);      // and that gain lands on the delayed sample
+}
+
+TEST_CASE ("Mosh OTT: drum hits' sample peaks match the reference's (transients)", "[moshfx][ott][reference]")
+{
+    // tests/fixtures/ott/reference-48k.json "transients": the installed plugin measured with
+    // tools/ott-measure --only transients on the same stimuli (TransientStimuli.h).
+    auto* cases = fixture ("reference-48k.json")["transients"]["cases"].getArray();
+    REQUIRE (cases != nullptr);
+    REQUIRE (cases->size() == 8);
+    double worstPeak = 0.0, worstOnset = 0.0;
+    juce::String wherePeak, whereOnset;
+    for (const auto& c : *cases)
+    {
+        const auto id = c["id"].toString();
+        int which = -1;
+        for (int k = 0; k < 4; ++k)
+            if (id.startsWith (juce::String (ottmeasure::kHitName[k]) + "/")) which = k;
+        REQUIRE (which >= 0);
+        const double depthPct = id.fromLastOccurrenceOf ("depth", false, false).getDoubleValue();
+        // The tool's knobs: Depth, Output 0 dB, everything else the plugin's defaults.
+        const double thr[3] = { 100.0, 100.0, 100.0 }, g[3] = { 0.0, 0.0, 0.0 };
+        auto s = settingsOf (depthPct, 100.0, 100.0, 100.0, thr, g);
+        s.sanityClamp = false;
+        const auto mono = ottmeasure::transientStimulus (which);
+        Stereo io (mono.size());
+        io.l = io.r = mono;
+        const auto out = processed (io, s);
+        const auto peaks = ottmeasure::transientPeaks (out.l);
+        const double dPeak = std::abs (peaks.peakDb - (double) c["peakDb"]);
+        const double dOnset = std::abs (peaks.onsetPeakDb - (double) c["onsetPeakDb"]);
+        if (dPeak >= worstPeak) { worstPeak = dPeak; wherePeak = id + ": Mosh " + juce::String (peaks.peakDb, 2) + ", reference " + c["peakDb"].toString(); }
+        if (dOnset >= worstOnset) { worstOnset = dOnset; whereOnset = id + ": Mosh " + juce::String (peaks.onsetPeakDb, 2) + ", reference " + c["onsetPeakDb"].toString(); }
+    }
+    INFO ("worst sample peak: " << worstPeak << " dB (" << wherePeak << "); worst onset peak: " << worstOnset << " dB (" << whereOnset << ")");
+    CHECK (worstPeak <= 0.25);
+    CHECK (worstOnset <= 0.25);
 }
 
 TEST_CASE ("Mosh OTT smooths a moved knob over 20 ms instead of stepping the audio", "[moshfx][ott]")

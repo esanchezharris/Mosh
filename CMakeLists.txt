@@ -283,6 +283,7 @@ if (MOSH_BUILD_APP)
         src/app/WebViewShell.cpp
         src/app/SelfTest.cpp
         src/app/LiveInstrumentSmoke.cpp
+        src/app/MasterPluginRemoveSmoke.cpp
         src/app/selftest/MultiplayerAudioRefSelfTest.cpp
         src/app/selftest/VocalPresetSelfTest.cpp
         src/app/selftest/TunedLeadPresetSelfTest.cpp
@@ -290,6 +291,7 @@ if (MOSH_BUILD_APP)
         src/app/selftest/UserPresetSelfTest.cpp
         src/app/selftest/MoshGateSelfTest.cpp
         src/app/selftest/MoshOttSelfTest.cpp
+        src/app/selftest/AudioStallSelfTest.cpp
         src/app/selftest/RecordingTargetSelfTest.cpp
         src/app/selftest/PluginPanelsSelfTest.cpp
         src/app/selftest/PluginSandboxSelfTest.cpp
@@ -317,6 +319,9 @@ if (MOSH_BUILD_APP)
         # Speakers or headphones (OutputRoute.h is the pure classifier); the CoreAudio
         # listeners behind the audio_route event. A stub off macOS.
         src/audio/MacOutputRouteWatcher.cpp
+        # The audio-stall watchdog: heartbeat, detectors, stack capture, one report per
+        # stall (AudioStallDetector.h is the pure, unit-tested half).
+        src/audio/AudioStallWatchdog.cpp
         # Opt-in, privacy-respecting crash reporting + telemetry (self-contained
         # module; see docs/telemetry/PRIVACY.md). Installed from ONE line at the
         # top of Main.cpp's initialise().
@@ -342,6 +347,7 @@ if (MOSH_BUILD_APP)
         src/moshops/MoshOps.Loop.cpp
         src/moshops/MoshOps.RecWave.cpp
         src/moshops/MoshOps.AudioRoute.cpp
+        src/moshops/MoshOps.AudioStall.cpp
         src/moshops/MoshOps.Clips.cpp
         src/moshops/MoshOps.Tracks.cpp
         src/moshops/MoshOps.TempoProject.cpp

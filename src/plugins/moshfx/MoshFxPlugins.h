@@ -114,7 +114,11 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshAutoTunePlugin)
 };
 
-class MoshOTTPlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered
+// Mosh OTT (moshfx::OTTCore). Its audio runs kOttLookaheadSamples (2) behind its detector,
+// as the measured plugin's does, and it reports those 2 samples so Tracktion compensates
+// them in playback and on recorded takes. Like AutoTune, a bypassed built-in is not delayed
+// by Tracktion, so a bypassed OTT reports zero and a bypass change rebuilds the graph.
+class MoshOTTPlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered, private juce::Timer
 {
 public:
     static const char* xmlTypeName;
@@ -133,6 +137,8 @@ public:
     int getNumOutputChannelsGivenInputs (int n) override { return n; }
     void restorePluginStateFromValueTree (const juce::ValueTree&) override;
     juce::var describeMoshFx() const override;
+    double getLatencySeconds() override;
+    void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
     /** `{ bands: [{levelDb, gainDb}] x3 (low, mid, high), clipped }` — see MoshLiveMetered. */
     juce::var takeLiveMeters() override;
 
@@ -140,6 +146,19 @@ public:
         ranges unchanged, so stored projects and automation still mean what they meant);
         7-12 arrived with the measured DSP. The snapshot publishes at most 16 per plugin. */
     static constexpr int kNumParams = 13;
+
+    /** Selftest: a bypass change starts a timer that restarts playback so the graph reads
+        the new latency. Whether that restart is still to come, how many have run, and the
+        timer's step run now (`pretendRecording` stands in for a take rolling, which a
+        headless run cannot start: the restart must wait). */
+    bool latencyRestartPendingForSelfTest() const { return isTimerRunning(); }
+    int latencyRestartsForSelfTest() const noexcept { return latencyRestarts; }
+    void runLatencyRestartForSelfTest (bool pretendRecording)
+    {
+        pretendRecordingForSelfTest = pretendRecording;
+        timerCallback();
+        pretendRecordingForSelfTest = false;
+    }
 
 private:
     juce::CachedValue<float> amountValue, timeValue, lowGainValue, midGainValue, highGainValue, mixValue, outputValue,
@@ -151,6 +170,11 @@ private:
     // maxima: band detector peaks (low, mid, high; linear), clipped (0/1).
     // latest: band gain change in dB (low, mid, high), dynamics ran (0/1).
     moshfx::LiveMeterLatch<4, 4> meter;
+    std::atomic<bool> pendingReset { false };   // set on re-enable; served on the audio thread
+    int latencyRestarts = 0;                    // message thread
+    bool pretendRecordingForSelfTest = false;
+
+    void timerCallback() override;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshOTTPlugin)
 };

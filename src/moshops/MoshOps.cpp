@@ -434,12 +434,14 @@ MoshOps::MoshOps (MoshEngine& engineToUse)
             runOrHoldMpApply ([this, msg] { cmdMpApplyStructural (msg); });
         });                                                                             // structural
     refreshMpStemDir();
+    wireAudioStallWatchdog();
 }
 
 MoshOps::~MoshOps()
 {
     mosh::sandbox::setStateListener ({});
     eventSink = {};
+    unwireAudioStallWatchdog();   // the watchdog lives in the engine, which outlives this
     destroyOutputRouteWatcher();   // HAL listeners + the device-manager listener, before anything else goes
     cancelDirectRenders ("Application closing; inference may continue.");
     restoreDirectAuditions();
@@ -955,6 +957,7 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "reload")            return cmdReload (args);
     if (name == "recover_session")   return cmdRecoverSession (args);   // A3 — replay the crash tail
     if (name == "discard_recovery")  return cmdDiscardRecovery (args);  // A3 — drop the crash tail
+    if (name == "dismiss_audio_stall") return cmdDismissAudioStall (args);  // friends round 2 — the stall notice
     if (name == "open_without_plugins") return cmdOpenWithoutPlugins (args);  // FS-T2 — plugin-crash safe mode
     if (name == "add_render_layer")  return cmdAddRenderLayer (args);
     if (name == "move_clip")         return cmdMoveClip (args);
@@ -1308,6 +1311,7 @@ juce::var MoshOps::cmdUndo (const juce::var& args)
     if (did) { eng.markDirty(); ++editRevision_; }   // edit content changed → needs re-save (gap 1)
     if (did && rackBefore != pluginRackTopology (eng.edit()))
         synchronisePlaybackGraph();
+    if (did) closeEditorsWhosePluginLeft();   // an editor must not outlive its plugin's place
     logLine ("undo", args, did, did ? String() : String ("nothing to undo"), false);
     emitSnapshotInvalidated();
     return okResult ("undo", var (did));
@@ -1322,6 +1326,7 @@ juce::var MoshOps::cmdRedo (const juce::var& args)
     if (did) { eng.markDirty(); ++editRevision_; }   // edit content changed → needs re-save (gap 1)
     if (did && rackBefore != pluginRackTopology (eng.edit()))
         synchronisePlaybackGraph();
+    if (did) closeEditorsWhosePluginLeft();
     logLine ("redo", args, did, did ? String() : String ("nothing to redo"), false);
     emitSnapshotInvalidated();
     return okResult ("redo", var (did));
@@ -1383,6 +1388,7 @@ juce::var MoshOps::cmdJumpToHistory (const juce::var& args)
     }
 
     const int from = txnCursor_;
+    const auto rackBefore = pluginRackTopology (eng.edit());
     int undone = 0, redone = 0;
 
     while (txnCursor_ > destination)
@@ -1402,6 +1408,12 @@ juce::var MoshOps::cmdJumpToHistory (const juce::var& args)
 
     const bool arrived = (txnCursor_ == destination);
     if (undone > 0 || redone > 0) { eng.markDirty(); ++editRevision_; }
+    if (undone > 0 || redone > 0)
+    {
+        if (rackBefore != pluginRackTopology (eng.edit()))
+            synchronisePlaybackGraph();
+        closeEditorsWhosePluginLeft();
+    }
 
     logLine ("jump_to_history", args, arrived,
              arrived ? String() : String ("the undo history moved while jumping"), false);
@@ -3727,6 +3739,10 @@ juce::var MoshOps::snapshot()
         u->setProperty ("ids", ids);
         session->setProperty ("unresolvedTransactions", var (u));
     }
+    // Friends round 2 — an audio stall the producer has not dismissed (this run's or a
+    // previous one's): the newest audio-stalls.jsonl entry without an ack. Additive.
+    if (const auto stall = pendingAudioStall(); stall.isObject())
+        session->setProperty ("lastAudioStall", stall);
     if (eng.inSafeMode())
         session->setProperty ("safeModeActive", true);
     if (eng.wasPluginCrashSuspected())
@@ -5014,6 +5030,7 @@ juce::var MoshOps::cmdOpenWithoutPlugins (const juce::var& args)
 
     unregisterAllMeterClients();        // old measurers are still valid here; the Edit is about to swap
     endGestureWindow();                 // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();          // an editor holds its plugin; the plugin must not outlive its Edit
     int skipped = 0;
     if (auto refusal = eng.reloadInSafeMode (&skipped); refusal.isNotEmpty())
     {

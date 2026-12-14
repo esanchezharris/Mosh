@@ -322,7 +322,9 @@ const char* const kProbePresetJson = R"json({
     the table makes no promise this guard should hold them to. */
 bool isZeroLatencyProcessor (const String& type)
 {
-    for (auto* t : { "lowpass", "compressor", "softclip", "moshOTT", "moshGate" })
+    // Mosh OTT is not here since 2026-12-14: it has a real 2-sample lookahead and reports
+    // it (MoshOttSelfTest checks the report and the compensation).
+    for (auto* t : { "lowpass", "compressor", "softclip", "moshGate" })
         if (type == t)
             return true;
     return false;
