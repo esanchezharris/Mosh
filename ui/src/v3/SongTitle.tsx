@@ -37,10 +37,9 @@ export function SongTitle({ title }: { title: string }) {
     setEditing(false);
     const name = draft.trim();
     if (!name || name === title) { setDraft(title); return; }
-    const store = useStore.getState();
-    void store.exec("rename_project", { name }).then((r) => {
-      if (!r.ok) useStore.getState().setLastError(r.error ?? "could not rename the song");
-    });
+    // A refusal ("a song called … is already there") reaches the notice line through
+    // store.exec itself, like every other failed command.
+    void useStore.getState().exec("rename_project", { name });
   };
 
   if (editing) {

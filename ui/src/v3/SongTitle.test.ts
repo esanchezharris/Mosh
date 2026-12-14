@@ -98,13 +98,18 @@ describe("v3 song title (rename) + top bar", () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
-  it("a refused rename shows its reason in the notice line", async () => {
-    exec.mockResolvedValueOnce({ ok: false, error: 'a song called "other" is already there' });
+  // A refusal's reason reaches the notice line through store.exec (every failed command
+  // does); e2e/v3-session.spec.ts proves it on screen for rename_project.
+  it("Enter then the blur that follows sends one rename, not two", () => {
     const input = edit();
-    type(input, "other");
-    key(input, "Enter");
-    await act(async () => { await Promise.resolve(); });
-    expect(useStore.getState().lastError).toBe('a song called "other" is already there');
+    type(input, "Once");
+    // Enter and a blur in the same turn, before React re-renders the field away (focus
+    // moving to the title button can do this): the second end must not rename again.
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+    expect(exec.mock.calls).toEqual([["rename_project", { name: "Once" }]]);
   });
 
   it("a newer overlay above the field gets Escape first", () => {
