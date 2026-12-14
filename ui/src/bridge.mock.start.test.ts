@@ -330,8 +330,10 @@ describe("the Start page's commands (default seed)", () => {
     expect(d.template).toBe("vocal");
     expect(d.editFile).toMatch(/^\/mock\/untitled-/);
     const s = await snap();
-    expect(s.tracks.map((t) => [t.name, t.type])).toEqual([["Beat", "audio"], ["Lead vocal", "audio"], ["Lead vocal · Takes", "audio"], ["Ad-libs", "audio"]]);
-    expect(s.tracks[0]!.id).toBe(d.backingTrackId);
+    // Owner order and names (2026-12-13): Recording (the takes lane) on top, Beat at the bottom.
+    expect(s.tracks.map((t) => [t.name, t.type])).toEqual([["Recording", "audio"], ["Lead vocal", "audio"], ["Ad-libs", "audio"], ["Beat", "audio"]]);
+    expect(s.tracks[0]!.id).toBe(d.takesTrackId);
+    expect(s.tracks[3]!.id).toBe(d.backingTrackId);
     // The original keys still name the same tracks; every track has its own key too.
     expect([d.beatTrackId, d.leadTrackId]).toEqual([d.backingTrackId, d.vocalTrackId]);
     const adlib = s.tracks.find((t) => t.id === d.adlibTrackId)!;
@@ -342,12 +344,12 @@ describe("the Start page's commands (default seed)", () => {
     expect([d.leadPresetSource, d.adlibPresetSource]).toEqual(["bundled", "bundled"]);
     // Nothing to undo: the template is the starting state.
     await run("undo");
-    expect((await snap()).tracks.map((t) => t.name)).toEqual(["Beat", "Lead vocal", "Lead vocal · Takes", "Ad-libs"]);
+    expect((await snap()).tracks.map((t) => t.name)).toEqual(["Recording", "Lead vocal", "Ad-libs", "Beat"]);
     const vocal = s.tracks.find((t) => t.id === d.vocalTrackId)!;
     // The Takes lane is part of the song from the start: it holds the arm and the mic,
     // carries the Lead's chain, and is the phone remote's pair.
     const takes = s.tracks.find((t) => t.id === d.takesTrackId)!;
-    expect(takes.name).toBe("Lead vocal · Takes");
+    expect(takes.name).toBe("Recording");
     expect(takes.armed).toBe(true);
     expect(takes.monitor).toBe("automatic");
     expect(vocal.armed).toBe(false);
@@ -632,9 +634,10 @@ describe("the Start page's commands (default seed)", () => {
   });
 
   it("with no trackId and no newTrack the clip still lands on the first audio track (legacy)", async () => {
-    const tpl = (await run("new_project", { template: "vocal" })).data as { backingTrackId: string };
+    // Since 2026-12-14 the template's first track is its takes lane ("Recording").
+    const tpl = (await run("new_project", { template: "vocal" })).data as { takesTrackId: string };
     const r = await run("import_clip", { file: "/mock/beats/night-drive.wav", startSeconds: 0 });
-    expect(r.data).toMatchObject({ trackId: tpl.backingTrackId, createdTrack: false });
+    expect(r.data).toMatchObject({ trackId: tpl.takesTrackId, createdTrack: false });
   });
 
   it("an import into an empty session creates the track, in the same undo step", async () => {

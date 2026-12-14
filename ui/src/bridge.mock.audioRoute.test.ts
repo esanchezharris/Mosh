@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
-  __mockOutputHardwareChangedForTests, __resetMockForTests, mockExecute, mockOnEvent,
+  __mockOutputHardwareChangedForTests, __mockOutputReturnedForTests, __resetMockForTests, mockExecute, mockOnEvent,
   mockOutputRouteFor, mockSnapshot,
 } from "./bridge.mock";
 import type { AudioRouteEvent, CommandResult, Snapshot } from "./types";
@@ -94,5 +94,38 @@ describe("bridge mock: the output route", () => {
     expect(a.outputDevice).toBe("MacBook Pro Speakers");
     expect(a.outputRoute).toBe("speakers");
     expect(a.intendedOutputDevice).toBeUndefined();
+  });
+
+  // Friends round 2 (START-speakers): headphones open at launch, never picked by hand. The
+  // unplug makes them the intention (native lostOutputToAdopt), so the replug re-opens them.
+  it("the lost output becomes the intention, and plugging it back in re-opens it", async () => {
+    __mockOutputHardwareChangedForTests("External Headphones");     // open, as at launch
+    expect((await audio()).intendedOutputDevice).toBeUndefined();   // opened, never picked
+    __mockOutputHardwareChangedForTests("MacBook Pro Speakers");     // pulled: JUCE falls back
+    let a = await audio();
+    expect(a.outputRoute).toBe("speakers");
+    expect(a.intendedOutputDevice).toBe("External Headphones");
+    const listed = (await exec("list_audio_devices")).data as { types: { outputs: string[] }[] };
+    expect(listed.types[0].outputs).toEqual(["MacBook Pro Speakers"]);   // gone from the list
+    const heard = listen();
+    __mockOutputReturnedForTests("External Headphones");
+    heard.off();
+    a = await audio();
+    expect(a.outputDevice).toBe("External Headphones");
+    expect(heard.routes).toEqual([{ outputRoute: "headphones", outputDevice: "External Headphones" }]);
+  });
+
+  it("an intention on file is never replaced by a loss; a returning output that is not it stays closed", async () => {
+    await exec("set_audio_device", { outputDevice: "MacBook Pro Speakers" });
+    __mockOutputHardwareChangedForTests("External Headphones");
+    __mockOutputHardwareChangedForTests("MacBook Pro Speakers");
+    expect((await audio()).intendedOutputDevice).toBe("MacBook Pro Speakers");
+    __mockOutputReturnedForTests("External Headphones");
+    expect((await audio()).outputDevice).toBe("MacBook Pro Speakers");
+  });
+
+  it("set_audio_device answers with the selection it opened, route included (as native)", async () => {
+    const r = await exec("set_audio_device", { outputDevice: "External Headphones" });
+    expect(r.data).toMatchObject({ outputDevice: "External Headphones", outputRoute: "headphones", intendedOutputDevice: "External Headphones" });
   });
 });
