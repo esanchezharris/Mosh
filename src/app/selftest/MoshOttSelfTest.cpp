@@ -550,25 +550,28 @@ void runMoshOttSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTes
     }
 
     // Friends round 2: the lookahead is real latency, so it must be compensated. A take is a
-    // clip like any other once recorded; here the same short 10 kHz burst sits on two tracks,
+    // clip like any other once recorded; here the same short noise burst sits on two tracks,
     // one plain and one through Mosh OTT (Depth 0: the crossover and the lookahead, no
-    // dynamics), and the two stems must line up. The crossover's own phase delays a 10 kHz
-    // burst by a fraction of a sample; that fraction is measured by running the plain stem
+    // dynamics), and the two stems must line up. The crossover's own phase moves the burst a
+    // little (its all-pass sum is not a pure delay); that is measured by running the plain stem
     // through moshfx::OTTCore directly (minus its 2 samples), so the only thing left to
     // differ is whether Tracktion compensated the 2 samples. Uncompensated, the OTT stem
-    // would sit 2 samples late. (The live record path, a loopback take under a master Mosh
-    // OTT, is the owner-Mac half: docs/VERIFICATION.md FX-ott.)
+    // would sit 2 samples late. (A recorded take, through a loopback device, is
+    // --latency-calibration-smoke with MOSH_LAT_MOSH_OTT=1: the click track through Mosh
+    // OTT, the take compared with a plain one. Hearing it is docs/VERIFICATION.md FX-ott.)
     section ("MOSH-OTT LATENCY: a clip through Mosh OTT lands on the plain track's sample");
     {
         const double fileRate = 48000.0;
         const int n = (int) fileRate;
         juce::AudioBuffer<float> burst (1, n);
         burst.clear();
+        // Noise, so the cross-correlation has one peak (a tone's repeats every cycle).
         const int at = 24007, length = 48;
+        juce::Random noise (0x5eed);
         for (int i = 0; i < length; ++i)
         {
             const double w = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * i / (length - 1));
-            burst.setSample (0, at + i, (float) (0.5 * w * std::sin (juce::MathConstants<double>::twoPi * 10000.0 * i / fileRate)));
+            burst.setSample (0, at + i, (float) (0.5 * w * (2.0 * noise.nextDouble() - 1.0)));
         }
         auto dir = eng.sessionDir().getChildFile ("ott-test");
         dir.createDirectory();
