@@ -614,7 +614,7 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
   transactions and `Unguarded` for multiplayer locks.
 - From the WebView it runs in two halves, because listening to a four-minute file measured
   170 ms (WAV) to 226 ms (MP3) on an M1 Max in 2026-12 (0.36 s for the 250 s Life2.wav with the
-  whole-track windows, 2026-12-14; `detect_clip_bpm`'s part of that, decode and tempo, is 0.2 s): the bridge sends the command through
+  whole-track windows, 2026-12-14; `detect_clip_bpm`'s part of that, decode and tempo, is 0.2 s, and 0.33 s for a 115 s MP3 and 0.40 s for a 265 s MP3, which `detect_clip_bpm` and `set_clip_warp {detect:true}` still spend on the message thread): the bridge sends the command through
   `MoshOps::execute()` with a private `__resolveOnly` arg (clip → file, behind the usual
   chokepoints) and runs `MoshOps::clipAnalysisResult` on a worker (`setClipAnalysisWorker`).
   Selftest, remote and conformance callers get both halves inline. BEAT-KEY checks that the two
@@ -651,7 +651,10 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
 - The answer, in Edit seconds: `startsAt`, `endsAt` (the last note's release), `notes:
   [{pitch, time, length}]`, `grid`, and `audible`. Headless (`reason: "no audio device"`) or with
   the transport stopped (`reason: "the transport is stopped; start playback first"`) nothing plays
-  but the schedule is still answered. The UI starts the transport itself before asking.
+  but the schedule is still answered. The UI starts the transport itself before asking. That
+  play and its seek are applied by Tracktion at the next audio block: while either is still
+  posted the grid is laid from the posted seek, and the device offset is latched by the 30 Hz
+  timer once both have landed (latching earlier read as a jump a block later and stopped it).
 - It sounds through a device callback beside the Edit's, delayed by the playback context's latency
   so it lands on the beat as heard, in unlooped time. It stops when the transport stops or jumps,
   when the project is replaced, after its last note, and on `{action:"stop"}` (`{stopped}` says
@@ -662,5 +665,6 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
   must be "start" or "stop"`, `tonic must be one of …`, `mode must be "major" or "minor"`, `bpm
   must be a number from 20 to 999`, `beatsPerNote must be 1 to 8`, `no clip: <id>`.
 - Checked: `MoshTests "[scalepreview]"` (notes, bar grid, sample-exact onsets across block edges,
-  the latency delay) and the selftest's validation and headless answer. Whether it sounds in time
+  the latency delay, the posted-seek and wait-to-latch rule) and the selftest's validation and
+  headless answer; headless runs have no device, so the wait itself is never exercised there. Whether it sounds in time
   over a real beat is the owner's START-hear-scale row.
