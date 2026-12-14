@@ -88,8 +88,11 @@ juce::PopupMenu MenuController::getMenuForIndex (int topLevelMenuIndex, const ju
                     // No checkmark: it would need a menu refresh per posture change, and
                     // refreshing the NSMenu bar often crashed it (2026-09-23).
                     juce::PopupMenu templates;
-                    templates.addCommandItem (&commands, fileTemplateStudio);
-                    templates.addItem (templateMixFocusID, "Mix Focus (soon)", false, false);
+                    for (const auto& row : kTemplatesMenu)
+                    {
+                        if (row.disabledTitle == nullptr) templates.addCommandItem (&commands, row.id);
+                        else                              templates.addItem (row.id, row.disabledTitle, false, false);
+                    }
                     menu.addSubMenu ("Templates", templates);
                     break;
                 }

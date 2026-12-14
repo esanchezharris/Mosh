@@ -2257,8 +2257,16 @@ juce::var MoshOps::cmdSaveAs (const juce::var& args)
 // .tracktionedit stays one): the song is saved under the new name by the save_as path (which
 // carries the render artifacts, the consolidated audio and the agent-memory sidecar), then
 // the old file goes to the Trash. Not an undo step (a file operation, like save_as); the
-// undo history is untouched. Refused: an empty name, a name another file already has, and
-// during a shared (multiplayer) session, where the song's path is the stem base both sides use.
+// undo history is untouched. Refused: an empty name, a name another file already has, while
+// recording (the save stops the transport, which would cut the take), and during a shared
+// (multiplayer) session, where the song's path is the stem base both sides use.
+//
+// The song's "<name> Recordings" folder is COPIED into "<new name> Recordings" by the save_as
+// path, not moved: the old folder stays where it is, because the undo history can still
+// bring back a take whose WAV lives only there (Again's deleted pass, a deleted track's
+// clips). A take already in the new folder under the same name is reused only when its bytes
+// match (SongRecordings.h carriedTakeDestination), so renaming back to an earlier name never
+// picks up that name's stale take.
 juce::var MoshOps::cmdRenameProject (const juce::var& args)
 {
     const auto raw = args.getProperty ("name", var()).toString().trim();
@@ -2269,6 +2277,11 @@ juce::var MoshOps::cmdRenameProject (const juce::var& args)
     };
     if (raw.isEmpty()) return fail ("give the song a name");
     if (lockManager_.isActive()) return fail ("leave the shared session before renaming the song");
+    // MoshEngine::saveProjectAs stops the transport first: renaming mid-take would end the
+    // take through a raw stop instead of stop_recording. Same wording as remove_track and
+    // apply_track_preset.
+    if (eng.edit().getTransport().isRecording() || renamePretendRecording_)
+        return fail ("cannot rename the song while recording -- stop recording first");
 
     const auto oldFile = eng.editFile();
     const auto legal = File::createLegalFileName (raw).trim();
@@ -2284,10 +2297,13 @@ juce::var MoshOps::cmdRenameProject (const juce::var& args)
         o->setProperty ("name", file.getFileNameWithoutExtension());
         return var (o);
     };
-    if (target == oldFile)
+    // Exactly the same name: nothing to do. Compared case-SENSITIVELY on purpose:
+    // juce::File::operator== ignores case on macOS, which made "song" -> "Song" a silent
+    // no-op that still answered ok.
+    if (target.getFullPathName() == oldFile.getFullPathName())
     {
         logLine ("rename_project", args, true, {}, false);
-        return okResult ("rename_project", data (oldFile));   // same name: nothing to do
+        return okResult ("rename_project", data (oldFile));
     }
     // A different file already there is never overwritten. (A case-only change on a
     // case-insensitive disk names the song's own file: that one is allowed.)
@@ -2300,6 +2316,25 @@ juce::var MoshOps::cmdRenameProject (const juce::var& args)
     const auto saved = cmdSaveAs (var (saveArgs));
     if (! (bool) saved.getProperty ("ok", false))
         return fail ("could not save the song under the new name: " + saved.getProperty ("error", var()).toString());
+
+    // A case-only change: save_as wrote through the old directory entry, which on a
+    // case-insensitive disk (APFS default) keeps its old spelling. Rename the entry itself so
+    // Finder shows the new spelling. The engine already names the song by the new spelling
+    // (saveProjectAs adopted `target`), so only the entry moves. (A failed move leaves the
+    // saved song under its old spelling: logged.)
+    if (caseOnly && oldFile.getFileName() != target.getFileName())
+    {
+        const auto onDisk = target.getParentDirectory().findChildFiles (File::findFiles, false, "*" + extension);
+        bool spelledRight = false;
+        for (const auto& f : onDisk)
+            spelledRight = spelledRight || f.getFileName() == target.getFileName();
+        if (! spelledRight)
+        {
+            const auto via = target.getParentDirectory().getNonexistentChildFile (".mosh-rename", extension, false);
+            if (! (eng.editFile().moveFileTo (via) && via.moveFileTo (target)))
+                logLine ("rename_project", args, true, "the file could not be re-spelled on disk: " + target.getFullPathName(), false);
+        }
+    }
 
     // The old file goes to the Trash (recoverable), never deleted. A case-only rename on a
     // case-insensitive disk wrote over the same file: nothing to trash.

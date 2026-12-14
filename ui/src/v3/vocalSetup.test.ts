@@ -558,6 +558,34 @@ describe("switchVocalPreset", () => {
     expect(f.names()).toEqual(["list_presets", "batch_begin", "apply_track_preset", "set_plugin_param", "batch_end"]);
   });
 
+  /** Tuned Lead stages whose AutoTune already holds `key` (Key and Scale params as native reads them). */
+  const keyedTuned = (key: { keyLabel: string; scale: string }) => {
+    const [k, sc] = tunerKeyWrites(key as never).map((w) => w.value);
+    const stages = tunedStages();
+    stages[0] = { ...stages[0]!, params: [{ index: 0, value: k }, { index: 1, value: sc }] as never };
+    return stages;
+  };
+
+  it("a keyed Tuned Lead switched to Tuned again writes nothing: no set_plugin_param, so no undo step", async () => {
+    const D = { keyLabel: "D", scale: "Major" } as const;
+    const f = fakeIo({ tracks: [lane("L", keyedTuned(D)), lane("T", keyedTuned(D))] });
+    const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "tuned", key: D });
+    expect(r).toEqual({ ok: true, error: null });
+    expect(f.names()).toEqual(["list_presets", "batch_begin", "apply_track_preset", "apply_track_preset", "batch_end"]);
+  });
+
+  it("a no-op apply whose key write LANDED, then a refusal on the next lane, undoes the batch", async () => {
+    const D = { keyLabel: "D", scale: "Major" } as const;
+    const f = fakeIo({
+      tracks: [lane("L", keyedTuned({ keyLabel: "A", scale: "Minor" })), lane("T", cleanAt(0, 1))],
+      refuse: (c, nth) => (c.command === "apply_track_preset" && nth === 2 ? "track is frozen" : null),
+    });
+    const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "tuned", key: D });
+    expect(r).toEqual({ ok: false, error: "track is frozen" });
+    expect(f.names()).toEqual(["list_presets", "batch_begin", "apply_track_preset", "set_plugin_param", "set_plugin_param",
+      "apply_track_preset", "batch_end", "undo"]);
+  });
+
   it("a failure on the second lane after the first landed still undoes once, after batch_end", async () => {
     const f = fakeIo({ tracks: [lane("L", cleanAt(0, 1)), lane("T", cleanAt(0, 1))], refuse: (c, nth) => (c.command === "apply_track_preset" && nth === 2 ? "busy" : null) });
     const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "clean" });

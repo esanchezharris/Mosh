@@ -49,7 +49,7 @@ for (const width of [900, 1440]) {
 
 // Save As… and Export Audio… are native menu items now (src/app/MenuModel.h; the Catch2
 // test_menu_model.cpp pins them). Import audio is the browser pane's Files tab.
-test("V3 reaches save-as and export from the native menu, and import from the browser's Files tab", async ({ page }) => {
+test("V3 reaches save from the native menu (no title dropdown), and the browser's Files tab", async ({ page }) => {
   await bootV3(page);
   await expect(page.getByTestId("v3-file-trigger")).toHaveCount(0);
   await nativeMenu(page, "save");

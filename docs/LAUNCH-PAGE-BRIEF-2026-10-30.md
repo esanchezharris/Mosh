@@ -12,7 +12,7 @@
 > - The page's steps are a **first-run checklist** over the workspace
 >   (`ui/src/v3/StartChecklist.tsx`): a small panel, not a modal, with three items (Beat, Voice,
 >   Phone). Each can be skipped; progress is remembered across launches; it closes for good with
->   × and reopens from **File › Getting started** or the top bar's **Start** button.
+>   × and reopens from **File › Getting started** (since 2026-12-14 **Help › Getting Started Checklist** in the native menu bar) or the top bar's **Start** button.
 > - Nothing routes into the **Booth** any more and it has no menu entry. `BoothView.tsx` stays in
 >   the code for its redesign. The iPhone is a remote for record / keep / again / hear on the
 >   Lead vocal from the plain workspace; it is not the microphone.

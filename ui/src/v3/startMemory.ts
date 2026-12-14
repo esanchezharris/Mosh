@@ -68,7 +68,7 @@ interface StartMemory extends SongMemory {
   setItem: (key: CheckKey, choice: CheckChoice) => void;
   /** Close the panel for good: it stays away on the next launch. */
   dismiss: () => void;
-  /** File › Getting started: show it again, whatever was done before. */
+  /** Help › Getting Started Checklist (native menu bar), or the Start button: show it again, whatever was done before. */
   reopen: () => void;
   close: () => void;
   /** The launch decision: show it unless it was settled or dismissed before. */

@@ -47,6 +47,29 @@ TEST_CASE ("menu bar: the File menu's order", "[menu]")
     CHECK (titlesOf (kTransportMenu) == juce::StringArray { "Play/Pause" });
 }
 
+TEST_CASE ("menu bar: Templates has Full Studio and Mix Focus (soon), and nothing in the menu bar routes into the Booth", "[menu]")
+{
+    juce::StringArray rows;
+    for (const auto& r : kTemplatesMenu)
+    {
+        const auto* c = r.disabledTitle == nullptr ? findCommand (r.id) : nullptr;
+        rows.add (r.disabledTitle != nullptr ? juce::String (r.disabledTitle) : c != nullptr ? juce::String (c->title) : juce::String ("?"));
+    }
+    CHECK (rows == juce::StringArray { "Full Studio", "Mix Focus (soon)" });
+    // Owner rule (2026-11-16): nothing routes into the Booth, and it has no menu entry.
+    auto booth = [] (const char* s) { return s != nullptr && juce::String (s).containsIgnoreCase ("booth"); };
+    for (const auto& c : kCommands)
+    {
+        CHECK_FALSE (booth (c.title));
+        CHECK_FALSE (booth (c.description));
+        CHECK_FALSE (booth (c.action));
+    }
+    for (const auto& r : kTemplatesMenu)
+        CHECK_FALSE (booth (r.disabledTitle));
+    for (const auto& name : menuBarNames())
+        CHECK_FALSE (name.containsIgnoreCase ("booth"));
+}
+
 TEST_CASE ("menu bar: each item forwards its intent", "[menu]")
 {
     CHECK (actionFor (fileNew) == "new_project");

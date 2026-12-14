@@ -46,6 +46,34 @@ describe("bridge mock: rename_project", () => {
     expect(before).not.toBe(first);
   });
 
+  it("refuses in a shared session and while recording, like native; nothing is renamed", async () => {
+    const before = (await session()).editFile;
+    expect((await exec("mp_create_session", { name: "Me" })).ok).toBe(true);
+    const shared = await exec("rename_project", { name: "Shared name" });
+    expect(shared.ok).toBe(false);
+    expect(shared.error).toBe("leave the shared session before renaming the song");
+    expect((await session()).editFile).toBe(before);
+    expect((await exec("mp_leave_session")).ok).toBe(true);
+    expect((await exec("rename_project", { name: "After leaving" })).ok).toBe(true);
+
+    const renamed = (await session()).editFile;
+    const leadId = ((await exec("create_track", { name: "Vocal" })).data as { trackId: string }).trackId;
+    expect((await exec("loop_setup", { trackId: leadId })).ok).toBe(true);
+    expect((await exec("loop_record")).ok).toBe(true);                         // a rolling take
+    expect((await mockSnapshot<Snapshot>()).transport.recording).toBe(true);
+    const rec = await exec("rename_project", { name: "Mid take" });
+    expect(rec.ok).toBe(false);
+    expect(rec.error).toBe("cannot rename the song while recording -- stop recording first");
+    expect((await session()).editFile).toBe(renamed);
+  });
+
+  it("a case-only change is a rename", async () => {
+    expect((await exec("rename_project", { name: "night drive" })).ok).toBe(true);
+    const r = await exec("rename_project", { name: "Night Drive" });
+    expect(r.ok).toBe(true);
+    expect((await session()).editFile).toMatch(/\/Night Drive\.[a-z]+$/);
+  });
+
   it("__mockMenuForTests delivers a native menu click as a mosh_menu event", () => {
     const got: unknown[] = [];
     const off = mockOnEvent("mosh_menu", (p) => got.push(p));

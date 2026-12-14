@@ -11226,8 +11226,12 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                        + String (takesArmedBefore ? "armed" : "not armed") + ")");
         }
 
-        // Refused while recording onto the track (a headless run has no device to record
-        // with, so the hook names the track being recorded onto; the guard is the real one).
+        // Refused while recording onto the track. A headless run has no device to record
+        // with, so the hook stands in for the WHOLE recording-onto predicate
+        // (MoshOps::isRecordingOnto returns early on it): this proves only that cmdRemoveTrack
+        // refuses when the predicate is true, and that another track is still deletable. The
+        // predicate itself (transport recording, an input device targeting this track,
+        // count-in and loop-record included) is covered only by VERIFICATION.md WS-delete-track.
         const auto recId = cmd (ops, "create_track", args1 ("name", "Del rec"))["data"].getProperty ("trackId", var()).toString();
         const auto otherId = cmd (ops, "create_track", args1 ("name", "Del other"))["data"].getProperty ("trackId", var()).toString();
         check (ok (cmd (ops, "rename_track", objN ({ { "trackId", recId }, { "name", "Del rec named" } }))), "DELETE-TRACK: a real edit first");
@@ -12051,6 +12055,106 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (other.loadFileAsString() == "not a song" && eng.editFile() == renamed
                    && dir.findChildFiles (File::findFiles, false).size() == filesBefore && trashed.isEmpty(),
                "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // Refused while recording: saveProjectAs stops the transport first, which would cut
+        // the take mid-pass. Nothing written, moved or trashed.
+        auto errOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        auto noFileNamed = [&] (const String& name)
+        {
+            for (const auto& f : dir.findChildFiles (File::findFiles, false))
+                if (f.getFileName() == name) return false;
+            return true;
+        };
+        ops.setRenamePretendRecordingForSelfTest (true);
+        const auto recRefused = cmd (ops, "rename_project", args1 ("name", "Mid take"));
+        ops.setRenamePretendRecordingForSelfTest (false);
+        check (! ok (recRefused) && errOf (recRefused) == "cannot rename the song while recording -- stop recording first",
+               "RENAME-PROJECT: refused while recording (got: " + errOf (recRefused) + ")");
+        check (eng.editFile() == renamed && noFileNamed ("Mid take.mosh") && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // Refused in a shared (multiplayer) session: the song's path is the stem base both
+        // sides use.
+        ops.lockManager().activate ("selftest-peer");
+        const auto mpRefused = cmd (ops, "rename_project", args1 ("name", "Shared name"));
+        ops.lockManager().deactivate();
+        check (! ok (mpRefused) && errOf (mpRefused) == "leave the shared session before renaming the song",
+               "RENAME-PROJECT: refused in a shared session (got: " + errOf (mpRefused) + ")");
+        check (eng.editFile() == renamed && noFileNamed ("Shared name.mosh") && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // A case-only change renames the file. juce::File's == ignores case on macOS, so this
+        // used to answer ok and change nothing.
+        const auto recase = cmd (ops, "rename_project", args1 ("name", "night Drive"));
+        check (ok (recase) && recase["data"].getProperty ("name", var()).toString() == "night Drive"
+                   && eng.editFile().getFileName() == "night Drive.mosh",
+               "RENAME-PROJECT: a case-only change is a rename (got: " + eng.editFile().getFileName() + ")");
+        check (! noFileNamed ("night Drive.mosh") && noFileNamed ("Night drive.mosh"),
+               "RENAME-PROJECT: ...the file on disk is spelled the new way and the old spelling is gone");
+
+        // Takes: a rename copies the song's takes into "<new name> Recordings" and leaves the
+        // old folder where it is (the undo history can still bring back a take that lives only
+        // there). Renaming BACK to the first name must not pick up a take still in that name's
+        // folder that has this take's name and size but other audio.
+        {
+            const double rate = eng.edit().engine.getDeviceManager().getSampleRate() > 0.0
+                              ? eng.edit().engine.getDeviceManager().getSampleRate() : 44100.0;
+            auto writeWav = [&] (const File& f, float w)
+            {
+                f.deleteFile();
+                WavAudioFormat wav;
+                std::unique_ptr<AudioFormatWriter> wr (wav.createWriterFor (new FileOutputStream (f), rate, 1, 24, {}, 0));
+                AudioBuffer<float> buf (1, (int) (rate * 0.5));
+                for (int i = 0; i < buf.getNumSamples(); ++i)
+                    buf.setSample (0, i, 0.2f * std::sin (w * (float) i));
+                const bool okw = wr != nullptr && wr->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
+                wr.reset();
+                check (okw, "RENAME-PROJECT: take fixture written: " + f.getFileName());
+            };
+            auto sourceOf = [&] (const String& clipId)
+            {
+                for (auto* t : te::getAudioTracks (eng.edit()))
+                    for (auto* c : t->getClips())
+                        if (c->itemID.toString() == clipId)
+                            if (auto* w = dynamic_cast<te::WaveAudioClip*> (c))
+                                return w->getCurrentSourceFile();
+                return File();
+            };
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song"))), "RENAME-PROJECT: renamed to Take song");
+            const auto folderA = mosh::recordings::folderFor (dir.getChildFile ("Take song.mosh"));
+            folderA.createDirectory();
+            const auto take1 = folderA.getChildFile ("Lead_Take_1.wav");
+            const auto staleA2 = folderA.getChildFile ("Lead_Take_2.wav");   // Again's deleted pass: its WAV stays
+            writeWav (take1, 0.03f);
+            writeWav (staleA2, 0.05f);
+            const auto ad1 = cmd (ops, "adopt_recording_residue", args1 ("file", take1.getFullPathName()));
+            const auto clip1 = ad1["data"].getProperty ("clipId", var()).toString();
+            check (ok (ad1) && sourceOf (clip1) == take1, "RENAME-PROJECT: a take in the song's Recordings folder is on the song");
+
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song B"))), "RENAME-PROJECT: renamed to Take song B");
+            const auto folderB = mosh::recordings::folderFor (dir.getChildFile ("Take song B.mosh"));
+            check (sourceOf (clip1) == folderB.getChildFile ("Lead_Take_1.wav") && sourceOf (clip1).hasIdenticalContentTo (take1),
+                   "RENAME-PROJECT: the take was copied into Take song B Recordings and the clip plays the copy");
+            check (take1.existsAsFile() && staleA2.existsAsFile(),
+                   "RENAME-PROJECT: the old Recordings folder is left in place (the undo history can still reach it)");
+
+            const auto takeB2 = folderB.getChildFile ("Lead_Take_2.wav");   // a new take in B: number 2 is free there
+            writeWav (takeB2, 0.07f);
+            check (takeB2.getSize() == staleA2.getSize() && ! takeB2.hasIdenticalContentTo (staleA2),
+                   "RENAME-PROJECT: fixture: B's take 2 and A's stale take 2 have one size and other audio");
+            const auto ad2 = cmd (ops, "adopt_recording_residue", args1 ("file", takeB2.getFullPathName()));
+            const auto clip2 = ad2["data"].getProperty ("clipId", var()).toString();
+            check (ok (ad2) && sourceOf (clip2) == takeB2, "RENAME-PROJECT: B's new take is on the song");
+
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song"))),
+                   "RENAME-PROJECT: renamed back to Take song (its old file is in the Trash)");
+            const auto back2 = sourceOf (clip2);
+            check (back2.isAChildOf (folderA) && back2.hasIdenticalContentTo (takeB2) && back2 != staleA2,
+                   "RENAME-PROJECT: the clip still plays B's take, not Take song's stale take of the same name and size (plays "
+                       + back2.getFileName() + ")");
+            check (staleA2.existsAsFile() && ! staleA2.hasIdenticalContentTo (takeB2),
+                   "RENAME-PROJECT: ...and the stale take was not overwritten");
+        }
 
         // A legacy .tracktionedit keeps its extension.
         const auto legacy = dir.getChildFile ("Old song.tracktionedit");

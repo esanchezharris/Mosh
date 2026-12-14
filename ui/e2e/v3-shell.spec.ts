@@ -66,7 +66,8 @@ test("the colorway reaches the accents: a selected clip's border follows violet,
 });
 
 // The native File menu's Templates offer Full Studio and Mix Focus (soon), never the Booth
-// (src/app/MenuModel.h; tests/test_menu_model.cpp pins its items).
+// (src/app/MenuModel.h kTemplatesMenu; tests/test_menu_model.cpp pins its rows and checks
+// that no title, description or action in the menu model names the Booth).
 test("the Booth view itself shows no top toggle or RECORDING banner", async ({ page }) => {
   await bootV3Page(page);
   await enterBooth(page);

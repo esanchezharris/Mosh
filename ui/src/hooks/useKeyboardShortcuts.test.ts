@@ -126,14 +126,9 @@ describe("useKeyboardShortcuts", () => {
     vi.mocked(nativeMenuPresent).mockReturnValue(false);
   });
 
-  it.each(["new_vocal_song", "template_studio", "open_checklist", "open_settings"])(
-    "leaves the shell intent %s to the V3 shell (no runAction, no command)", async (action) => {
-      act(() => root.render(React.createElement(Harness)));
-      act(() => { bridgeMock.eventHandlers.get("mosh_menu")?.({ action }); });
-      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-      expect(execCalls).toEqual([]);
-      expect(useV3.getState().settingsOpen).toBe(false);   // useV3NativeMenu (not mounted here) opens it
-    });
+  // The shell intents (new_vocal_song, template_studio, open_checklist, open_settings) are
+  // left to the V3 shell: useKeyboardShortcuts.shellMenu.test.ts proves the skip with a spy on
+  // runAction (runAction ignores an unknown id, so nothing observable here could fail).
 
   it("closes V3 Settings when its shortcut is pressed again", () => {
     // Given: V3 Settings is already open.

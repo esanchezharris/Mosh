@@ -570,7 +570,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
       <header className="check-top">
         <b>Getting started</b>
         <button type="button" className="icon-x" data-testid="v3-check-dismiss" aria-label="Close getting started"
-          title="Close. File › Getting started brings it back." onClick={() => memory.dismiss()}>×</button>
+          title="Close. Help › Getting Started Checklist brings it back." onClick={() => memory.dismiss()}>×</button>
       </header>
 
       <div className="check-body">

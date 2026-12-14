@@ -345,7 +345,7 @@ test("phone: the code sets the remote up on the Lead vocal with its tuned chain 
   await expect(page.getByTestId("v3-arrangement")).toBeVisible();
 });
 
-test("the checklist can be dismissed and reopened from the File menu and the Start button; dismissed survives a reload", async ({ page }) => {
+test("the checklist can be dismissed and reopened from Help › Getting Started Checklist and the Start button; dismissed survives a reload", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
   await page.getByTestId("v3-check-skip-beat").click();
   await page.getByTestId("v3-check-dismiss").click();

@@ -383,6 +383,9 @@ const mockProjects = new Map<string, Snapshot>();
 const seedRecentPaths = (): string[] =>
   MOCK_FRESH ? [] : ["/mock/session.mosh", "/mock/late-night.mosh", "/mock/demo-2.mosh"];
 let recentPaths: string[] = seedRecentPaths();
+// A shared (multiplayer) session is running: set by mp_create_session / mp_join_session,
+// cleared by mp_leave_session. Native reads LockManager::isActive (rename_project refuses).
+let mpActive = false;
 const projectName = (p: string): string => (p.split("/").pop() ?? p).replace(/\.[^.]+$/, "");
 function syncRecents(): void {
   snapshot.session.recentProjects = recentPaths.map((path) => ({ path, name: projectName(path) }));
@@ -5494,6 +5497,8 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "rename_project": {
       const name = str(args.name).trim();
       if (!name) return err(command, "give the song a name");
+      if (mpActive) return err(command, "leave the shared session before renaming the song");
+      if (snapshot.transport.recording) return err(command, "cannot rename the song while recording -- stop recording first");
       const legal = name.replace(/[\\/:*?"<>|]/g, "").trim();
       if (!legal || legal === "." || legal === "..") return err(command, "that name cannot be a file name");
       const old = snapshot.session.editFile;
@@ -7335,10 +7340,12 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       });
       if (locked) emit("peer_selection", { peerId: "bo", trackId: locked.id, clipId: locked.clips[0]?.id ?? null });
       emit("peer_presence", { peerId: "bo", position: 5.25, playing: true, recording: false });
+      mpActive = true;
       invalidate();   // surface the freshly-stamped logicalIds to the UI snapshot
       return ok(command, { code });
     }
     case "mp_leave_session": {
+      mpActive = false;
       emit("mp_state", { active: false, peers: {}, locks: {} });
       return ok(command);
     }
@@ -7540,6 +7547,7 @@ export function __resetMockForTests(): void {
   // seq climbs across resets and cross-call id matching silently breaks.
   clipSeq = 100;
   trackSeq = 10;
+  mpActive = false;
   snapshot = seedSnapshot();
   mockProjects.clear();
   recentPaths = seedRecentPaths();

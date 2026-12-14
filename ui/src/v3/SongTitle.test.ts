@@ -77,8 +77,47 @@ describe("v3 song title (rename) + top bar", () => {
   it("leaving the field commits too", () => {
     const input = edit();
     type(input, "Blur name");
-    act(() => input.blur());
+    // A click elsewhere in the page: the window keeps focus.
+    const spy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      act(() => input.blur());
+    } finally { spy.mockRestore(); }
     expect(exec.mock.calls).toEqual([["rename_project", { name: "Blur name" }]]);
+  });
+
+  it("a blur from the window losing focus (Cmd+Tab) keeps the field open and renames nothing", () => {
+    const input = edit();
+    type(input, "Half typ");
+    const spy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    try {
+      act(() => input.blur());
+    } finally { spy.mockRestore(); }
+    expect(exec).not.toHaveBeenCalled();
+    const field = q<HTMLInputElement>('[data-testid="v3-song-title-input"]')!;
+    expect(field.value).toBe("Half typ");
+    // The window comes back: the field has the caret again.
+    act(() => window.dispatchEvent(new Event("focus")));
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("while recording the title does not open a rename field", () => {
+    useStore.setState({ transport: { playing: true, recording: true, position: 0, looping: false } as never });
+    act(() => root.render(React.createElement(SongTitle, { title: "song" })));
+    const button = q<HTMLButtonElement>('[data-testid="v3-song-title"]')!;
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(button.title).toMatch(/Stop recording/);
+    act(() => button.click());
+    expect(q('[data-testid="v3-song-title-input"]')).toBeNull();
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it("recording that starts while the field is open drops the edit; nothing is renamed", () => {
+    const input = edit();
+    type(input, "Mid take");
+    act(() => useStore.setState({ transport: { playing: true, recording: true, position: 0, looping: false } as never }));
+    expect(q('[data-testid="v3-song-title-input"]')).toBeNull();
+    act(() => input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    expect(exec).not.toHaveBeenCalled();
   });
 
   it("Escape puts the old name back and sends nothing", () => {

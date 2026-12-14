@@ -141,6 +141,18 @@ inline constexpr Entry kEditMenu[] = {
     { K::command, editCut }, { K::command, editCopy }, { K::command, editPaste }, { K::separator },
     { K::command, editDelete },
 };
+/** Templates ▸ rows, in order: a command (`disabledTitle` nullptr), or a shown-but-disabled
+    placeholder that is not a command (`id` is its menu item id, `disabledTitle` its title).
+    No row routes into the Booth (owner rule, 2026-11-16; tests/test_menu_model.cpp). */
+struct TemplateRow
+{
+    int id;
+    const char* disabledTitle;
+};
+inline constexpr TemplateRow kTemplatesMenu[] = {
+    { fileTemplateStudio, nullptr },
+    { templateMixFocusID, "Mix Focus (soon)" },
+};
 inline constexpr Entry kTransportMenu[] = { { K::command, transportPlayPause } };
 inline constexpr Entry kHelpMenu[] = { { K::command, helpGettingStarted } };
 

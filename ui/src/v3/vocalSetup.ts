@@ -390,7 +390,13 @@ export async function switchVocalPreset(io: VocalSetupIO, opts: {
       const tuner = io.snapshot()?.tracks.find((t) => t.id === laneId)?.plugins?.find((p) => p.type === "moshAutoTune");
       if (!tuner) return fail("The tuner didn't load. Try again.");
       if (!opts.key || opts.key.scale === "Chromatic") continue;
-      const keyed = await writeTunerKey(io.run, laneId, tuner.index, opts.key);
+      // Only the values that differ are written (set_plugin_param has no same-value guard:
+      // every write is an undo action), so a keyed Tuned Lead re-applied writes nothing.
+      const keyed = await writeTunerKey(io.run, laneId, tuner.index, opts.key, {
+        key: tuner.params?.find((p) => p.index === 0)?.value,
+        scale: tuner.params?.find((p) => p.index === 1)?.value,
+      });
+      if (keyed.wrote > 0) landed = true;
       if (!keyed.ok) return fail(keyed.error ?? "Couldn't set the key");
     }
   }

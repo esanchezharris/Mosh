@@ -194,14 +194,23 @@ public:
     }
 
     /** remove_track's recording guard (cmdRemoveTrack): a headless --selftest has no device
-        to record with, so this names the track "being recorded onto" instead. Empty = the
-        real check. Not reachable from the command surface. */
+        to record with, so this names the track "being recorded onto" instead. It replaces the
+        whole isRecordingOnto predicate (transport and input-device scan are skipped), so a
+        selftest using it proves the refusal wiring only; the real predicate is checked by
+        VERIFICATION.md WS-delete-track. Empty = the real check. Not reachable from the
+        command surface. */
     void setRemoveTrackRecordingForSelfTest (const juce::String& trackId) { removeTrackPretendRecordingOnto_ = trackId; }
 
     /** rename_project sends the old file to the Trash. A selftest must not fill the owner's
         real Trash (JUCE ignores $HOME), so it swaps in a mover that keeps the file inside the
         session dir. Empty = File::moveToTrash. Not reachable from the command surface. */
     void setRenameTrashForSelfTest (std::function<bool (const juce::File&)> mover) { renameTrash_ = std::move (mover); }
+
+    /** rename_project's recording guard: a headless --selftest has no device to record with,
+        so this stands in for a rolling record (OR-ed with the transport's isRecording() in
+        cmdRenameProject: the selftest proves the refusal and that nothing is written, not the
+        transport read). Not reachable from the command surface. */
+    void setRenamePretendRecordingForSelfTest (bool on) { renamePretendRecording_ = on; }
 
     /** The playback timer's spectrum step (timerCallback → emitSpectrum), which headless
         runs never reach because it is gated on a live playback context. Lets --selftest
@@ -1158,6 +1167,7 @@ private:
     bool                 trackPresetPretendRecording_ = false;
     juce::String         removeTrackPretendRecordingOnto_;     // selftest only; see setRemoveTrackRecordingForSelfTest
     std::function<bool (const juce::File&)> renameTrash_;      // selftest only; see setRenameTrashForSelfTest
+    bool                 renamePretendRecording_ = false;      // selftest only; see setRenamePretendRecordingForSelfTest
     /** True while the transport records onto `track` (an input device has it as a target and
         is recording or record-active for it). remove_track refuses then. */
     bool                 isRecordingOnto (te::AudioTrack& track);
