@@ -13,7 +13,11 @@ namespace mosh
                       The detectors themselves need a live device: MoshTests covers the
                       state machines, and --master-plugin-remove-smoke's watchdog-block case
                       blocks a real callback.
+      MASTER-REMOVE   remove_master_plugin with an editor gesture in flight is one undo step
+                      and writes no set_master_plugin_param (the gesture is discarded); an
+                      undo that takes a plugin out of the Edit closes its editor. Headless,
+                      on the editor's parameter mirror (no window, a built-in compressor).
 
-    Runs in the deterministic core (no project of its own). */
+    Runs in the deterministic core (no project of its own); leaves the master as it was. */
 void runAudioStallSelfTest (MoshEngine&, MoshOps&, const VocalPresetSelfTestCallbacks&);
 }

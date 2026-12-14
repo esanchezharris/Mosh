@@ -209,6 +209,22 @@ public:
         session dir. Empty = File::moveToTrash. Not reachable from the command surface. */
     void setRenameTrashForSelfTest (std::function<bool (const juce::File&)> mover) { renameTrash_ = std::move (mover); }
 
+    /** Friends round 2: attach the master editor's parameter mirror to master plugin
+        `index` without a window (PluginHost::attachParameterMirrorForTests), so a headless
+        selftest can leave a gesture in flight and prove remove_master_plugin discards it.
+        False when there is no such plugin. */
+    bool attachMasterEditorMirrorForSelfTest (int index)
+    {
+        auto* plugin = findMasterPlugin (index);
+        if (plugin == nullptr) return false;
+        pluginHost.attachParameterMirrorForTests (*plugin, [this] (te::AutomatableParameter& p, float before, float after)
+                                                  { return mirrorMasterEditorParameter (p, before, after); });
+        return true;
+    }
+    /** Callbacks the audio thread ran between the last plugin removal's graph rebuild and
+        its editor closing (-1 headless or without a watchdog). */
+    int lastRemovalCallbacksForSelfTest() const noexcept { return lastRemovalCallbacks_; }
+
     /** rename_project's recording guard: a headless --selftest has no device to record with,
         so this stands in for a rolling record (OR-ed with the transport's isRecording() in
         cmdRenameProject: the selftest proves the refusal and that nothing is written, not the
@@ -1315,6 +1331,12 @@ private:
     te::Plugin*      findMasterPlugin (int index);
     bool             masterBusFull();   // no room for another VISIBLE master plugin
     bool             mirrorMasterEditorParameter (te::AutomatableParameter&, float before, float after);
+    // Friends round 2 — a plugin leaves the Edit and the playback graph before its editor
+    // closes (pending gestures discarded); see MoshOps.Plugins.cpp.
+    void             removeThenCloseEditor (te::Plugin&);
+    int              waitForAudioCallbacks (int count, double timeoutMs);
+    void             closeEditorsWhosePluginLeft();
+    int              lastRemovalCallbacks_ = -1;
     void  emitSpectrum (bool playing);                    // drain tap → Goertzel bands → emit
     std::array<float, 1024> spectralRing {};              // rolling mono history
     int   spectralRingPos = 0;

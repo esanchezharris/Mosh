@@ -4,6 +4,7 @@
 #include "audio/AudioStallWatchdog.h"
 #include "engine/MoshEngine.h"
 #include "moshops/MoshOps.h"
+#include "plugins/hosting/PluginHost.h"
 
 namespace mosh
 {
@@ -26,6 +27,69 @@ bool ok (const var& result) { return (bool) result.getProperty ("ok", false); }
 var lastAudioStall (MoshOps& ops)
 {
     return ops.snapshot().getProperty ("session", var()).getProperty ("lastAudioStall", var());
+}
+
+int countCommandLines (MoshEngine& eng, const String& command)
+{
+    int n = 0;
+    for (const auto& line : juce::StringArray::fromLines (eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString()))
+        if (line.contains ("\"command\": \"" + command + "\""))
+            ++n;
+    return n;
+}
+
+int masterPluginCount (MoshOps& ops)
+{
+    const auto plugins = ops.snapshot().getProperty ("master", var()).getProperty ("plugins", var());
+    return plugins.isArray() ? plugins.getArray()->size() : -1;
+}
+
+/** MASTER-REMOVE: removing a master plugin whose editor has a gesture in flight is ONE
+    undo step and writes no set_master_plugin_param; an undo that takes a plugin out of
+    the Edit closes its editor (here, the editor's parameter mirror). */
+void runMasterRemoveSection (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& cb)
+{
+    auto& check = cb.check;
+    cb.section ("MASTER-REMOVE: removal is one undo step; a pending editor gesture is discarded");
+    auto& um = eng.edit().getUndoManager();
+    auto& host = ops.pluginHostForScan();
+
+    const int countBefore = masterPluginCount (ops);
+    const auto load = command (ops, "load_master_builtin", [] { auto* o = new juce::DynamicObject(); o->setProperty ("type", "compressor"); return var (o); }());
+    const int index = (int) load.getProperty ("data", var()).getProperty ("index", -1);
+    check (ok (load) && index >= 0 && masterPluginCount (ops) == countBefore + 1, "MASTER-REMOVE: a compressor on the master");
+    auto* plugin = index >= 0 ? eng.edit().getMasterPluginList().getPlugins()[index].get() : nullptr;
+    check (plugin != nullptr && ops.attachMasterEditorMirrorForSelfTest (index) && host.numTestMirrors() == 1,
+           "MASTER-REMOVE: the editor's parameter mirror is attached");
+    if (plugin == nullptr || plugin->getNumAutomatableParameters() == 0)
+        return;
+
+    // A hand on the editor: the gesture began and the value moved; nobody let go.
+    auto param = plugin->getAutomatableParameter (0);
+    const auto& range = param->getValueRange();
+    param->parameterChangeGestureBegin();
+    param->setParameter (range.getStart() + 0.37f * range.getLength(), juce::sendNotification);
+
+    const int depthBefore = um.getUndoDescriptions().size();
+    const int paramLinesBefore = countCommandLines (eng, "set_master_plugin_param");
+    const auto removed = command (ops, "remove_master_plugin", [index] { auto* o = new juce::DynamicObject(); o->setProperty ("index", index); return var (o); }());
+    check (ok (removed) && masterPluginCount (ops) == countBefore, "MASTER-REMOVE: remove_master_plugin ok");
+    const int added = um.getUndoDescriptions().size() - depthBefore;
+    check (added == 1, "MASTER-REMOVE: the removal is exactly one undo step (added " + String (added) + ")");
+    const int strays = countCommandLines (eng, "set_master_plugin_param") - paramLinesBefore;
+    check (strays == 0, "MASTER-REMOVE: no set_master_plugin_param written on the way out (" + String (strays) + ")");
+    check (host.numTestMirrors() == 0, "MASTER-REMOVE: the editor (mirror) is closed");
+    check (ops.lastRemovalCallbacksForSelfTest() == -1, "MASTER-REMOVE: headless, no wait for audio callbacks");
+
+    // Undo brings it back (one step); the undo of the load takes it out again, and the
+    // editor opened on it in between is closed by that undo.
+    check (ok (command (ops, "undo")) && masterPluginCount (ops) == countBefore + 1, "MASTER-REMOVE: undo restores the plugin");
+    check (ops.attachMasterEditorMirrorForSelfTest (index) && host.numTestMirrors() == 1, "MASTER-REMOVE: an editor on the restored plugin");
+    check (ok (command (ops, "undo")) && masterPluginCount (ops) == countBefore, "MASTER-REMOVE: undoing the load takes it out");
+    check (host.numTestMirrors() == 0, "MASTER-REMOVE: the undo that took the plugin out closed its editor");
+    check (ok (command (ops, "redo")) && masterPluginCount (ops) == countBefore + 1 && host.numTestMirrors() == 0,
+           "MASTER-REMOVE: redo puts it back without an editor");
+    check (ok (command (ops, "undo")) && masterPluginCount (ops) == countBefore, "MASTER-REMOVE: and the master is as it was");
 }
 }
 
@@ -102,5 +166,7 @@ void runAudioStallSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
     check (eng.stallWatchdog() == nullptr, "AUDIO-STALL: no watchdog in a headless run (no device was asked for)");
     jsonl.deleteFile();
     report.deleteFile();
+
+    runMasterRemoveSection (eng, ops, cb);
 }
 }

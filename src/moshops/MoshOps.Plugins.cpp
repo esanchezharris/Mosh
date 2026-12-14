@@ -25,6 +25,7 @@
 #include "state/Ids.h"
 #include "files/ImportCopy.h"
 #include "audio/ScalePreview.h"
+#include "audio/AudioStallWatchdog.h"
 #include <cmath>
 #include <limits>
 
@@ -890,8 +891,10 @@ juce::var MoshOps::cmdLoadPlugin (const juce::var& args)
     if (swapOut != nullptr)
     {
         replacedName = swapOut->getName();
-        pluginHost.closeEditor (*swapOut);
-        swapOut->deleteFromParent();
+        // Removed (and the graph rebuilt without it) before its editor closes, as in
+        // remove_plugin; the new instrument is inserted after.
+        const te::Plugin::Ptr heldSwap = swapOut;
+        removeThenCloseEditor (*heldSwap);
     }
 
     int index = (int) args.getProperty ("index", -1);
@@ -932,10 +935,12 @@ juce::var MoshOps::cmdRemovePlugin (const juce::var& args)
     // this way and neither carries user data that cannot be rebuilt.)
     if (dynamic_cast<TrackMutePlugin*> (plugin) != nullptr)
         return errResult ("remove_plugin", "the track's mute gate is a fixed mixer element and cannot be removed");
-    pluginHost.closeEditor (*plugin);
+    // Friends round 2: out of the Edit and out of the playback graph FIRST, then the editor
+    // (see removeThenCloseEditor). Held so the editor can still be closed after the list
+    // let go of it.
+    const te::Plugin::Ptr held = plugin;
     beginTxn ("remove_plugin");
-    plugin->deleteFromParent();
-    synchronisePlaybackGraph();
+    removeThenCloseEditor (*held);
     logLine ("remove_plugin", args, true, {}, true);
     emitSnapshotInvalidated();
     reactiveTouchTrack (args.getProperty ("trackId", var()).toString());   // Phase 3
@@ -1391,10 +1396,9 @@ juce::var MoshOps::cmdRemoveMasterPlugin (const juce::var& args)
     eng.saveIfDirty();   // A2 — pre-risky-op save (plugin teardown can crash in-process)
     auto* plugin = findMasterPlugin ((int) args.getProperty ("index", -1));
     if (plugin == nullptr) return errResult ("remove_master_plugin", "no plugin");
-    pluginHost.closeEditor (*plugin);
+    const te::Plugin::Ptr held = plugin;
     beginTxn ("remove_master_plugin");
-    plugin->deleteFromParent();
-    synchronisePlaybackGraph();
+    removeThenCloseEditor (*held);
     logLine ("remove_master_plugin", args, true, {}, true);
     emitSnapshotInvalidated();
     return okResult ("remove_master_plugin");
@@ -1961,6 +1965,45 @@ bool MoshOps::mirrorTrackEditorParameter (const juce::String& trackId,
     command->setProperty ("args", var (args));
     const auto result = execute (var (command));
     return (bool) result.getProperty ("ok", false);
+}
+
+// Friends round 2 (the master-chain removal stall): the plugin leaves the Edit, the
+// playback graph is rebuilt without it, and only once the audio thread has run at least
+// two callbacks since that rebuild — so it is processing the new graph, not still inside
+// the old one's processBlock for this plugin — is the editor closed. Before, the editor
+// was deleted first, on the message thread, while the IO thread could still be in the
+// plugin's processBlock. The wait is bounded (250 ms), pumps no messages, and is skipped
+// headless. The editor's in-flight gesture is DISCARDED: the plugin is gone, and
+// delivering it re-entered set_master_plugin_param and added a stray undo step.
+void MoshOps::removeThenCloseEditor (te::Plugin& plugin)
+{
+    plugin.deleteFromParent();
+    synchronisePlaybackGraph();
+    lastRemovalCallbacks_ = waitForAudioCallbacks (2, 250.0);
+    pluginHost.closeEditor (plugin, true);
+}
+
+int MoshOps::waitForAudioCallbacks (int count, double timeoutMs)
+{
+    auto* watchdog = eng.audioReady() ? eng.stallWatchdog() : nullptr;
+    if (watchdog == nullptr)
+        return -1;
+    const auto start = watchdog->callbackCount();
+    const double t0 = juce::Time::getMillisecondCounterHiRes();
+    while (watchdog->callbackCount() < start + (std::uint64_t) count
+           && juce::Time::getMillisecondCounterHiRes() - t0 < timeoutMs)
+        juce::Thread::sleep (1);
+    return (int) (watchdog->callbackCount() - start);
+}
+
+void MoshOps::closeEditorsWhosePluginLeft()
+{
+    juce::Array<te::Plugin*> live;
+    for (auto* plugin : te::getAllPlugins (eng.edit(), true))
+        live.add (plugin);
+    // As in removeThenCloseEditor: the graph without the plugin is in (undo/redo resynced
+    // it), so let the audio thread leave the old one before the editor goes.
+    pluginHost.closeEditorsNotIn (live, [this] { lastRemovalCallbacks_ = waitForAudioCallbacks (2, 250.0); });
 }
 
 bool MoshOps::mirrorMasterEditorParameter (te::AutomatableParameter& parameter,

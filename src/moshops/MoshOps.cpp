@@ -1306,6 +1306,7 @@ juce::var MoshOps::cmdUndo (const juce::var& args)
     if (did) { eng.markDirty(); ++editRevision_; }   // edit content changed → needs re-save (gap 1)
     if (did && rackBefore != pluginRackTopology (eng.edit()))
         synchronisePlaybackGraph();
+    if (did) closeEditorsWhosePluginLeft();   // an editor must not outlive its plugin's place
     logLine ("undo", args, did, did ? String() : String ("nothing to undo"), false);
     emitSnapshotInvalidated();
     return okResult ("undo", var (did));
@@ -1320,6 +1321,7 @@ juce::var MoshOps::cmdRedo (const juce::var& args)
     if (did) { eng.markDirty(); ++editRevision_; }   // edit content changed → needs re-save (gap 1)
     if (did && rackBefore != pluginRackTopology (eng.edit()))
         synchronisePlaybackGraph();
+    if (did) closeEditorsWhosePluginLeft();
     logLine ("redo", args, did, did ? String() : String ("nothing to redo"), false);
     emitSnapshotInvalidated();
     return okResult ("redo", var (did));
@@ -1381,6 +1383,7 @@ juce::var MoshOps::cmdJumpToHistory (const juce::var& args)
     }
 
     const int from = txnCursor_;
+    const auto rackBefore = pluginRackTopology (eng.edit());
     int undone = 0, redone = 0;
 
     while (txnCursor_ > destination)
@@ -1400,6 +1403,12 @@ juce::var MoshOps::cmdJumpToHistory (const juce::var& args)
 
     const bool arrived = (txnCursor_ == destination);
     if (undone > 0 || redone > 0) { eng.markDirty(); ++editRevision_; }
+    if (undone > 0 || redone > 0)
+    {
+        if (rackBefore != pluginRackTopology (eng.edit()))
+            synchronisePlaybackGraph();
+        closeEditorsWhosePluginLeft();
+    }
 
     logLine ("jump_to_history", args, arrived,
              arrived ? String() : String ("the undo history moved while jumping"), false);
