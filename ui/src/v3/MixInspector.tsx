@@ -1,4 +1,4 @@
-import { useEffect, useState, type DragEvent } from "react";
+import { useState, type DragEvent } from "react";
 import { useStore } from "../store";
 import { ReImagineSection } from "./ReImagineSection";
 import { midiInputOptions, trackOutputOptions, currentTrackOutput, trackOutputPatch, waveInputOptions, currentTrackInput, recordsToTrack, trackInputHint, trackInputNote, type TrackInputNote } from "../settings/routing";
@@ -13,6 +13,10 @@ import { PANELS } from "./panels/registry";
 import { GenericParams, genericSummary } from "./panels/GenericParams";
 import { panelKey, usePanelState } from "./panels/panelState";
 import { TRACK_SCOPED_COMMANDS, type PanelProps, type RunCommand } from "./panels/types";
+import { TrackPresetMenu } from "./TrackPresetMenu";
+
+// Kept importable from here: vocalSetup.ts and the tests read it as the inspector's.
+export { trackPresetLabel } from "./TrackPresetMenu";
 
 function Fader({ label, value, min, max, step, display, onChange }: {
   label: string; value: number; min: number; max: number; step: number;
@@ -218,50 +222,6 @@ export function acceptsTrackPreset(track: Track): boolean {
     && !(track.plugins ?? []).some((p) => p.isInstrument);
 }
 
-// The manual entry point for track-chain presets ("Mosh Clean Lead v0"): one pick applies
-// the whole chain to THIS track as one undo step (apply_track_preset). The track id is the
-// one this picker was rendered for — never a fallback — and the engine re-validates it.
-// Keyed by track at the call site, so a refusal shown for one track cannot linger under,
-// or arrive late onto, another.
-function TrackPresetPicker({ trackId, recording }: { trackId: string; recording: boolean }) {
-  const exec = useStore((s) => s.exec);
-  const [presets, setPresets] = useState<{ name: string; file: string }[] | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
-  useEffect(() => {
-    let dead = false;
-    void Promise.resolve(exec("list_presets", { plugin: "track-chain" })).then((r) => {
-      if (dead || !r?.ok) return;
-      setPresets((r.data as { presets?: { name: string; file: string }[] } | undefined)?.presets ?? []);
-    });
-    return () => { dead = true; };
-  }, [exec]);
-  if (!presets || presets.length === 0) return null;
-  return (
-    <>
-      <select className="preset-pick" data-testid="v3-track-preset" value="" disabled={recording}
-        aria-label="Apply a preset to this track"
-        title={recording ? "Stop recording to apply a preset" : "Adds the preset\u2019s effects to this track as one undo step"}
-        onChange={(e) => {
-          const file = e.target.value;
-          if (!file) return;
-          setFailed(null);
-          void Promise.resolve(exec("apply_track_preset", { trackId, file })).then((r) => {
-            if (r && !r.ok) setFailed(r.error ?? "Could not apply the preset");
-          });
-        }}>
-        <option value="" disabled>{recording ? "Preset (stop recording first)" : "Preset\u2026"}</option>
-        {presets.map((p) => <option key={p.file} value={p.file}>{trackPresetLabel(p.name)}</option>)}
-      </select>
-      {failed && <div className="set-hint" role="alert" data-testid="v3-track-preset-error">{failed}</div>}
-    </>
-  );
-}
-
-/** "mosh-clean-lead-v0" -> "Mosh Clean Lead v0": the library lists file stems. */
-export function trackPresetLabel(fileStem: string): string {
-  return fileStem.split("-").map((w) => (/^v\d+$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1))).join(" ");
-}
-
 export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
   const exec = useStore((s) => s.exec);
   const selectedTrackId = useStore((s) => s.selectedTrackId);
@@ -383,7 +343,7 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
                 falls back to the first track when nothing is selected; a preset must
                 never ride that fallback onto a track nobody chose. */}
             {selectedTrackId === track.id && acceptsTrackPreset(track)
-              && <TrackPresetPicker key={track.id} trackId={track.id} recording={!!snapshot.transport?.recording} />}
+              && <TrackPresetMenu key={track.id} trackId={track.id} recording={!!snapshot.transport?.recording} plugins={plugins} />}
           </div>
         </details>
       </div>

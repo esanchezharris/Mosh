@@ -1977,26 +1977,36 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
         {
             return r.getProperty ("data", var()).getProperty ("trackId", var()).toString();
         };
-        // The bundled chains, found the way the UI finds them (list_presets names file
-        // stems). A build that does not ship one still gets its tracks: the result says
-        // which chain is missing instead of failing the project.
-        const auto listed = run ("list_presets", obj ({ { "plugin", trackpreset::kLibraryKey } }));
-        const auto presetList = listed.getProperty ("data", var()).getProperty ("presets", var());
-        auto presetFile = [&] (const char* stem) -> String
+        // The chain for each role: this Mac's default when one is set
+        // (set_default_track_preset; defaults.json in the user preset root), else the
+        // bundled one. A default whose file is gone, no longer parses, or is refused by
+        // apply_track_preset falls back to the bundled chain, and the result says so
+        // ("bundled-fallback"). The bundled file is read straight from the bundled root,
+        // so a user file of the same stem cannot stand in for the fallback. A build that
+        // does not ship one still gets its tracks: the result names no chain for it
+        // instead of failing the project.
+        struct Chain { String presetId, source; juce::File file; };
+        auto applyFile = [&] (const String& trackId, const juce::File& file) -> String
         {
-            if (auto* arr = presetList.getArray())
-                for (auto& p : *arr)
-                    if (p.getProperty ("name", var()).toString() == stem)
-                        return p.getProperty ("file", var()).toString();
-            return {};
+            if (trackId.isEmpty() || ! file.existsAsFile())
+                return {};
+            const auto applied = run ("apply_track_preset", obj ({ { "trackId", trackId }, { "file", file.getFullPathName() } }));
+            if (! (bool) applied.getProperty ("ok", false))
+                return {};
+            return applied.getProperty ("data", var()).getProperty ("presetId", var()).toString();
         };
-        auto applyChain = [&] (const String& trackId, const char* stem) -> bool
+        auto applyRoleChain = [&] (const String& trackId, const char* role, const char* bundledStem) -> Chain
         {
-            const auto file = presetFile (stem);
-            if (trackId.isEmpty() || file.isEmpty())
-                return false;
-            return (bool) run ("apply_track_preset", obj ({ { "trackId", trackId }, { "file", file } }))
-                              .getProperty ("ok", false);
+            Chain out;
+            const auto chosen = defaultTrackChain (role);
+            if (chosen.valid)
+                if (const auto id = applyFile (trackId, chosen.file); id.isNotEmpty())
+                    return { id, "user-default", chosen.file };
+            const auto bundled = presetsBundledRoot().getChildFile (trackpreset::kLibraryKey)
+                                                     .getChildFile (String (bundledStem) + ".json");
+            if (const auto id = applyFile (trackId, bundled); id.isNotEmpty())
+                return { id, chosen.stem.isNotEmpty() ? "bundled-fallback" : "bundled", bundled };
+            return out;
         };
 
         const auto beat  = trackIdOf (run ("create_track", obj ({ { "name", "Beat" },       { "type", "audio" } })));
@@ -2004,22 +2014,21 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
         const auto adlib = trackIdOf (run ("create_track", obj ({ { "name", "Ad-libs" },    { "type", "audio" } })));
         // Chains BEFORE the arm: apply_track_preset refuses while recording, and nothing
         // here should depend on whether an input device answered.
-        const bool leadChain  = applyChain (lead,  "mosh-tuned-lead-v0");
-        const bool adlibChain = applyChain (adlib, "mosh-clean-lead-v0");
+        const auto leadChain  = applyRoleChain (lead,  "lead",   "mosh-tuned-lead-v0");
+        const auto adlibChain = applyRoleChain (adlib, "adlibs", "mosh-clean-lead-v0");
         // The Takes lane (owner decision 2026-11-20): the song starts with "Lead vocal ·
         // Takes" already under the Lead, made by the same loop_setup the phone remote
         // uses, so pairing a phone later finds the pair instead of adding a track. The
         // arm ends where loop_setup leaves it (Takes armed, Lead not): every pass lands
         // on Takes and a kept one moves up to the Lead. The mic is heard through Takes,
-        // so it carries the Lead's chain too.
-        String takes;
-        bool takesChain = false;
+        // so it carries the Lead's chain too: the very file that went on the Lead.
+        String takes, takesChain;
         if (lead.isNotEmpty())
         {
             run ("arm_track", obj ({ { "trackId", lead }, { "armed", true } }));
             const auto pair = run ("loop_setup", obj ({ { "trackId", lead } }));
             takes = pair.getProperty ("data", var()).getProperty ("takesTrackId", var()).toString();
-            takesChain = applyChain (takes, "mosh-tuned-lead-v0");
+            takesChain = applyFile (takes, leadChain.file);
             // Monitoring belongs to the input the armed track holds: Takes when the pair
             // was made, the Lead itself when it was not.
             run ("set_input_monitor", obj ({ { "trackId", takes.isNotEmpty() ? takes : lead }, { "mode", "automatic" } }));
@@ -2042,9 +2051,14 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
         data->setProperty ("leadTrackId", lead);
         data->setProperty ("adlibTrackId", adlib);
         data->setProperty ("takesTrackId", takes);
-        data->setProperty ("takesPreset", takesChain ? "mosh.tuned-lead" : "");
-        data->setProperty ("leadPreset",  leadChain  ? "mosh.tuned-lead" : "");
-        data->setProperty ("adlibPreset", adlibChain ? "mosh.clean-lead" : "");
+        // The preset id that is on each track ("" when none went on): "mosh.tuned-lead"
+        // and "mosh.clean-lead" unless this Mac has its own default…
+        data->setProperty ("takesPreset", takesChain);
+        data->setProperty ("leadPreset",  leadChain.presetId);
+        data->setProperty ("adlibPreset", adlibChain.presetId);
+        // …and where each came from: "user-default" | "bundled" | "bundled-fallback".
+        data->setProperty ("leadPresetSource",  leadChain.source);
+        data->setProperty ("adlibPresetSource", adlibChain.source);
         data->setProperty ("loopEnd", loopEnd);
     }
     else if (tpl.isNotEmpty())

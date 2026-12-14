@@ -2,6 +2,9 @@
 #include "selftest/MultiplayerAudioRefSelfTest.h"
 #include "selftest/RecordingTargetSelfTest.h"
 #include "selftest/StartFlowSelfTest.h"
+#include "selftest/UserPresetSelfTest.h"
+#include "selftest/MoshGateSelfTest.h"
+#include "selftest/MoshOttSelfTest.h"
 #include "selftest/TunedLeadPresetSelfTest.h"
 #include "selftest/VocalPresetSelfTest.h"
 #include "plugins/hosting/SidechainBuses.h"
@@ -3724,8 +3727,8 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         auto lb = cmd (ops, "list_builtins");
         check (ok (lb), "list_builtins ok");
         const int nB = lb["data"].getProperty ("plugins", var()).size();
-        check (nB >= 15, "built-in palette has the full catalog plus Mosh FX");
-        bool sawComp = false, sawSynth = false, sawAutoTune = false, sawOTT = false, sawXFeedback = false;
+        check (nB >= 16, "built-in palette has the full catalog plus Mosh FX and the Gate (" + String (nB) + ")");
+        bool sawComp = false, sawSynth = false, sawAutoTune = false, sawOTT = false, sawXFeedback = false, sawGate = false;
         if (auto* arr = lb["data"].getProperty ("plugins", var()).getArray())
             for (auto& p : *arr)
             {
@@ -3735,12 +3738,15 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 if (p.getProperty ("type", var()).toString() == "moshAutoTune") sawAutoTune = true;
                 if (p.getProperty ("type", var()).toString() == "moshOTT") sawOTT = true;
                 if (p.getProperty ("type", var()).toString() == "moshXFeedback") sawXFeedback = true;
+                if (p.getProperty ("type", var()).toString() == "moshGate"
+                    && p.getProperty ("name", var()).toString() == "Mosh Gate") sawGate = true;
             }
         check (sawComp, "catalog includes compressor (effect)");
         check (sawSynth, "catalog includes 4osc (instrument)");
         check (sawAutoTune, "catalog includes Mosh AutoTune");
         check (sawOTT, "catalog includes Mosh OTT");
         check (sawXFeedback, "catalog includes Mosh X-FDBK");
+        check (sawGate, "catalog includes Mosh Gate");
 
         auto bt = cmd (ops, "create_track", args1 ("name", "Built-ins"))["data"].getProperty ("trackId", var()).toString();
 
@@ -13784,6 +13790,9 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (np["data"].getProperty ("leadPreset", var()).toString() == "mosh.tuned-lead"
                    && np["data"].getProperty ("adlibPreset", var()).toString() == "mosh.clean-lead",
                "the result names the chain on each vocal track");
+        check (np["data"].getProperty ("leadPresetSource", var()).toString() == "bundled"
+                   && np["data"].getProperty ("adlibPresetSource", var()).toString() == "bundled",
+               "...and says both are the bundled chains (no default is set on this session)");
         if (auto* arr = tracks.getArray())
             for (auto& t : *arr)
                 if (t.getProperty ("id", var()).toString() == beatId)
@@ -19973,6 +19982,34 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // "Mosh Tuned Lead v0": Mosh AutoTune as a preset stage. Straight after, in the same
     // clean project, so it is equally unable to shift ids earlier sections assert on.
     runTunedLeadPresetSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // The user's preset library: where a harness engine keeps it, what list_presets says
+    // about it, save_track_preset / delete_track_preset, apply_track_preset's replace and
+    // adopt rules, and set_default_track_preset with the template that reads it. Its files
+    // stay inside the session dir, and it leaves the library empty again before the
+    // template sections below read it. It adds tracks to the project the preset sections
+    // left open and then opens template projects of its own; every section after it opens
+    // its own project.
+    runUserPresetSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Mosh Gate: catalog, insert/undo, the snapshot's five parameters, zero latency,
+    // save/reload, the live meter, and an offline render (closed, open, floor). Opens its
+    // own project, so it sits here with the other project-opening sections.
+    runMoshGateSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Mosh OTT: thirteen parameters, the new-insert Depth, old projects' state, zero
+    // latency, save/reload, the level rise at the old defaults, and an offline render
+    // against the reference's static curves. Opens its own project.
+    runMoshOttSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });

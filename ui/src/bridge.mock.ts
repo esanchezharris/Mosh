@@ -15,7 +15,8 @@
 // appear (the swappable seam holds on the web side too).
 
 import { scalePitchClasses } from "./ui/tuner";
-import { ottGainDb } from "./v3/panels/ott";
+import { OTT_AMOUNT_EPS, ottDynamicGainDb, ottMakeupDb, ottPreGainDb } from "./v3/panels/ott";
+import { gateNextOpen } from "./v3/panels/gate";
 import { xfMaxCuts, xfThreshold } from "./v3/panels/xfeedback";
 import type { OutputRoute, AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
 import type { MicrophonePermissionResult, MicrophonePermissionStatus, RemoteResult, RemoteStatus } from "./bridge";
@@ -25,12 +26,13 @@ import { TRACK_ICONS, isTrackIconName } from "./trackIconNames";
 import { stepBeats } from "./ui/drumGrid";
 import { transformVelocities, splitmix64 } from "./midi/velocityTransform";
 import { transformNotes, type NoteTransformMode } from "./midi/noteTransform";
-import { BUILTINS, mkParams, builtinParamDisplay, mkBuiltinPlugin, mkBuiltinState, nextMockItemId, STATE_SPECS } from "./mock/builtins";
+import { BUILTINS, mkParams, builtinParamDisplay, mkBuiltinPlugin, mkBuiltinState, nextMockItemId, STATE_SPECS, applyNewInsertDefaults } from "./mock/builtins";
 import { FOUR_OSC_PARAMS, FOUR_OSC_PRESETS, applyFourOscPreset, coerceSetting, fourOscFrom0to1, fourOscSetNorm } from "./mock/fourosc";
 import {
   DEFAULT_KIT, MOCK_KITS, applyDrumLaneGains, importedPathFor, loadKitInto, mockFilePeaks, newSound,
   primarySampler, refreshSamplerViews, resetImportedPaths, sampleStem, soundIndexForNote, soundsOf,
 } from "./mock/sampler";
+import { trackPresetSlug } from "./mock/trackPresetSlug";
 import { fixturePeaksForClip } from "./mock/fixturePeaks";
 import { portfolioSeed } from "./mock/portfolioSeed";
 import { freshSeed } from "./mock/freshSeed";
@@ -583,6 +585,10 @@ const mockRestorableTxns = () => [
 // Agent batch grouping (mirrors the backend batch_begin/batch_end): while a batch
 // is open, per-command pushUndo() is suppressed so the whole batch is ONE undo step.
 let inBatch = false;
+/** What the legacy (id-less) batch_begin pushed, so a batch that changed nothing can be
+ *  taken back at batch_end. Natively that batch is lazy (JUCE opens the transaction with
+ *  the first action), so an empty one is no undo step and keeps the redo tail. */
+let mockLegacyBatch: { depth: number; before: string; future: Snapshot[]; txnIds: number[] } | null = null;
 // A panel drag's undo window, as MoshOps::joinGestureTxn keeps it: the gesture id that owns
 // the newest undo step, that step's txn id, and the time of the gesture's last call. See
 // gestureUndoStep().
@@ -793,7 +799,7 @@ function applyMockLoopArgs(next: Transport, args: Record<string, unknown>): void
   }
 }
 
-const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_recording", "set_input_monitor", "undo", "redo", "jump_to_history", "save", "reload", "new_project", "render_layer", "reset_render_layer", "open_plugin_editor", "export_audio", "mark_take", "import_training_source", "approve_training_source", "build_training_corpus", "submit_training_job", "cancel_training_job", "import_lora_adapter", "get_rhymes", "render_lora_take", "promote_lora_checkpoint",
+const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_recording", "set_input_monitor", "undo", "redo", "jump_to_history", "save", "reload", "new_project", "render_layer", "reset_render_layer", "open_plugin_editor", "export_audio", "mark_take", "import_training_source", "approve_training_source", "build_training_corpus", "submit_training_job", "cancel_training_job", "import_lora_adapter", "get_rhymes", "render_lora_take", "promote_lora_checkpoint", "save_track_preset", "delete_track_preset", "set_default_track_preset",
   "complete_lyrics", "fill_lyric_gap", "suggest_next_line", "regenerate_lyric",
   "cancel_lyric_job", "reject_lyric_proposal", "analyze_lyrics", "get_lyric_corpus_stats",
   "agent_memory_write", "agent_memory_delete", "agent_memory_clear",
@@ -1179,13 +1185,15 @@ const pendingAuditions = new Map<string, Map<number, number>>();     // per samp
 const synthTail = new Map<string, MeterRing>();                     // per 4OSC: the release after its last key
 let idleMeterTimer: ReturnType<typeof setInterval> | null = null;
 const meterKeyOf = (trackId: string, pl: Plugin): string => pl.itemId ?? `${trackId}:${pl.index}`;
+/** Each mock Mosh Gate's open/closed state between meter frames (its 3 dB hysteresis needs it). */
+const mockGateOpen = new Map<string, boolean>();
 function nextMeterSeq(key: string): number {
   const n = (meterSeq.get(key) ?? 0) + 1;
   meterSeq.set(key, n);
   return n;
 }
 function resetMockMeters(): void {
-  meterSeq.clear(); samplerRing.clear(); pendingAuditions.clear(); synthTail.clear();
+  meterSeq.clear(); samplerRing.clear(); pendingAuditions.clear(); synthTail.clear(); mockGateOpen.clear();
   lastMeterPos = null; hadMockMeters = false;
   if (idleMeterTimer) { clearInterval(idleMeterTimer); idleMeterTimer = null; }
 }
@@ -1290,14 +1298,35 @@ function emitPluginMeters(frames: { track: Track; inDb: number }[], pos: number)
       return [{ ...base, seq: seq(), grDb: Math.max(0, driven - outDb), inDb, outDb }];
     }
     if (pl.type === "moshOTT") {
-      // The engine's exact band law (MoshOTTDsp.cpp, mirrored in panels/ott.ts); gainDb is
-      // the dynamic movement only, without the band's static trim (contract).
-      const amount = phys(pl, 0, 0, 1);
+      // The engine's band law (MoshOTTDsp.cpp ottDynamicGainDb, mirrored in panels/ott.ts
+      // and pinned to tests/fixtures/ott/law-points.json); gainDb is the dynamic movement
+      // only, after Depth, without pre gain, makeup or the band gain (contract). The level
+      // is the band detector's, which sits after In Gain and the Depth-blended pre gain.
+      const depth = phys(pl, 0, 0, 1), inGain = phys(pl, 7, -24, 24), up = phys(pl, 8, 0, 2), down = phys(pl, 9, 0, 1);
       const bands = [-4, -2, -9].map((offset, b) => {
-        const levelDb = Math.max(-100, inDb + offset + 3 * Math.sin(pos * (2 + b)));
-        return { levelDb, gainDb: ottGainDb(levelDb, amount) };
+        const levelDb = Math.max(-100, inDb + inGain + ottPreGainDb(depth) + offset + 3 * Math.sin(pos * (2 + b)));
+        // As the engine: at Depth 0 nothing moves the bands, and the meter shows no level.
+        if (depth <= OTT_AMOUNT_EPS) return { levelDb: -100, gainDb: 0 };
+        return { levelDb, gainDb: ottDynamicGainDb(b, levelDb, depth, up, down, phys(pl, 10 + b, -24, 24)) };
       });
-      return [{ ...base, seq: seq(), bands, clipped: false }];
+      // The Clip light: the engine does not clamp its output, it reports a sample past
+      // full scale. Here: the three bands after their gain, makeup and band gain, summed
+      // as powers, through Output (Mix is taken as fully wet).
+      const power = bands.reduce((sum, band, b) => {
+        const level = depth <= OTT_AMOUNT_EPS ? inDb + inGain + [-4, -2, -9][b]! : band.levelDb;
+        return sum + 10 ** ((level + band.gainDb + ottMakeupDb(b, depth) + phys(pl, 2 + b, -12, 12)) / 10);
+      }, 0);
+      const clipped = 10 * Math.log10(Math.max(1e-12, power)) + phys(pl, 6, -18, 6) > 0;
+      return [{ ...base, seq: seq(), bands, clipped }];
+    }
+    if (pl.type === "moshGate") {
+      // The engine's open/close rule (MoshGateDsp.cpp, mirrored in panels/gate.ts) on the
+      // track's level; the gain is where the gate settles, 0 dB open or its Range closed
+      // (the mock has no attack or release ramp).
+      const key = meterKeyOf(track.id, pl);
+      const open = gateNextOpen(mockGateOpen.get(key) ?? false, inDb, phys(pl, 0, -80, 0));
+      mockGateOpen.set(key, open);
+      return [{ ...base, seq: seq(), levelDb: Math.max(-100, inDb), gainDb: open ? 0 : phys(pl, 4, -80, 0), open }];
     }
     if (pl.type === "moshXFeedback") {
       // As the engine's detector reports them: only bins at or above the Sensitivity
@@ -1384,7 +1413,7 @@ function stopPlayback() {
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
   emitTuner(false);
   // Stopping sends all-notes-off: nothing an instrument was sounding rings on.
-  samplerRing.clear(); synthTail.clear(); pendingAuditions.clear(); lastMeterPos = null;
+  samplerRing.clear(); synthTail.clear(); pendingAuditions.clear(); mockGateOpen.clear(); lastMeterPos = null;
   emitPluginMeters([], 0);
   emit("spectrum", { bands: Array(8).fill(0), level: 0, flux: 0 }); // calm on stop
   // Drop the meters to the floor when the transport stops.
@@ -1491,8 +1520,56 @@ const MOCK_TUNED_PRESET: MockTrackPreset = {
   aliases: ["/mock/presets/track-chain/mosh-tuned-lead-v0.json"],
 };
 const MOCK_TRACK_PRESETS: readonly MockTrackPreset[] = [MOCK_CLEAN_PRESET, MOCK_TUNED_PRESET];
+
+// The user's own track-chain presets (save_track_preset / delete_track_preset). Machine
+// state, like the engine's files under the user preset root: not part of the song, so
+// never in an undo snapshot. `rows` is the saved chain as it stood on the track.
+type MockUserTrackPreset = MockTrackPreset & { rows: Plugin[] };
+const MOCK_USER_PRESET_DIR = "/presets-user/track-chain/";
+let mockUserTrackPresets: MockUserTrackPreset[] = [];
+// This Mac's default track chains (set_default_track_preset; the engine's defaults.json
+// in the user preset root): role -> the preset's FILE STEM, resolved among the user's
+// presets first and the bundled ones second. Machine state, never in an undo snapshot.
+type MockDefaultRole = "lead" | "adlibs";
+const MOCK_DEFAULT_ROLES: readonly MockDefaultRole[] = ["lead", "adlibs"];
+let mockTrackChainDefaults: Partial<Record<MockDefaultRole, string>> = {};
+/** The preset a role's default names, or undefined when none is set or it names nothing
+ *  (the engine's "file is gone" case; the mock holds no file that fails to parse). */
+function mockDefaultTrackChain(role: MockDefaultRole): { preset: MockTrackPreset; source: "user" | "bundled" } | undefined {
+  const stem = mockTrackChainDefaults[role];
+  if (!stem) return undefined;
+  const user = mockUserTrackPresets.find((p) => p.fileName === stem);
+  if (user) return { preset: user, source: "user" };
+  const bundled = MOCK_TRACK_PRESETS.find((p) => p.fileName === stem);
+  return bundled ? { preset: bundled, source: "bundled" } : undefined;
+}
+const mockDefaultForStem = (stem: string): MockDefaultRole[] =>
+  MOCK_DEFAULT_ROLES.filter((role) => mockTrackChainDefaults[role] === stem);
+/** Test-only: what a hand-edited defaults.json would hold, e.g. a stem whose file is gone. */
+export function __mockSetTrackChainDefaultForTests(role: MockDefaultRole, stem: string | null): void {
+  if (stem === null) delete mockTrackChainDefaults[role];
+  else mockTrackChainDefaults[role] = stem;
+}
+const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows" in p;
+/** The effect types a schema-2 preset holds (the engine's kProcessors; "highpass" is the
+ *  low-pass in its other mode): every native effect. */
+const MOCK_PRESET_TYPES = new Set([
+  "lowpass", "highpass", "compressor", "moshAutoTune", "4bandEq", "reverb", "delay",
+  "chorus", "phaser", "pitchShifter", "softclip", "moshXFeedback", "moshGate", "moshOTT",
+]);
+const MOCK_MAX_PRESET_STAGES = 8;
+
 const mockTrackPresetByFile = (file: string): MockTrackPreset | undefined =>
-  MOCK_TRACK_PRESETS.find((p) => p.file === file || p.aliases.includes(file));
+  MOCK_TRACK_PRESETS.find((p) => p.file === file || p.aliases.includes(file))
+  ?? mockUserTrackPresets.find((p) => p.file === file);
+
+/** A saved chain's rows as apply_track_preset inserts them: fresh ids, tagged as the preset's. */
+function mockUserPresetRows(preset: MockUserTrackPreset): Plugin[] {
+  return preset.rows.map((row, i) => ({
+    ...structuredClone(row), index: i, itemId: nextMockItemId(),
+    preset: { id: preset.id, name: preset.name, revision: preset.revision, stage: i },
+  }));
+}
 
 /** The rows apply_track_preset inserts for `preset`, tagged plugin.preset = {id, name,
  *  revision, stage}. Clean = [high-pass, compressor]; tuned = [Mosh AutoTune, high-pass,
@@ -4496,7 +4573,11 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const txnId = str(args.transactionId);
       if (!txnId) {
         if (inBatch) return err(command, "a batch is already open");
-        pushUndo(); inBatch = true; return ok(command);
+        // At the 100-step cap pushUndo drops the oldest step for good, and its id with it.
+        const kept = { future: [...future], txnIds: history.length >= 100 ? mockTxnIds.slice(1) : [...mockTxnIds] };
+        pushUndo(); inBatch = true;
+        mockLegacyBatch = { depth: history.length, before: JSON.stringify(snapshot), ...kept };
+        return ok(command);
       }
 
       const name = str(args.name);
@@ -4553,7 +4634,18 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const txnId = str(args.transactionId);
       if (!txnId) {
         if (!inBatch) return err(command, "no batch is open");
-        inBatch = false; invalidate(); return ok(command);
+        inBatch = false;
+        // Nothing changed between begin and end: no undo step, as native (its batch is
+        // lazy), and the redo tail the begin dropped is put back.
+        const opened = mockLegacyBatch;
+        mockLegacyBatch = null;
+        if (opened && history.length === opened.depth && JSON.stringify(snapshot) === opened.before) {
+          history.pop();
+          mockTxnIds = opened.txnIds;
+          future.length = 0;
+          future.push(...opened.future);
+        }
+        invalidate(); return ok(command);
       }
       if (!mockTxn || mockTxn.id !== txnId)
         return err(command, `unknown_transaction: no transaction ${txnId}`);
@@ -5263,21 +5355,34 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         const beatId = idOf(dispatch("create_track", { name: "Beat", type: "audio" }));
         const leadId = idOf(dispatch("create_track", { name: "Lead vocal", type: "audio" }));
         const adlibId = idOf(dispatch("create_track", { name: "Ad-libs", type: "audio" }));
-        const chain = (trackId: string, stem: string) => {
-          const file = MOCK_TRACK_PRESETS.find((p) => p.fileName === stem)?.file;
-          return !!trackId && !!file && dispatch("apply_track_preset", { trackId, file }).ok;
+        // Each role's chain: this Mac's default when one is set (set_default_track_preset),
+        // else the bundled one; a default that names nothing, or is refused, falls back to
+        // the bundled chain and says "bundled-fallback" (native applyRoleChain).
+        const applyFile = (trackId: string, file: string | undefined): string => {
+          if (!trackId || !file) return "";
+          const r = dispatch("apply_track_preset", { trackId, file });
+          return r.ok ? (r.data as { presetId: string }).presetId : "";
         };
-        const leadChain = chain(leadId, "mosh-tuned-lead-v0");
-        const adlibChain = chain(adlibId, "mosh-clean-lead-v0");
+        const roleChain = (trackId: string, role: MockDefaultRole, bundledStem: string) => {
+          const chosen = mockDefaultTrackChain(role);
+          const own = applyFile(trackId, chosen?.preset.file);
+          if (own) return { presetId: own, source: "user-default", file: chosen!.preset.file };
+          const file = MOCK_TRACK_PRESETS.find((p) => p.fileName === bundledStem)?.file;
+          const bundled = applyFile(trackId, file);
+          if (bundled) return { presetId: bundled, source: mockTrackChainDefaults[role] ? "bundled-fallback" : "bundled", file };
+          return { presetId: "", source: "", file: undefined };
+        };
+        const leadChain = roleChain(leadId, "lead", "mosh-tuned-lead-v0");
+        const adlibChain = roleChain(adlibId, "adlibs", "mosh-clean-lead-v0");
         // The Takes lane is part of the song from the start (owner decision 2026-11-20):
         // the same loop_setup the phone uses, then the Lead's chain mirrored onto it.
         let takesId = "";
-        let takesChain = false;
+        let takesChain = "";
         if (leadId) {
           dispatch("arm_track", { trackId: leadId, armed: true });
           const pair = dispatch("loop_setup", { trackId: leadId });
           takesId = (pair.data as { takesTrackId?: string } | undefined)?.takesTrackId ?? "";
-          takesChain = chain(takesId, "mosh-tuned-lead-v0");
+          takesChain = applyFile(takesId, leadChain.file);   // the very file that went on the Lead
           dispatch("set_input_monitor", { trackId: takesId || leadId, mode: "automatic" });
         }
         dispatch("set_count_in", { bars: 1 });
@@ -5291,8 +5396,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
           editFile: snapshot.session.editFile, template: "vocal",
           backingTrackId: beatId, vocalTrackId: leadId,
           beatTrackId: beatId, leadTrackId: leadId, adlibTrackId: adlibId,
-          takesTrackId: takesId, takesPreset: takesChain ? "mosh.tuned-lead" : "",
-          leadPreset: leadChain ? "mosh.tuned-lead" : "", adlibPreset: adlibChain ? "mosh.clean-lead" : "",
+          takesTrackId: takesId, takesPreset: takesChain,
+          leadPreset: leadChain.presetId, adlibPreset: adlibChain.presetId,
+          leadPresetSource: leadChain.source, adlibPresetSource: adlibChain.source,
           loopEnd,
         });
       }
@@ -5409,7 +5515,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const t = findTrack(str(args.trackId)); if (!t) return err(command, "track not found");
       const b = BUILTINS.find((x) => x.type === str(args.type)); if (!b) return err(command, "unknown builtin");
       pushUndo(); t.plugins = t.plugins ?? [];
-      t.plugins.push(mkBuiltinPlugin(b, t.plugins.length));
+      t.plugins.push(applyNewInsertDefaults(mkBuiltinPlugin(b, t.plugins.length)));
       invalidate(); return ok(command);
     }
     case "load_plugin": {
@@ -5522,7 +5628,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // As the engine (masterBusFull): four visible plugins, refused before any undo step.
       if (masterPlugins().length >= MASTER_PLUGIN_CAP) return err(command, "master bus is full");
       pushUndo(); const list = masterPlugins();
-      list.push(mkBuiltinPlugin(b, list.length));
+      list.push(applyNewInsertDefaults(mkBuiltinPlugin(b, list.length)));
       invalidate(); return ok(command, { index: list.length - 1 });
     }
     case "load_master_plugin": {
@@ -6264,10 +6370,27 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         { plugin: "vital", name: "user-patch", file: "/presets/vital/user-patch.vital", source: "user" },
         // the bundled track-chain presets (resources/presets/track-chain/*.json) — applied
         // with apply_track_preset, never load_preset
-        ...MOCK_TRACK_PRESETS.map((p) => ({ plugin: "track-chain", name: p.fileName, file: p.file, source: "bundled" })),
+        // A track-chain entry also carries the preset's id and title, whether it parses
+        // (valid; error when not) and the roles it is this Mac's default for.
+        ...MOCK_TRACK_PRESETS.map((p) => ({
+          plugin: "track-chain", name: p.fileName, file: p.file, source: "bundled",
+          valid: true, id: p.id, title: p.name, defaultFor: mockDefaultForStem(p.fileName) as string[],
+        })),
+        // …and the ones saved on this Mac (save_track_preset)
+        ...mockUserTrackPresets.map((p) => ({
+          plugin: "track-chain", name: p.fileName, file: p.file, source: "user",
+          valid: true, id: p.id, title: p.name, defaultFor: mockDefaultForStem(p.fileName) as string[],
+        })),
+      ];
+      // Mirrors native: bundled first, then user, and a user file drops the bundled entry
+      // of the same plugin and file stem.
+      const userKeys = new Set(lib.filter((p) => p.source === "user").map((p) => `${p.plugin}/${p.name}`));
+      const deduped = [
+        ...lib.filter((p) => p.source === "bundled" && !userKeys.has(`${p.plugin}/${p.name}`)),
+        ...lib.filter((p) => p.source === "user"),
       ];
       const filter = str(args.plugin, "").toLowerCase();
-      return ok(command, { presets: filter ? lib.filter((p) => p.plugin === filter) : lib });
+      return ok(command, { presets: filter ? deduped.filter((p) => p.plugin === filter) : deduped });
     }
     // W2.2 (produce lane) — mirrors native cmdListPalette's CONTRACT: a fixed 12-item
     // fixture standing in for a measured palette-v2 manifest scan. Only the two bass
@@ -6309,42 +6432,175 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const preset = mockTrackPresetByFile(file);
       if (!preset) return err(command, "preset file not found: " + file);
 
-      // Native ownership rule (MoshOps.Plugins.cpp): re-applying the SAME preset id
-      // replaces that preset's own group on the track (never stacks); a different id is
-      // added alongside (the caller removes the other group first, as the Start page does).
+      // Native ownership rule (MoshOps.Plugins.cpp): a track carries at most ONE preset.
+      //   - its tagged rows are exactly this preset, untouched: a no-op, no undo step;
+      //   - any other tagged rows (this preset edited, or another preset's): every tagged
+      //     row goes and this preset lands where the first of them was, one undo step;
+      //   - the rack already IS this preset, row for row, whatever tags it carries (none,
+      //     or a bundled chain plus an effect of the producer's own, saved under a new
+      //     name): ADOPTED, the rows are tagged in place (one undo step, adopted:true),
+      //     nothing is inserted. Checked ahead of the replace rule (2026-12-03);
+      //   - the rack is this preset's effects in order and nothing else, at least one row
+      //     tagged, values moved ("this preset, edited"): the WHOLE rack is replaced;
+      //   - otherwise the user's own rows stay and the preset goes after them.
       const rack = t.plugins ?? [];
+      const tagged = rack.filter((p) => !!p.preset);
       const owned = rack.filter((p) => p.preset?.id === preset.id);
-      const fresh = mockTrackPresetRows(preset);
+      const fresh = isMockUserPreset(preset) ? mockUserPresetRows(preset) : mockTrackPresetRows(preset);
       // ?mockFault=lost-autotune — a pre-#794 relaunch dropped the tuned chain's AutoTune.
       const lostTuner = preset.id === MOCK_TUNED_PRESET.id && mockFault("lost-autotune");
       if (lostTuner) {
         const at = fresh.findIndex((p) => p.type === "moshAutoTune");
         if (at >= 0) fresh.splice(at, 1);
       }
-      const sameAsPreset = !lostTuner && owned.length === fresh.length && owned.every((p, i) =>
-        p.preset?.stage === i && p.type === fresh[i]!.type && p.enabled
+      // Does `p` hold what the preset's stage `i` says (native stageMismatch)? Type,
+      // enabled, every parameter, and its settings: a high-pass flipped to low-pass, or
+      // moved off the preset's slope, is not the preset any more.
+      const holdsStage = (p: Plugin, i: number) =>
+        p.type === fresh[i]!.type && p.enabled === fresh[i]!.enabled
         && p.params.length === fresh[i]!.params.length
-        && p.params.every((q, k) => Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9)
-        // …and its settings: a high-pass flipped to low-pass, or moved off 12 dB/oct, is
-        // not the preset any more (re-applying restores the slope, contract §1a).
-        && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value)
+        && p.params.every((q, k) => Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9 && (q.points?.length ?? 0) === 0)
+        && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value);
+      const sameAsPreset = !lostTuner && tagged.length === owned.length && owned.length === fresh.length && owned.every((p, i) =>
+        p.preset?.stage === i && (p.preset?.revision ?? 0) === preset.revision && holdsStage(p, i)
         && (i === 0 || p.index === owned[i - 1]!.index + 1));
-      const result = (changed: boolean, replaced: boolean) => ok(command, {
+      const result = (changed: boolean, replaced: boolean, adopted: boolean) => ok(command, {
         trackId, presetId: preset.id, revision: preset.revision,
-        name: preset.name, changed, replaced,
+        name: preset.name, changed, replaced, adopted,
         stages: (t.plugins ?? []).filter((p) => p.preset?.id === preset.id)
           .map((p) => ({ index: p.index, processor: p.type === "highpass" ? "lowpass" : p.type, enabled: p.enabled })),
       });
-      if (sameAsPreset) return result(false, false);   // native opens no transaction here either
+      if (sameAsPreset) return result(false, false, false);   // native opens no transaction here either
+
+      if (!lostTuner && rack.length === fresh.length && rack.every((p, i) => holdsStage(p, i))) {
+        // Same guard as native: tags that are already exactly this preset's are a no-op.
+        const tagsDiffer = rack.some((p, i) => p.preset?.id !== preset.id || (p.preset?.revision ?? 0) !== preset.revision
+          || p.preset?.stage !== i || p.preset?.name !== preset.name);
+        if (!tagsDiffer) return result(false, false, false);
+        pushUndo();
+        rack.forEach((p, i) => { p.preset = { id: preset.id, name: preset.name, revision: preset.revision, stage: i }; });
+        invalidate();
+        return result(true, false, true);
+      }
+
+      // "This preset, edited" (native, 2026-12-03): the rack is the preset's effects in
+      // the preset's order and nothing else, at least one row preset-tagged, values moved.
+      // The WHOLE rack is replaced, untagged rows included, so an effect the producer
+      // added before saving is not doubled. An untagged rack is never taken.
+      const processorOf = (type: string) => (type === "highpass" ? "lowpass" : type);
+      const edited = !lostTuner && tagged.length > 0 && rack.length === fresh.length
+        && rack.every((p, i) => processorOf(p.type) === processorOf(fresh[i]!.type));
+      const going = edited ? rack : tagged;
 
       pushUndo();
-      const at = owned.length > 0 ? rack.indexOf(owned[0]!) : rack.length;
-      const kept = rack.filter((p) => p.preset?.id !== preset.id);
+      const at = going.length > 0 ? rack.indexOf(going[0]!) : rack.length;
+      const kept = rack.filter((p) => !going.includes(p));
       const insertAt = Math.min(at, kept.length);
       t.plugins = [...kept.slice(0, insertAt), ...fresh, ...kept.slice(insertAt)];
       t.plugins.forEach((p, i) => { p.index = i; });
       invalidate();
-      return result(true, owned.length > 0);
+      return result(true, tagged.length > 0, false);
+    }
+    // The user's own track-chain presets. Mirrors native cmdSaveTrackPreset's CONTRACT:
+    // the same refusals in the same order, nothing in the song changes (no undo step, no
+    // retagging), and a taken name is refused with data {exists, existingTitle} so the
+    // menu can offer Replace. The mock keeps the saved rows instead of a file.
+    case "save_track_preset": {
+      const trackId = str(args.trackId);
+      if (!trackId) return err(command, "trackId is required -- a preset is saved from one named track");
+      const t = findTrack(trackId);
+      if (!t) return err(command, "no track: " + trackId);
+      if (t.type === "drum") return err(command, "a preset is saved from an audio track; this is a drum track");
+      if (t.isInstrument || (t.plugins ?? []).some((p) => p.isInstrument))
+        return err(command, "this track hosts an instrument; a preset is saved from an audio track");
+      if (t.isReturn) return err(command, "this is a return track; save the preset from the vocal track that feeds it");
+      const name = typeof args.name === "string" ? args.name.trim() : "";
+      if (!name) return err(command, "give the preset a name");
+      if ([...name].length > 64) return err(command, "a preset name is at most 64 characters");
+      const id = "user." + trackPresetSlug(name);
+
+      const chain = t.plugins ?? [];
+      const cant = (why: string) => err(command, "Can't save: " + why);
+      if (chain.length === 0) return cant("this track has no effects yet.");
+      if (chain.length > MOCK_MAX_PRESET_STAGES)
+        return cant(`this track has ${chain.length} effects and a preset holds at most ${MOCK_MAX_PRESET_STAGES}.`);
+      for (const p of chain) {
+        if (p.external)
+          return cant(`${p.name} is a third-party plugin. Presets hold Mosh's built-in effects only.`);
+        if (p.rave || !MOCK_PRESET_TYPES.has(p.type))
+          return cant(`${p.name} can't be saved in a preset. Presets hold Mosh's built-in effects only.`);
+        const automated = p.params.find((q) => (q.points?.length ?? 0) > 0);
+        if (automated) return cant(`${automated.name} on ${p.name} is automated`);
+        // The compressor's ratio is stored as a slope; 0 is "infinity to 1".
+        if (p.type === "compressor" && (p.params.find((q) => q.index === 1)?.value ?? 1) <= 0)
+          return cant(`the ${p.name}'s ratio is at its maximum (infinity to 1), which a preset can't hold. Turn the ratio down a little and save again.`);
+      }
+
+      const file = `${MOCK_USER_PRESET_DIR}${id}.json`;
+      const existing = mockUserTrackPresets.find((p) => p.file === file);
+      if (existing && args.overwrite !== true)
+        return { ok: false, command, error: "preset exists: " + existing.name,
+          data: { exists: true, existingTitle: existing.name, id, file } };
+      const revision = existing ? existing.revision + 1 : 0;
+      const rows = chain.map((p) => {
+        const row = structuredClone(p);
+        delete row.preset;
+        return row;
+      });
+      const saved: MockUserTrackPreset = { id, name, revision, fileName: id, file, aliases: [], rows };
+      mockUserTrackPresets = [...mockUserTrackPresets.filter((p) => p.file !== file), saved];
+      return ok(command, {
+        id, name, file, revision, overwritten: !!existing,
+        stages: rows.map((p) => ({ processor: p.type === "highpass" ? "lowpass" : p.type, bypassed: !p.enabled })),
+      });
+    }
+    case "delete_track_preset": {
+      const file = typeof args.file === "string" ? args.file : "";
+      if (!file.startsWith("/")) return err(command, "file is required -- the preset's path from list_presets");
+      if (file.startsWith("/presets/") || file.startsWith("/mock/presets/"))
+        return err(command, "Built-in presets can't be deleted.");
+      const leaf = file.startsWith(MOCK_USER_PRESET_DIR) ? file.slice(MOCK_USER_PRESET_DIR.length) : "";
+      if (!leaf || leaf.includes("/") || !leaf.toLowerCase().endsWith(".json"))
+        return err(command, "not a preset in your library: " + file);
+      const gone = mockUserTrackPresets.find((p) => p.file === file);
+      if (!gone) return err(command, "preset file not found: " + file);
+      mockUserTrackPresets = mockUserTrackPresets.filter((p) => p !== gone);
+      // Any role whose default names the deleted file is cleared (native
+      // clearTrackChainDefaultsNaming).
+      const clearedDefaults = mockDefaultForStem(gone.fileName);
+      for (const role of clearedDefaults) delete mockTrackChainDefaults[role];
+      return ok(command, { file, name: gone.name, clearedDefaults: clearedDefaults as string[] });
+    }
+    // This Mac's default chain for a new recording song's Lead vocal or Ad-libs. Mirrors
+    // native cmdSetDefaultTrackPreset: a machine preference, so no undo step; `file` is a
+    // listed track-chain preset (the user's or a bundled one), or null to clear the role.
+    case "set_default_track_preset": {
+      const role = args.role;
+      if (role !== "lead" && role !== "adlibs") return err(command, 'role must be "lead" or "adlibs"');
+      const fileArg = args.file;
+      const clearing = fileArg === null || fileArg === undefined;
+      const notAPath = "file must be a preset's path from list_presets, or null to go back to the Mosh default";
+      if (!clearing && typeof fileArg !== "string") return err(command, notAPath);
+      let changed = false;
+      if (clearing) {
+        changed = role in mockTrackChainDefaults;
+        delete mockTrackChainDefaults[role];
+      } else {
+        const file = fileArg as string;
+        if (!file.startsWith("/")) return err(command, notAPath);
+        const inLibrary = (dir: string) => file.startsWith(dir) && !file.slice(dir.length).includes("/");
+        if (!(inLibrary(MOCK_USER_PRESET_DIR) || inLibrary("/presets/track-chain/")) || !file.toLowerCase().endsWith(".json"))
+          return err(command, "not a track preset in the library: " + file);
+        const preset = MOCK_TRACK_PRESETS.find((p) => p.file === file) ?? mockUserTrackPresets.find((p) => p.file === file);
+        if (!preset) return err(command, "preset file not found: " + file);
+        changed = mockTrackChainDefaults[role] !== preset.fileName;
+        mockTrackChainDefaults[role] = preset.fileName;
+      }
+      const entry = (r: MockDefaultRole) => {
+        const chosen = mockDefaultTrackChain(r);
+        return chosen ? { name: chosen.preset.fileName, title: chosen.preset.name, file: chosen.preset.file, source: chosen.source, valid: true } : null;
+      };
+      return ok(command, { role, changed, defaults: { lead: entry("lead"), adlibs: entry("adlibs") } });
     }
     case "load_preset": {
       const t = findTrack(str(args.trackId));
@@ -6998,6 +7254,8 @@ export function __resetMockForTests(): void {
   syncRecents();
   landedLayers.clear();
   mockCorpusLines = 0;
+  mockUserTrackPresets = [];
+  mockTrackChainDefaults = {};
   mockPluginBlocklist = [];
   mockAgentMemoryGlobal = { preference: [], drum_pattern: [], lyric_framework: [] };
   mockAgentMemoryProject = [];
@@ -7009,6 +7267,7 @@ export function __resetMockForTests(): void {
   mockTxnIds = [];            // CAP-PRJ-005 — the mirror follows the stacks it mirrors
   mockNextTxnId = 1;
   inBatch = false;
+  mockLegacyBatch = null;
   mockGesture = null;
   mockOpenedNoTxn = false;
   mockTxn = null;          // FS-B2a — a leaked transaction would refuse the next test's mutations

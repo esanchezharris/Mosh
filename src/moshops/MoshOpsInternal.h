@@ -335,6 +335,7 @@ namespace mosh
         // effectiveBuiltinType/builtinCreationXmlType below for the two-way translation.
         { "highpass",     "High-Pass Filter",      "Filter",     false },
         { "softclip",     "Soft Clipper",          "Dynamics",   false },
+        { "moshGate",     "Mosh Gate",             "Dynamics",   false },
     };
 
     inline const BuiltinSpec* findBuiltin (const juce::String& type)

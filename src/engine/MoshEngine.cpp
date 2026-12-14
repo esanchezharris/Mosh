@@ -291,6 +291,7 @@ MoshEngine::MoshEngine (bool openAudioDevice, bool freshSession, const juce::Str
     const bool useOwnerSession = ! freshSession
                               && freshSessionName.isEmpty()
                               && explicitSession.isEmpty();
+    ownerSession = useOwnerSession;
     const auto moshDir = mosh::sessionpaths::moshDataDirectory (! useOwnerSession);
     session = mosh::sessionpaths::resolveSessionDirectory (
         moshDir, sessionLeaf, uniqueTag, useOwnerSession, explicitSession.isNotEmpty());

@@ -6,6 +6,7 @@ import { eqPanelDef } from "./EqPanel";
 import { filterPanelDef } from "./FilterPanel";
 import { compressorPanelDef } from "./CompressorPanel";
 import { softClipPanelDef } from "./SoftClipPanel";
+import { gatePanelDef } from "./GatePanel";
 import { reverbPanelDef } from "./ReverbPanel";
 import { delayPanelDef } from "./DelayPanel";
 import { chorusPanelDef } from "./ChorusPanel";
@@ -23,6 +24,7 @@ export const PANELS: Partial<Record<string, PanelDef>> = {
   highpass: filterPanelDef,
   compressor: compressorPanelDef,
   softclip: softClipPanelDef,
+  moshGate: gatePanelDef,
   reverb: reverbPanelDef,
   delay: delayPanelDef,
   chorus: chorusPanelDef,

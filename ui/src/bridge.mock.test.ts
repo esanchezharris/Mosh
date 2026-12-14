@@ -226,6 +226,28 @@ describe("bridge.mock Mosh FX built-ins", () => {
       amount: expect.any(Number),
       timeMs: expect.any(Number),
     });
+    // Additive (MoshOTTPlugin::describeMoshFx): Depth, Time as a percentage, the strengths.
+    expect(ott).toMatchObject({ depth: 1, timePct: 100, upward: 1, downward: 1 });
+  });
+
+  it("load_builtin puts a NEW Mosh OTT at Depth 100 % in the insert's one undo step, on a track and on the master", async () => {
+    __resetMockForTests();
+    const created = await mockExecute<CommandResult<{ trackId: string }>>({ command: "create_track", args: { name: "OTT" } });
+    const trackId = created.data?.trackId ?? "";
+    const ottOf = async () => (await mockSnapshot<Snapshot>()).tracks.find((t) => t.id === trackId)?.plugins?.find((p) => p.type === "moshOTT");
+
+    expect((await mockExecute<CommandResult>({ command: "load_builtin", args: { trackId, type: "moshOTT" } })).ok).toBe(true);
+    const inserted = await ottOf();
+    expect(inserted?.params).toHaveLength(13);
+    expect(inserted?.params[0]).toMatchObject({ name: "Depth", value: 1, min: 0, max: 1 });
+    expect(inserted?.params[1].value).toBeCloseTo((120 - 5) / 495, 6);   // everything else at its default
+    expect(inserted?.params[6].value).toBeCloseTo(17 / 24, 6);
+    expect((await mockExecute<CommandResult>({ command: "undo", args: {} })).ok).toBe(true);
+    expect(await ottOf()).toBeUndefined();                                // one undo: the insert and its Depth together
+
+    expect((await mockExecute<CommandResult>({ command: "load_master_builtin", args: { type: "moshOTT" } })).ok).toBe(true);
+    const master = (await mockSnapshot<Snapshot>()).master?.plugins?.find((p) => p.type === "moshOTT");
+    expect(master?.params[0].value).toBe(1);
   });
 });
 

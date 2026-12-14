@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { CommandResult, Snapshot, Track } from "../types";
-import { defaultChainTargets, looksLikeSpeakers, setInputMonitor, setupVocalLoop, switchVocalPreset, tunerKeyWrites, writeTunerKey, type VocalSetupIO } from "./vocalSetup";
+import {
+  defaultChainTargets, defaultPresetFor, findPresetFileById, looksLikeSpeakers, mirrorLeadChain, presetOf, setInputMonitor, setVoiceKey,
+  setupVocalLoop, switchVocalPreset, tunerKeyWrites, vocalPresetStageIndices, writeTunerKey, type VocalSetupIO,
+} from "./vocalSetup";
 
 const track = (id: string, over: Partial<Track> = {}): Track =>
   ({ id, index: 0, name: id, type: "audio", volumeDb: 0, pan: 0, mute: false, solo: false, clips: [], plugins: [], ...over }) as unknown as Track;
@@ -40,6 +43,10 @@ describe("setupVocalLoop (the Booth's and the Start page's shared recipe)", () =
     presetsData?: unknown;
     monitorOk?: boolean;
     applyFails?: string;
+    /** Refuse apply_track_preset of this file on every track. */
+    refuseFile?: string;
+    /** Refuse apply_track_preset of this file on this one track. */
+    refuseOn?: { trackId: string; file: string };
   } = {}) {
     const calls: Call[] = [];
     const tracks = over.tracks ?? [track("L"), track("T")];
@@ -49,6 +56,9 @@ describe("setupVocalLoop (the Booth's and the Start page's shared recipe)", () =
         calls.push({ command, args });
         if (command === "loop_setup") return over.setup ?? { ok: true, command, data: { takesTrackId: "T", armed: true } };
         if (command === "apply_track_preset" && over.applyFails === args?.trackId) return { ok: false, command, error: "busy" };
+        if (command === "apply_track_preset" && over.refuseFile === args?.file) return { ok: false, command, error: "preset is from a newer Mosh" };
+        if (command === "apply_track_preset" && over.refuseOn?.file === args?.file && over.refuseOn?.trackId === args?.trackId)
+          return { ok: false, command, error: "the file changed" };
         return { ok: true, command };
       },
       query: async (command, args) => {
@@ -97,6 +107,284 @@ describe("setupVocalLoop (the Booth's and the Start page's shared recipe)", () =
   it("names the track a chain could not be added to", async () => {
     const { io: x, snap } = io({ applyFails: "T" });
     expect((await setupVocalLoop(x, "L", snap)).notes).toEqual(["Vocal chain not added to T: busy"]);
+  });
+
+  // The non-template path (a loop set up on a song that is not the recording template)
+  // uses the same Lead default New Recording Song does: list_presets' defaultFor.
+  const CLEAN_ENTRY = { name: "mosh-clean-lead-v0", file: "/p/mosh-clean-lead-v0.json", source: "bundled", id: "mosh.clean-lead", title: "Mosh Clean Lead v0", valid: true, defaultFor: [] as string[] };
+  const OWN_ENTRY = { name: "user.my-vox", file: "/u/user.my-vox.json", source: "user", id: "user.my-vox", title: "My Vox", valid: true, defaultFor: ["lead"] };
+  const applied = (calls: Call[]) => calls.filter((c) => c.command === "apply_track_preset").map((c) => [c.args?.trackId, c.args?.file]);
+
+  it("this Mac's Lead vocal default goes on Lead and Takes instead of Clean Lead, and the note names it", async () => {
+    const { io: x, calls, snap } = io({ presetsData: { presets: [CLEAN_ENTRY, OWN_ENTRY] } });
+    const r = await setupVocalLoop(x, "L", snap);
+    expect(applied(calls)).toEqual([["L", OWN_ENTRY.file], ["T", OWN_ENTRY.file]]);
+    expect(r.notes).toEqual(["Added your default vocal chain, My Vox; change it in Mix"]);
+  });
+
+  it("a default for Ad-libs only, or one whose file no longer reads, is not the Lead's: Clean Lead goes on", async () => {
+    for (const own of [{ ...OWN_ENTRY, defaultFor: ["adlibs"] }, { ...OWN_ENTRY, valid: false }, { ...OWN_ENTRY, defaultFor: undefined }]) {
+      const { io: x, calls, snap } = io({ presetsData: { presets: [CLEAN_ENTRY, own] } });
+      const r = await setupVocalLoop(x, "L", snap);
+      expect(applied(calls)).toEqual([["L", CLEAN_ENTRY.file], ["T", CLEAN_ENTRY.file]]);
+      expect(r.notes).toEqual(["Added the Mosh Clean Lead v0 vocal chain; change it in Mix"]);
+    }
+  });
+
+  it("a default the engine refuses falls back to the bundled chain on both tracks", async () => {
+    const { io: x, calls, snap } = io({ presetsData: { presets: [CLEAN_ENTRY, OWN_ENTRY] }, refuseFile: OWN_ENTRY.file });
+    const r = await setupVocalLoop(x, "L", snap);
+    expect(applied(calls)).toEqual([["L", OWN_ENTRY.file], ["L", CLEAN_ENTRY.file], ["T", CLEAN_ENTRY.file]]);
+    // Re-specified 2026-12-03: the note says the singer's default was not used, and why.
+    expect(r.notes).toEqual(["Your default My Vox couldn't be added (preset is from a newer Mosh), so Mosh Clean Lead v0 went on instead; change it in Mix"]);
+  });
+
+  it("a default refused on the second lane (Takes) says so too, after the Lead already took it", async () => {
+    const { io: x, calls, snap } = io({ presetsData: { presets: [CLEAN_ENTRY, OWN_ENTRY] }, refuseOn: { trackId: "T", file: OWN_ENTRY.file } });
+    const r = await setupVocalLoop(x, "L", snap);
+    expect(applied(calls)).toEqual([["L", OWN_ENTRY.file], ["T", OWN_ENTRY.file], ["L", CLEAN_ENTRY.file], ["T", CLEAN_ENTRY.file]]);
+    expect(r.notes).toEqual(["Your default My Vox couldn't be added (the file changed), so Mosh Clean Lead v0 went on instead; change it in Mix"]);
+  });
+
+  it("a refused default on a build without the bundled chain is still reported", async () => {
+    const { io: x, snap } = io({ presetsData: { presets: [OWN_ENTRY] }, refuseFile: OWN_ENTRY.file });
+    expect((await setupVocalLoop(x, "L", snap)).notes).toEqual(["Your default My Vox couldn't be added (preset is from a newer Mosh)."]);
+  });
+
+  it("the bundled Clean Lead as the Lead default is applied once, under its usual note", async () => {
+    const { io: x, calls, snap } = io({ presetsData: { presets: [{ ...CLEAN_ENTRY, defaultFor: ["lead"] }] } });
+    const r = await setupVocalLoop(x, "L", snap);
+    expect(applied(calls)).toEqual([["L", CLEAN_ENTRY.file], ["T", CLEAN_ENTRY.file]]);
+    expect(r.notes).toEqual(["Added the Mosh Clean Lead v0 vocal chain; change it in Mix"]);
+  });
+
+  it("defaultPresetFor reads a role's default and ignores a broken file", () => {
+    expect(defaultPresetFor([CLEAN_ENTRY, OWN_ENTRY], "lead")).toBe(OWN_ENTRY);
+    expect(defaultPresetFor([CLEAN_ENTRY, OWN_ENTRY], "adlibs")).toBeUndefined();
+    expect(defaultPresetFor([{ ...OWN_ENTRY, valid: false }], "lead")).toBeUndefined();
+    expect(defaultPresetFor([{ name: "old", file: "/x.json" }], "lead")).toBeUndefined();   // an engine without defaultFor
+  });
+});
+
+describe("mirrorLeadChain (the Takes lane gets the Lead's preset, found by its id)", () => {
+  type Call = { command: string; args?: Record<string, unknown> };
+  const tag = (id: string, name: string, type: string, index: number, params: { index: number; value: number }[] = []) =>
+    ({ index, name: type, type, enabled: true, external: false, isInstrument: false, params, preset: { id, name, revision: 0, stage: index } });
+  const ownStages = (key = 0.5, scale = 1) => [
+    tag("user.my-vox", "My Vox", "moshAutoTune", 0, [{ index: 0, value: key }, { index: 1, value: scale }]),
+    tag("user.my-vox", "My Vox", "reverb", 1),
+  ];
+  const LISTED = [
+    { name: "mosh-clean-lead-v0", file: "/p/clean.json", source: "bundled", id: "mosh.clean-lead" },
+    { name: "mosh-tuned-lead-v0", file: "/p/tuned.json", source: "bundled", id: "mosh.tuned-lead" },
+    { name: "user.my-vox", file: "/u/user.my-vox.json", source: "user", id: "user.my-vox", title: "My Vox", valid: true },
+  ];
+  /** apply_track_preset of the user's file puts the SAVED chain (Key C, Chromatic) on the track. */
+  function fake(tracks: Track[], listed: unknown[] = LISTED, refuse: { command: string; paramIndex?: number; error?: string }[] = []) {
+    const calls: Call[] = [];
+    const live = JSON.parse(JSON.stringify(tracks)) as Track[];
+    const x: VocalSetupIO = {
+      run: async (command, args = {}) => {
+        calls.push({ command, args });
+        const refused = refuse.find((r) => r.command === command && (r.paramIndex === undefined || r.paramIndex === args.paramIndex));
+        if (refused) return { ok: false, command, error: refused.error ?? "refused" };
+        const t = live.find((y) => y.id === args.trackId);
+        if (command === "set_plugin_param" && t) {
+          const param = t.plugins?.[args.index as number]?.params.find((q) => q.index === args.paramIndex);
+          if (param) param.value = args.value as number;
+        }
+        if (command === "apply_track_preset" && t) {
+          const fresh = args.file === "/u/user.my-vox.json" ? ownStages(0, 0) : [tag("mosh.tuned-lead", "Mosh Tuned Lead v0", "moshAutoTune", 0, [{ index: 0, value: 0 }, { index: 1, value: 0 }])];
+          t.plugins = [...(t.plugins ?? []).filter((p) => !p.preset), ...fresh] as unknown as Track["plugins"];
+          t.plugins!.forEach((p, i) => { p.index = i; });
+        }
+        return { ok: true, command };
+      },
+      query: async (command, args) => { calls.push({ command, args }); return { ok: true, command, data: { presets: listed } }; },
+      snapshot: () => ({ tracks: live }) as unknown as Snapshot,
+      setMonitor: async () => true,
+    };
+    return { io: x, calls, live };
+  }
+  const lane = (id: string, plugins: unknown[] = []) => track(id, { plugins: plugins as Track["plugins"] });
+  const writes = (calls: Call[]) => calls.filter((c) => c.command !== "list_presets");
+
+  it("a Lead carrying the singer's own preset gives an empty Takes lane the same file, then its Key and Scale", async () => {
+    const f = fake([lane("L", ownStages(5 / 11, 1)), lane("T")]);
+    expect(await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!)).toBeNull();
+    // ONE undo step: the apply and the two key writes sit inside one batch, opened only
+    // after the preset's file was found (list_presets comes first).
+    expect(f.calls.map((c) => c.command)).toEqual(["list_presets", "batch_begin", "apply_track_preset", "set_plugin_param", "set_plugin_param", "batch_end"]);
+    expect(writes(f.calls)).toEqual([
+      { command: "batch_begin", args: { name: "Vocal chain" } },
+      { command: "apply_track_preset", args: { trackId: "T", file: "/u/user.my-vox.json" } },
+      { command: "set_plugin_param", args: { trackId: "T", index: 0, paramIndex: 0, value: 5 / 11 } },
+      { command: "set_plugin_param", args: { trackId: "T", index: 0, paramIndex: 1, value: 1 } },
+      { command: "batch_end", args: {} },
+    ]);
+  });
+
+  it("a Lead whose preset has no AutoTune needs no batch: the apply is the one step", async () => {
+    const dry = [tag("user.my-vox", "My Vox", "reverb", 0)];
+    const f = fake([lane("L", dry), lane("T")]);
+    expect(await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!)).toBeNull();
+    expect(writes(f.calls).map((c) => c.command)).toEqual(["apply_track_preset"]);
+  });
+
+  it("Fix it with a Lead key that differs from the saved file is ONE batch, and a refusal takes it back", async () => {
+    const takesTuned = [tag("mosh.tuned-lead", "Mosh Tuned Lead v0", "moshAutoTune", 0, [{ index: 0, value: 0 }, { index: 1, value: 0 }])];
+    const f = fake([lane("L", ownStages(5 / 11, 1)), lane("T", takesTuned)]);
+    expect(await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!, { replace: true })).toBeNull();
+    expect(writes(f.calls).map((c) => c.command)).toEqual(["batch_begin", "apply_track_preset", "set_plugin_param", "set_plugin_param", "batch_end"]);
+
+    // the Scale write is refused after the apply and the Key landed: end the batch, undo it
+    const half = fake([lane("L", ownStages(5 / 11, 1)), lane("T", takesTuned)], LISTED, [{ command: "set_plugin_param", paramIndex: 1, error: "frozen" }]);
+    expect(await mirrorLeadChain(half.io, "L", "T", half.io.snapshot()!, { replace: true })).toBe("Vocal chain not added to T: frozen");
+    expect(writes(half.calls).map((c) => c.command)).toEqual(["batch_begin", "apply_track_preset", "set_plugin_param", "set_plugin_param", "batch_end", "undo"]);
+
+    // the apply itself is refused: nothing landed, so the batch is ended and NOT undone
+    const none = fake([lane("L", ownStages(5 / 11, 1)), lane("T", takesTuned)], LISTED, [{ command: "apply_track_preset", error: "recording" }]);
+    expect(await mirrorLeadChain(none.io, "L", "T", none.io.snapshot()!, { replace: true })).toBe("Vocal chain not added to T: recording");
+    expect(writes(none.calls).map((c) => c.command)).toEqual(["batch_begin", "apply_track_preset", "batch_end"]);
+
+    // a batch that cannot be opened (one is open already): the commands join that step
+    const joined = fake([lane("L", ownStages(5 / 11, 1)), lane("T", takesTuned)], LISTED, [{ command: "batch_begin", error: "a batch is already open" }]);
+    expect(await mirrorLeadChain(joined.io, "L", "T", joined.io.snapshot()!, { replace: true })).toBeNull();
+    expect(writes(joined.calls).map((c) => c.command)).toEqual(["batch_begin", "apply_track_preset", "set_plugin_param", "set_plugin_param"]);
+  });
+
+  it("Fix it on a Takes lane already in step sends nothing: no command, no empty batch", async () => {
+    const f = fake([lane("L", ownStages(5 / 11, 1)), lane("T", ownStages(5 / 11, 1))]);
+    expect(await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!, { replace: true })).toBeNull();
+    expect(f.calls).toEqual([]);
+  });
+
+  it("the bundled Tuned Lead is still mirrored, and by file stem on an engine that lists no ids", async () => {
+    const tunedLead = [tag("mosh.tuned-lead", "Mosh Tuned Lead v0", "moshAutoTune", 0, [{ index: 0, value: 0 }, { index: 1, value: 0 }])];
+    const f = fake([lane("L", tunedLead), lane("T")]);
+    await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!);
+    expect(writes(f.calls).filter((c) => !c.command.startsWith("batch_"))).toEqual([{ command: "apply_track_preset", args: { trackId: "T", file: "/p/tuned.json" } }]);
+    const old = fake([lane("L", tunedLead), lane("T")], LISTED.slice(0, 2).map(({ name, file }) => ({ name, file })));
+    await mirrorLeadChain(old.io, "L", "T", old.io.snapshot()!);
+    expect(writes(old.calls).filter((c) => !c.command.startsWith("batch_"))).toEqual([{ command: "apply_track_preset", args: { trackId: "T", file: "/p/tuned.json" } }]);
+  });
+
+  it("never touches a Takes lane that already has effects, a Lead with no preset, or a Lead with two", async () => {
+    for (const tracks of [
+      [lane("L", ownStages()), lane("T", [{ index: 0, name: "EQ", type: "eq", enabled: true, external: false, isInstrument: false, params: [] }])],
+      [lane("L"), lane("T")],
+      [lane("L", [...ownStages(), tag("mosh.clean-lead", "Mosh Clean Lead v0", "compressor", 2)]), lane("T")],
+    ]) {
+      const f = fake(tracks);
+      expect(await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!)).toBeNull();
+      expect(writes(f.calls)).toEqual([]);
+    }
+  });
+
+  it("replace (the checklist's Fix it) puts the Lead's preset on a Takes lane that carries another", async () => {
+    const f = fake([lane("L", ownStages(5 / 11, 1)), lane("T", [tag("mosh.tuned-lead", "Mosh Tuned Lead v0", "moshAutoTune", 0)])]);
+    expect(await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!, { replace: true })).toBeNull();
+    expect(writes(f.calls)[1]).toEqual({ command: "apply_track_preset", args: { trackId: "T", file: "/u/user.my-vox.json" } });
+    expect(f.live[1]!.plugins!.map((p) => p.preset?.id)).toEqual(["user.my-vox", "user.my-vox"]);
+  });
+
+  it("a preset that is no longer in the library is not applied; replace says so by name", async () => {
+    const gone = LISTED.slice(0, 2);
+    const quiet = fake([lane("L", ownStages()), lane("T")], gone);
+    expect(await mirrorLeadChain(quiet.io, "L", "T", quiet.io.snapshot()!)).toBeNull();
+    expect(writes(quiet.calls)).toEqual([]);
+    const fix = fake([lane("L", ownStages()), lane("T")], gone);
+    // Re-specified 2026-12-03: the note also says the way out (the step is otherwise a dead end).
+    expect(await mirrorLeadChain(fix.io, "L", "T", fix.io.snapshot()!, { replace: true }))
+      .toBe('My Vox is no longer in your presets, so T kept its own sound. Save the Lead\'s chain again as "My Vox" (Preset, in Mix), then press Fix it.');
+    expect(writes(fix.calls)).toEqual([]);   // and no batch was opened for it
+    // a listed file that no longer reads is not the preset either
+    const broken = fake([lane("L", ownStages()), lane("T")], [...gone, { ...LISTED[2]!, valid: false }]);
+    expect(await findPresetFileById(broken.io, "user.my-vox")).toBeUndefined();
+  });
+
+  it("presetOf is the one preset a track carries, whatever its id", () => {
+    expect(presetOf(lane("L", ownStages()))).toEqual({ id: "user.my-vox", name: "My Vox" });
+    expect(presetOf(lane("L"))).toBeNull();
+    expect(presetOf(undefined)).toBeNull();
+    expect(presetOf(lane("L", [...ownStages(), tag("mosh.clean-lead", "c", "eq", 2)]))).toBeNull();
+  });
+
+  it("vocalPresetStageIndices lists every preset stage, whichever preset, highest first, and no untagged effect", () => {
+    const mixed = [
+      { index: 0, name: "Gate", type: "gate", enabled: true, external: false, isInstrument: false, params: [] },
+      tag("user.my-vox", "My Vox", "moshAutoTune", 1), tag("mosh.clean-lead", "c", "eq", 2), tag("user.my-vox", "My Vox", "reverb", 3),
+    ];
+    expect(vocalPresetStageIndices(lane("L", mixed))).toEqual([3, 2, 1]);
+    expect(vocalPresetStageIndices(lane("L"))).toEqual([]);
+  });
+});
+
+describe("setVoiceKey (the key on whatever AutoTune the Lead and Takes carry)", () => {
+  type Call = { command: string; args?: Record<string, unknown> };
+  const tuner = (index: number, key: number, scale: number, presetId?: string) => ({
+    index, name: "Mosh AutoTune", type: "moshAutoTune", enabled: true, external: false, isInstrument: false,
+    params: [{ index: 0, value: key }, { index: 1, value: scale }],
+    ...(presetId ? { preset: { id: presetId, name: presetId, revision: 0, stage: 0 } } : {}),
+  });
+  const fx = (index: number) => ({ index, name: "EQ", type: "eq", enabled: true, external: false, isInstrument: false, params: [] });
+  function fake(tracks: Track[], refuseNth?: number) {
+    const calls: Call[] = [];
+    let params = 0;
+    const run = async (command: string, args?: Record<string, unknown>): Promise<CommandResult | null> => {
+      calls.push({ command, args });
+      if (command === "set_plugin_param" && (params += 1) === refuseNth) return { ok: false, command, error: "track is frozen" };
+      return { ok: true, command };
+    };
+    return { calls, io: { run, snapshot: () => ({ tracks }) as unknown as Snapshot }, names: () => calls.map((c) => c.command) };
+  }
+  const lane = (id: string, plugins: unknown[], over: Partial<Track> = {}) => track(id, { plugins: plugins as Track["plugins"], ...over });
+  const A_MINOR = { keyLabel: "A", scale: "Minor" as const };
+
+  it("one batch: Key then Scale on each lane's tuner, at that lane's own index, whatever preset put it there", async () => {
+    const f = fake([lane("L", [tuner(0, 0, 0, "user.my-vox")]), lane("T", [fx(0), tuner(1, 0, 0)])]);
+    const r = await setVoiceKey(f.io, { leadId: "L", takesId: "T", key: A_MINOR });
+    expect(r).toEqual({ ok: true, error: null, wrote: 4, skipped: [] });
+    expect(f.calls).toEqual([
+      { command: "batch_begin", args: { name: "Vocal key" } },
+      { command: "set_plugin_param", args: { trackId: "L", index: 0, paramIndex: 0, value: 9 / 11 } },
+      { command: "set_plugin_param", args: { trackId: "L", index: 0, paramIndex: 1, value: 1 } },
+      { command: "set_plugin_param", args: { trackId: "T", index: 1, paramIndex: 0, value: 9 / 11 } },
+      { command: "set_plugin_param", args: { trackId: "T", index: 1, paramIndex: 1, value: 1 } },
+      { command: "batch_end", args: {} },
+    ]);
+  });
+
+  it("only what differs is written, and with nothing to write no batch is opened at all", async () => {
+    const half = fake([lane("L", [tuner(0, 9 / 11, 0)]), lane("T", [tuner(0, 9 / 11, 1)])]);
+    expect((await setVoiceKey(half.io, { leadId: "L", takesId: "T", key: A_MINOR })).wrote).toBe(1);
+    expect(half.calls.filter((c) => c.command === "set_plugin_param")).toEqual([
+      { command: "set_plugin_param", args: { trackId: "L", index: 0, paramIndex: 1, value: 1 } },
+    ]);
+    const same = fake([lane("L", [tuner(0, 9 / 11, 1)]), lane("T", [tuner(0, 9 / 11, 1)])]);
+    expect(await setVoiceKey(same.io, { leadId: "L", takesId: "T", key: A_MINOR })).toEqual({ ok: true, error: null, wrote: 0, skipped: [] });
+    expect(same.calls).toEqual([]);
+    const none = fake([lane("L", [fx(0)])]);
+    expect((await setVoiceKey(none.io, { leadId: "L", key: A_MINOR })).wrote).toBe(0);
+    expect(none.calls).toEqual([]);
+  });
+
+  it("a frozen lane is left alone and named; the Lead with no Takes lane is written alone", async () => {
+    const f = fake([lane("L", [tuner(0, 0, 0)]), lane("T", [tuner(0, 0, 0)], { frozen: true, name: "Takes" })]);
+    const r = await setVoiceKey(f.io, { leadId: "L", takesId: "T", key: A_MINOR });
+    expect(r.skipped).toEqual(["Takes"]);
+    expect(f.calls.filter((c) => c.command === "set_plugin_param").every((c) => c.args?.trackId === "L")).toBe(true);
+    const solo = fake([lane("L", [tuner(0, 0, 0)])]);
+    expect((await setVoiceKey(solo.io, { leadId: "L", takesId: null, key: A_MINOR })).wrote).toBe(2);
+  });
+
+  it("a refusal ends the batch, and undoes it only when something had landed", async () => {
+    const first = fake([lane("L", [tuner(0, 0, 0)])], 1);
+    expect(await setVoiceKey(first.io, { leadId: "L", key: A_MINOR })).toMatchObject({ ok: false, error: "track is frozen" });
+    expect(first.names()).toEqual(["batch_begin", "set_plugin_param", "batch_end"]);          // nothing landed: no undo
+    const second = fake([lane("L", [tuner(0, 0, 0)])], 2);
+    expect((await setVoiceKey(second.io, { leadId: "L", key: A_MINOR })).ok).toBe(false);
+    expect(second.names()).toEqual(["batch_begin", "set_plugin_param", "set_plugin_param", "batch_end", "undo"]);
   });
 });
 

@@ -107,6 +107,7 @@ option(MOSH_ENABLE_DEMO_COMPACT_MELODY "Demo-only: bypass the agent loop for in-
 option(MOSH_BUILD_TESTS "Build the Catch2 + command-surface test target" ON)
 option(MOSH_BUILD_PLUGIN_FIXTURES "Build deterministic in-repo VST3 fixtures for plugin-host smoke tests" OFF)
 option(MOSH_BUILD_RETUNE_CLI "Build MoshRetuneCli, the offline AutoTune renderer for listening tests" OFF)
+option(MOSH_BUILD_OTT_MEASURE "Build MoshOttMeasure, the developer tool that measures an installed Xfer OTT (never in the gate, CI or the package)" OFF)
 option(MOSH_BUILD_REIMAGINE_PLUGIN "Build the owner-local Mosh Re-Imagine VST3" ${APPLE})
 # Linux audio backend: ALSA is JUCE's Linux default and is always on. JACK is opt-in
 # (needs libjack-dev); it is additive — the ALSA path is unchanged when this is OFF.
@@ -285,6 +286,9 @@ if (MOSH_BUILD_APP)
         src/app/selftest/VocalPresetSelfTest.cpp
         src/app/selftest/TunedLeadPresetSelfTest.cpp
         src/app/selftest/StartFlowSelfTest.cpp
+        src/app/selftest/UserPresetSelfTest.cpp
+        src/app/selftest/MoshGateSelfTest.cpp
+        src/app/selftest/MoshOttSelfTest.cpp
         src/app/selftest/RecordingTargetSelfTest.cpp
         src/app/selftest/PluginPanelsSelfTest.cpp
         src/multiplayer/AudioRefValidation.cpp
@@ -375,6 +379,9 @@ if (MOSH_BUILD_APP)
         src/plugins/moshfx/MoshSamplerPlugin.cpp
         src/plugins/moshfx/MoshOTTDsp.cpp
         src/plugins/moshfx/MoshOTTPlugin.cpp
+        # Mosh Gate: a zero-latency noise gate (GateCore is the pure DSP, shared with MoshTests).
+        src/plugins/moshfx/MoshGateDsp.cpp
+        src/plugins/moshfx/MoshGatePlugin.cpp
         # R3.3 — plain tanh soft clip built-in (no separate DSP TU; it's stateless math).
         src/plugins/moshfx/MoshSoftClipPlugin.cpp
         src/plugins/moshfx/MoshXFeedbackDsp.cpp
@@ -792,6 +799,10 @@ endif()
 
 if (MOSH_BUILD_RETUNE_CLI)
     add_subdirectory(tools/retune-cli)
+endif()
+
+if (MOSH_BUILD_OTT_MEASURE)
+    add_subdirectory(tools/ott-measure)
 endif()
 
 if (MOSH_BUILD_PLUGIN_FIXTURES)

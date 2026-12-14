@@ -611,8 +611,17 @@ void runPluginPanelsSelfTest (MoshEngine& eng, MoshOps& ops, const PluginPanelsS
         check (allRanged (at["delay"], 2) && range (at["delay"], 0, -30.0, 0.0) && range (at["delay"], 1, 0.0, 1.0),
                "delay: feedback -30..0 dB, mix 0..1");
         check (allRanged (at["pitchShifter"], 1) && range (at["pitchShifter"], 0, -24.0, 24.0), "pitchShifter: -24..24 semitones");
-        check (allRanged (at["moshOTT"], 7) && range (at["moshOTT"], 1, 5.0, 500.0) && range (at["moshOTT"], 6, -18.0, 6.0),
-               "moshOTT publishes all 7 ranges (time 5..500 ms, output -18..6 dB)");
+        // Re-specified for the measured OTT: the first seven keep their ranges (stored
+        // projects and automation depend on them); six arrived with it.
+        check (allRanged (at["moshOTT"], MoshOTTPlugin::kNumParams) && MoshOTTPlugin::kNumParams == 13,
+               "moshOTT publishes min/max on all 13 parameters");
+        check (range (at["moshOTT"], 0, 0.0, 1.0) && range (at["moshOTT"], 1, 5.0, 500.0) && range (at["moshOTT"], 2, -12.0, 12.0)
+                   && range (at["moshOTT"], 3, -12.0, 12.0) && range (at["moshOTT"], 4, -12.0, 12.0) && range (at["moshOTT"], 5, 0.0, 1.0)
+                   && range (at["moshOTT"], 6, -18.0, 6.0),
+               "moshOTT's original seven keep their ranges (depth 0..1, time 5..500 ms, band gains -12..12 dB, mix 0..1, output -18..6 dB)");
+        check (range (at["moshOTT"], 7, -24.0, 24.0) && range (at["moshOTT"], 8, 0.0, 2.0) && range (at["moshOTT"], 9, 0.0, 1.0)
+                   && range (at["moshOTT"], 10, -24.0, 24.0) && range (at["moshOTT"], 11, -24.0, 24.0) && range (at["moshOTT"], 12, -24.0, 24.0),
+               "moshOTT's new six: in gain -24..24 dB, upward 0..2, downward 0..1, low/mid/high threshold -24..24 dB");
         check (allRanged (at["softclip"], 2) && range (at["softclip"], 0, 0.0, 24.0) && range (at["softclip"], 1, -12.0, 0.0),
                "softclip: drive 0..24 dB, ceiling -12..0 dBFS");
         check (allRanged (at["moshXFeedback"], 7) && range (at["moshXFeedback"], 3, 50.0, 3000.0),
@@ -1173,21 +1182,26 @@ void runPluginPanelsSelfTest (MoshEngine& eng, MoshOps& ops, const PluginPanelsS
             check ((double) meterFor (ops.pluginMeters(), tid, sc).getProperty ("grDb", 99.0) < 0.01, "a quiet signal passes the soft clipper with ~0 dB reduction");
         }
 
-        // OTT: a loud low band is cut, a quiet one is lifted.
+        // OTT: a loud band is cut, a quiet one is lifted. Re-specified for the measured DSP:
+        // the level is the band detector's (a sine reads as its peak, after the pre gain),
+        // and the gain is the law at that level.
         {
             const int ott = at["moshOTT"];
             auto* plugin = livePlugin (eng, tid, ott);
-            check (setParam (ott, 0, 1.0), "OTT amount 100%");
-            auto loud = signal (2, 1.0, [] (int, int i) { return sine (110.0, i, 0.8f); });
+            // load_builtin put this new insert at Depth 100 % (MOSH-OTT pins that).
+            check (std::abs ((double) paramOf (ops, tid, ott, 0).getProperty ("value", 0.0) - 1.0) < 1.0e-6, "OTT is at Depth 100%");
+            auto loud = signal (2, 1.0, [] (int, int i) { return sine (500.0, i, 0.5f); });
             if (plugin != nullptr) drive (*plugin, loud, 256);
             const auto m = meterFor (ops.pluginMeters(), tid, ott);
             const auto bands = m.getProperty ("bands", var());
             check (m.isObject() && bands.size() == 3 && m.getProperty ("clipped", var()).isBool(), "OTT reports three bands and a clip flag");
-            check ((double) bands[0].getProperty ("levelDb", -100.0) > -20.0 && (double) bands[0].getProperty ("gainDb", 0.0) < -1.0,
-                   "a loud low band: level above -20 dB and a downward cut (" + bands[0].getProperty ("gainDb", 0.0).toString() + " dB)");
+            const double level = (double) bands[1].getProperty ("levelDb", -100.0), gain = (double) bands[1].getProperty ("gainDb", 0.0);
+            const double expectedLevel = db (0.5) + moshfx::kOttPreDb;
+            check (std::abs (level - expectedLevel) < 0.1,
+                   "a loud mid band: levelDb " + String (level, 3) + " is the tone's peak after the pre gain (" + String (expectedLevel, 3) + " dBFS)");
             {
-                // levelDb is the band envelope's peak: the same signal through an OTTCore
-                // with the plugin's time constant must give the same number.
+                // The gain is the law at that level, with the plugin's own time, strengths
+                // and threshold: the same signal through an OTTCore gives the same numbers.
                 const auto tp = paramOf (ops, tid, ott, 1);
                 const double timeMs = (double) tp.getProperty ("min", 0.0)
                                       + (double) tp.getProperty ("value", 0.0)
@@ -1197,26 +1211,30 @@ void runPluginPanelsSelfTest (MoshEngine& eng, MoshOps& ops, const PluginPanelsS
                 reference.timeMs = (float) timeMs;
                 moshfx::OTTCore core;
                 core.prepare (48000.0);
-                auto mono = signal (1, 1.0, [] (int, int i) { return sine (110.0, i, 0.8f); });
+                auto same = signal (2, 1.0, [] (int, int i) { return sine (500.0, i, 0.5f); });
                 float peakEnvelope = 0.0f;
-                for (int start = 0; start < mono.getNumSamples(); start += 256)
+                for (int start = 0; start < same.getNumSamples(); start += 256)
                 {
-                    core.processBlock (mono.getWritePointer (0, start), juce::jmin (256, mono.getNumSamples() - start), reference);
-                    peakEnvelope = juce::jmax (peakEnvelope, core.lastBlockMeter().peakEnvelope[0]);
+                    float* channels[2] = { same.getWritePointer (0, start), same.getWritePointer (1, start) };
+                    core.processBlock (channels, 2, juce::jmin (256, same.getNumSamples() - start), reference);
+                    peakEnvelope = juce::jmax (peakEnvelope, core.lastBlockMeter().peakEnvelope[1]);
                 }
-                const double expectedLevel = MoshLiveMetered::meterDb (peakEnvelope);
-                const double level = (double) bands[0].getProperty ("levelDb", 0.0);
-                check (std::abs (level - expectedLevel) < 0.01,
-                       "the low band's levelDb " + String (level, 3) + " is its envelope peak " + String (expectedLevel, 3) + " dB");
+                check (std::abs (level - MoshLiveMetered::meterDb (peakEnvelope)) < 0.01
+                           && std::abs (gain - (double) core.lastBlockMeter().gainDb[1]) < 0.01,
+                       "the mid band's levelDb and gainDb are an OTTCore's for the same signal (" + String (level, 3) + " dBFS, " + String (gain, 3) + " dB)");
+                const double law = moshfx::ottDynamicGainDb (1, level, 1.0, 1.0, 1.0, 0.0);
+                check (gain < -15.0 && std::abs (gain - law) < 0.1,
+                       "a downward cut, " + String (gain, 2) + " dB: the law at that level (" + String (law, 2) + " dB)");
             }
             check (! meterFor (ops.pluginMeters(), tid, ott).isObject(), "a second take with no new audio is empty");
-            auto quietLow = signal (2, 1.0, [] (int, int i) { return sine (110.0, i, 0.003f); });
-            if (plugin != nullptr) drive (*plugin, quietLow, 256);
+            auto quietMid = signal (2, 1.0, [] (int, int i) { return sine (500.0, i, 0.001f); });
+            if (plugin != nullptr) drive (*plugin, quietMid, 256);
             const auto q = meterFor (ops.pluginMeters(), tid, ott).getProperty ("bands", var());
-            check (q.size() == 3 && (double) q[0].getProperty ("gainDb", 0.0) > 0.5,
-                   "a quiet low band is lifted (" + q[0].getProperty ("gainDb", 0.0).toString() + " dB)");
+            const double quietLaw = moshfx::ottDynamicGainDb (1, db (0.001) + moshfx::kOttPreDb, 1.0, 1.0, 1.0, 0.0);
+            check (q.size() == 3 && std::abs ((double) q[1].getProperty ("gainDb", 0.0) - quietLaw) < 0.1 && quietLaw > 10.0,
+                   "a quiet mid band is lifted (" + q[1].getProperty ("gainDb", 0.0).toString() + " dB; the law says " + String (quietLaw, 2) + ")");
             check (ok (command (ops, "bypass_plugin", object ({ { "trackId", tid }, { "index", ott }, { "bypassed", true } }))), "bypass OTT");
-            auto again = signal (2, 0.25, [] (int, int i) { return sine (110.0, i, 0.8f); });
+            auto again = signal (2, 0.25, [] (int, int i) { return sine (500.0, i, 0.5f); });
             if (plugin != nullptr) drive (*plugin, again, 256);
             check (! meterFor (ops.pluginMeters(), tid, ott).isObject(), "a bypassed OTT reports no meter");
             check (ok (command (ops, "undo")), "un-bypass OTT");
