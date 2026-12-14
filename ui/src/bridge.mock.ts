@@ -863,6 +863,7 @@ const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_rec
   "cancel_lyric_job", "reject_lyric_proposal", "analyze_lyrics", "get_lyric_corpus_stats",
   "agent_memory_write", "agent_memory_delete", "agent_memory_clear",
   "report_issue", "list_issues", "update_issue", "export_issue", "attach_issue_file",
+  "dismiss_audio_stall",   // the stall notice's ack (native logs it undoable:false)
   // MOSHI-LOOP — the loop's preferences and transport verbs. loop_keep / loop_again are
   // deliberately absent: each opens one real transaction over the clip it moves.
   "loop_setup", "loop_navigate", "loop_home", "loop_lead_in",
@@ -5506,10 +5507,6 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       return ok(command, { file });
     }
 
-    // The V3 song title (2026-12-14) — mirrors native cmdRenameProject: the song saved under
-    // a sibling name with the same extension, the old one gone (native: to the Trash), the
-    // Recent list naming only the new one, the undo history untouched. Refuses an empty
-    // name and a name another song already has.
     // Friends round 2 — mirrors native cmdDismissAudioStall: acknowledges the pending stall
     // (native appends an ack line to audio-stalls.jsonl), no undo step, then invalidates.
     case "dismiss_audio_stall": {
@@ -5519,6 +5516,10 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       return ok(command, { dismissed: id !== "", id });
     }
 
+    // The V3 song title (2026-12-14) — mirrors native cmdRenameProject: the song saved under
+    // a sibling name with the same extension, the old one gone (native: to the Trash), the
+    // Recent list naming only the new one, the undo history untouched. Refuses an empty
+    // name and a name another song already has.
     case "rename_project": {
       const name = str(args.name).trim();
       if (!name) return err(command, "give the song a name");

@@ -5024,6 +5024,7 @@ juce::var MoshOps::cmdOpenWithoutPlugins (const juce::var& args)
 
     unregisterAllMeterClients();        // old measurers are still valid here; the Edit is about to swap
     endGestureWindow();                 // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();          // an editor holds its plugin; the plugin must not outlive its Edit
     int skipped = 0;
     if (auto refusal = eng.reloadInSafeMode (&skipped); refusal.isNotEmpty())
     {

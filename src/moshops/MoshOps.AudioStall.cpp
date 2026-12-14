@@ -3,9 +3,11 @@
 //   - the "audio_stall" event {id, kind, reportPath, sinceMs}: additive, emitted on the
 //     message thread when the watchdog (src/audio/AudioStallWatchdog.h) writes a report,
 //     followed by one snapshot_invalidated so the UI re-reads session.lastAudioStall.
-//   - snapshot.session.lastAudioStall {id, at, kind, reportPath, sinceMs, suspects[]}:
-//     additive, the newest audio-stalls.jsonl entry no one has dismissed. That is what a
-//     next launch shows after a stall that ended in a quit.
+//   - the "audio_stall_recovered" event {id}: additive, when that episode's callback or
+//     playhead moved again (also followed by snapshot_invalidated).
+//   - snapshot.session.lastAudioStall {id, at, kind, reportPath, sinceMs, suspects[],
+//     recovered}: additive, the newest audio-stalls.jsonl entry no one has dismissed. That
+//     is what a next launch shows after a stall that ended in a quit.
 //   - dismiss_audio_stall {}: acknowledges it. A machine-local note, not an edit to the
 //     song: no transaction, logged undoable:false, then snapshot_invalidated.
 //   - revealAudioStallReport(): the notice's "Reveal report" (a WebBridge native function,
@@ -22,9 +24,9 @@ using namespace juce;
 void MoshOps::wireAudioStallWatchdog()
 {
     if (auto* watchdog = eng.stallWatchdog())
-        watchdog->setStallListener ([this] (const juce::var& payload)
+        watchdog->setStallListener ([this] (const juce::String& type, const juce::var& payload)
         {
-            emit ("audio_stall", payload);
+            emit (type, payload);   // "audio_stall" or "audio_stall_recovered"
             emitSnapshotInvalidated();
         });
 }
@@ -60,7 +62,13 @@ juce::var MoshOps::cmdDismissAudioStall (const juce::var& args)
     if (id.isNotEmpty())
     {
         const auto file = AudioStallWatchdog::jsonlFile (eng.logsDir());
-        if (! file.appendText (audiostall::ackLine (id)))
+        // With a watchdog (a live device), its poller may be appending a stall or recovered
+        // line right now: write under its lock. Headless there is no other writer.
+        auto* watchdog = eng.stallWatchdog();
+        const bool written = watchdog != nullptr && AudioStallWatchdog::jsonlFile (watchdog->logsDirectory()) == file
+                           ? watchdog->appendJsonlLine (audiostall::ackLine (id))
+                           : file.appendText (audiostall::ackLine (id));
+        if (! written)
         {
             logLine ("dismiss_audio_stall", args, false, "could not write " + file.getFullPathName(), false);
             return errResult ("dismiss_audio_stall", "could not write " + file.getFullPathName());

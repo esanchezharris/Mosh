@@ -95,7 +95,7 @@ struct AudioStallWatchdog::Poller final : juce::Thread
             if (slept - lastSlept > 500.0)
                 owner.graceUntilMs.store (nowMs() + kSleepGraceMs);   // the Mac just woke
             lastSlept = slept;
-            owner.pollOnce();
+            owner.pollOnce (detector);   // never through owner.poller, which the destructor resets
             wait (50);
         }
     }
@@ -119,13 +119,31 @@ AudioStallWatchdog::~AudioStallWatchdog()
 {
     stopTimer();
     cancelPendingUpdate();
+    if (poller != nullptr)
+        poller->stopThread (2000);   // stop it before the pointer it was started from is released
     poller.reset();
     deviceManager.removeAudioCallback (&heartbeat);
 }
 
-void AudioStallWatchdog::setStallListener (std::function<void (const juce::var&)> listener)
+void AudioStallWatchdog::setStallListener (std::function<void (const juce::String&, const juce::var&)> listener)
 {
     stallListener = std::move (listener);
+}
+
+bool AudioStallWatchdog::appendJsonlLine (const juce::String& line)
+{
+    const std::lock_guard<std::mutex> lock (fileLock);
+    logsDir.createDirectory();
+    return jsonlFile (logsDir).appendText (line);
+}
+
+void AudioStallWatchdog::postEvent (const juce::String& type, const juce::var& payload)
+{
+    {
+        const std::lock_guard<std::mutex> lock (eventLock);
+        pendingEvents.add ({ type, payload });
+    }
+    triggerAsyncUpdate();
 }
 
 void AudioStallWatchdog::pause()
@@ -152,7 +170,7 @@ juce::File AudioStallWatchdog::lastReportFile() const
     return lastReport;
 }
 
-void AudioStallWatchdog::pollOnce()
+void AudioStallWatchdog::pollOnce (audiostall::CallbackStuckDetector& detector)
 {
     const double now = nowMs();
     const double bufferMs = heartbeat.sampleRate.load() > 0.0
@@ -167,30 +185,42 @@ void AudioStallWatchdog::pollOnce()
     in.paused = isPaused (now);
     in.bufferMs = bufferMs;
 
-    const auto step = poller->detector.update (in);
+    // An episode that ends says so: a "recovered" line (session.lastAudioStall.recovered)
+    // and an audio_stall_recovered event, so the notice stops asking for a restart.
+    auto recoveredEpisode = [this] (juce::String& episodeId, double afterMs)
+    {
+        juce::String id;
+        {
+            const std::lock_guard<std::mutex> lock (fileLock);
+            if (episodeId.isNotEmpty())
+                jsonlFile (logsDir).appendText (audiostall::recoveredLine (episodeId, afterMs));
+            id = episodeId;
+            episodeId.clear();
+        }
+        if (id.isNotEmpty())
+        {
+            auto* payload = new juce::DynamicObject();
+            payload->setProperty ("id", id);
+            postEvent ("audio_stall_recovered", juce::var (payload));
+        }
+    };
+
+    const auto step = detector.update (in);
     if (step == audiostall::Step::fired)
     {
         callbackEpisode.store (true);
-        writeReport (audiostall::Kind::callbackStuck, poller->detector.flatMs(), lastPositionSeconds.load());
+        writeReport (audiostall::Kind::callbackStuck, detector.flatMs(), lastPositionSeconds.load());
     }
     else if (step == audiostall::Step::recovered)
     {
         callbackEpisode.store (false);
-        const std::lock_guard<std::mutex> lock (fileLock);
-        if (callbackEpisodeId.isNotEmpty())
-            jsonlFile (logsDir).appendText (audiostall::recoveredLine (callbackEpisodeId, now - in.lastCallbackMs));
-        callbackEpisodeId.clear();
+        recoveredEpisode (callbackEpisodeId, now - in.lastCallbackMs);
     }
 
     if (playheadFirePending.exchange (false))
         writeReport (audiostall::Kind::playheadStuck, playheadSinceMs.load(), lastPositionSeconds.load());
     if (playheadRecoveredPending.exchange (false))
-    {
-        const std::lock_guard<std::mutex> lock (fileLock);
-        if (playheadEpisodeId.isNotEmpty())
-            jsonlFile (logsDir).appendText (audiostall::recoveredLine (playheadEpisodeId, 0.0));
-        playheadEpisodeId.clear();
-    }
+        recoveredEpisode (playheadEpisodeId, 0.0);
 }
 
 // ── the message-thread side ─────────────────────────────────────────────────────────
@@ -237,14 +267,14 @@ void AudioStallWatchdog::timerCallback()
 
 void AudioStallWatchdog::handleAsyncUpdate()
 {
-    juce::Array<juce::var> events;
+    juce::Array<std::pair<juce::String, juce::var>> events;
     {
         const std::lock_guard<std::mutex> lock (eventLock);
         events.swapWith (pendingEvents);
     }
     if (stallListener)
-        for (const auto& e : events)
-            stallListener (e);
+        for (const auto& [type, payload] : events)
+            stallListener (type, payload);
 }
 
 void AudioStallWatchdog::writeReport (audiostall::Kind kind, double sinceMs, double positionSeconds)
@@ -302,11 +332,7 @@ void AudioStallWatchdog::writeReport (audiostall::Kind kind, double sinceMs, dou
     payload->setProperty ("kind", audiostall::kindName (kind));
     payload->setProperty ("reportPath", file.getFullPathName());
     payload->setProperty ("sinceMs", juce::roundToInt (sinceMs));
-    {
-        const std::lock_guard<std::mutex> lock (eventLock);
-        pendingEvents.add (juce::var (payload));
-    }
-    triggerAsyncUpdate();
+    postEvent ("audio_stall", juce::var (payload));
 }
 
 // ── stack capture ───────────────────────────────────────────────────────────────────

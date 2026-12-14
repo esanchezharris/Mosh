@@ -20737,6 +20737,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
 
+    // Plugin editors close before their plugin's place goes: remove_track and every Edit
+    // swap (new_project, open_project, reload). Opens its own projects.
+    runEditorLifetimeSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
     // Mosh Gate: catalog, insert/undo, the snapshot's five parameters, zero latency,
     // save/reload, the live meter, and an offline render (closed, open, floor). Opens its
     // own project, so it sits here with the other project-opening sections.

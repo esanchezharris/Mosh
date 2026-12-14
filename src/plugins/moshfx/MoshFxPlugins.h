@@ -147,6 +147,19 @@ public:
         7-12 arrived with the measured DSP. The snapshot publishes at most 16 per plugin. */
     static constexpr int kNumParams = 13;
 
+    /** Selftest: a bypass change starts a timer that restarts playback so the graph reads
+        the new latency. Whether that restart is still to come, how many have run, and the
+        timer's step run now (`pretendRecording` stands in for a take rolling, which a
+        headless run cannot start: the restart must wait). */
+    bool latencyRestartPendingForSelfTest() const { return isTimerRunning(); }
+    int latencyRestartsForSelfTest() const noexcept { return latencyRestarts; }
+    void runLatencyRestartForSelfTest (bool pretendRecording)
+    {
+        pretendRecordingForSelfTest = pretendRecording;
+        timerCallback();
+        pretendRecordingForSelfTest = false;
+    }
+
 private:
     juce::CachedValue<float> amountValue, timeValue, lowGainValue, midGainValue, highGainValue, mixValue, outputValue,
                              inGainValue, upwardValue, downwardValue, lowThresholdValue, midThresholdValue, highThresholdValue;
@@ -158,6 +171,8 @@ private:
     // latest: band gain change in dB (low, mid, high), dynamics ran (0/1).
     moshfx::LiveMeterLatch<4, 4> meter;
     std::atomic<bool> pendingReset { false };   // set on re-enable; served on the audio thread
+    int latencyRestarts = 0;                    // message thread
+    bool pretendRecordingForSelfTest = false;
 
     void timerCallback() override;
 

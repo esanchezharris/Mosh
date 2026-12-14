@@ -41,6 +41,12 @@ export function audioStallOf(payload: unknown): AudioStallEvent | null {
   return { id: p.id, kind: p.kind, reportPath: p.reportPath, sinceMs: Number(p.sinceMs) || 0 };
 }
 
+/** The stall id of a well-formed "audio_stall_recovered" payload {id}, or null. */
+export function audioStallRecoveredIdOf(payload: unknown): string | null {
+  const id = (payload as { id?: unknown } | null | undefined)?.id;
+  return typeof id === "string" && id !== "" ? id : null;
+}
+
 /** A well-formed "audio_route" payload, or null. */
 export function audioRouteOf(payload: unknown): AudioRouteEvent | null {
   const p = payload as Partial<AudioRouteEvent> | null | undefined;

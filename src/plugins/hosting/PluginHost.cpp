@@ -819,6 +819,8 @@ void PluginHost::closeAllEditors()
     // Full-app teardown happens after MainWindow (and therefore the WebView bridge)
     // is gone. Do not flush an in-flight native-editor gesture into a dead event sink;
     // an ordinary user close still goes through closeEditor() and flushes normally.
+    // MoshOps also calls this before it replaces the Edit: a gesture on the outgoing
+    // song must not land as an edit on the incoming one.
     for (auto* window : editorWindows)
         if (auto* editorWindow = dynamic_cast<EditorWindow*> (window))
             if (editorWindow->parameterMirror)

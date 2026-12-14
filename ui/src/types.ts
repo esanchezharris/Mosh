@@ -777,12 +777,13 @@ export type AudioRouteEvent = { outputRoute: OutputRoute; outputDevice: string }
 export type AudioStallKind = "callback_stuck" | "playhead_stuck";
 
 /** The "audio_stall" event, sent once per stall episode with a snapshot_invalidated after
- *  it. `reportPath` is the report the watchdog wrote. */
-export type AudioStallEvent = { id: string; kind: AudioStallKind; reportPath: string; sinceMs: number };
+ *  it. `reportPath` is the report the watchdog wrote. `recovered` is set here (store.ts) when
+ *  the "audio_stall_recovered" event {id} for it arrives: the audio came back by itself. */
+export type AudioStallEvent = { id: string; kind: AudioStallKind; reportPath: string; sinceMs: number; recovered?: boolean };
 
 /** snapshot.session.lastAudioStall: the newest stall nobody dismissed, this run's or a
  *  previous one's (dismiss_audio_stall acknowledges it). `suspects` are the third-party
- *  plugins that were in the song. */
+ *  plugins that were in the song; `recovered` is true once that episode ended. */
 export type AudioStallInfo = AudioStallEvent & { at: string; suspects?: string[] };
 
 export type AudioSelection = {

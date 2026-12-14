@@ -221,6 +221,16 @@ public:
                                                   { return mirrorMasterEditorParameter (p, before, after); });
         return true;
     }
+    /** The track-side twin: the mirror open_plugin_editor would attach to plugin `index` on
+        `trackId` (remove_track and an Edit swap must close it). False when there is none. */
+    bool attachTrackEditorMirrorForSelfTest (const juce::String& trackId, int index)
+    {
+        auto* plugin = findPlugin (trackId, index);
+        if (plugin == nullptr) return false;
+        pluginHost.attachParameterMirrorForTests (*plugin, [this, trackId] (te::AutomatableParameter& p, float before, float after)
+                                                  { return mirrorTrackEditorParameter (trackId, p, before, after); });
+        return true;
+    }
     /** Callbacks the audio thread ran between the last plugin removal's graph rebuild and
         its editor closing (-1 headless or without a watchdog). */
     int lastRemovalCallbacksForSelfTest() const noexcept { return lastRemovalCallbacks_; }
@@ -1336,6 +1346,16 @@ private:
     void             removeThenCloseEditor (te::Plugin&);
     int              waitForAudioCallbacks (int count, double timeoutMs);
     void             closeEditorsWhosePluginLeft();
+    // A command that deleted a track (remove_track, remove_bus, ungroup_track) took that
+    // track's plugins out with it: rebuild the graph without them, then close their
+    // editors exactly as an undo does (closeEditorsWhosePluginLeft). An editor holds its
+    // plugin (PluginHost::EditorWindow), so without this it would outlive its place.
+    void             closeEditorsAfterTrackRemoval() { synchronisePlaybackGraph(); closeEditorsWhosePluginLeft(); }
+    // Before the Edit is REPLACED (new_project, open_project/open_recent, reload,
+    // open_without_plugins): close every editor, pending gestures discarded, while the old
+    // Edit still exists. An editor holds its plugin, and a plugin released after its Edit
+    // is gone unregisters itself from that freed Edit in its destructor.
+    void             closeEditorsForEditSwap() { pluginHost.closeAllEditors(); }
     int              lastRemovalCallbacks_ = -1;
     void  emitSpectrum (bool playing);                    // drain tap → Goertzel bands → emit
     std::array<float, 1024> spectralRing {};              // rolling mono history

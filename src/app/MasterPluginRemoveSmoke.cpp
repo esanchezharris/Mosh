@@ -193,8 +193,8 @@ int runMasterPluginRemoveSmoke (MoshEngine& engine, MoshOps& ops)
     };
 
     std::atomic<double> maxMasterDb { -1000.0 };
-    std::atomic<int> stallEvents { 0 };
-    String stallEventKind;
+    std::atomic<int> stallEvents { 0 }, recoveredEvents { 0 };
+    String stallEventKind, stallEventId, recoveredEventId;
     ops.setEventSink ([&] (const var& event)
     {
         const auto type = event.getProperty ("type", var()).toString();
@@ -202,6 +202,13 @@ int runMasterPluginRemoveSmoke (MoshEngine& engine, MoshOps& ops)
         {
             ++stallEvents;
             stallEventKind = event.getProperty ("payload", var()).getProperty ("kind", var()).toString();
+            stallEventId = event.getProperty ("payload", var()).getProperty ("id", var()).toString();
+            return;
+        }
+        if (type == "audio_stall_recovered")
+        {
+            ++recoveredEvents;
+            recoveredEventId = event.getProperty ("payload", var()).getProperty ("id", var()).toString();
             return;
         }
         if (type != "levels") return;
@@ -263,7 +270,9 @@ int runMasterPluginRemoveSmoke (MoshEngine& engine, MoshOps& ops)
             && reportText.contains ("[audio IO thread]")
             && stallEvents.load() == 1 && stallEventKind == "callback_stuck"
             && jsonl.contains ("\"type\": \"recovered\"")
+            && recoveredEvents.load() == 1 && recoveredEventId == stallEventId && stallEventId.isNotEmpty()
             && stall.getProperty ("kind", var()).toString() == "callback_stuck"
+            && (bool) stall.getProperty ("recovered", false)
             && succeeded (dismiss) && after.isVoid()
             && report.isAChildOf (engine.logsDir());
         allPass = allPass && pass;
@@ -273,6 +282,8 @@ int runMasterPluginRemoveSmoke (MoshEngine& engine, MoshOps& ops)
                             { "report", report.getFullPathName() },
                             { "reportHasAudioThread", reportText.contains ("[audio IO thread]") },
                             { "jsonlRecovered", jsonl.contains ("\"type\": \"recovered\"") },
+                            { "recoveredEvents", recoveredEvents.load() }, { "recoveredEventId", recoveredEventId },
+                            { "snapshotRecovered", stall.getProperty ("recovered", var()) },
                             { "snapshotKind", stall.getProperty ("kind", var()) },
                             { "dismissOk", succeeded (dismiss) }, { "clearedAfterDismiss", after.isVoid() },
                             { "logsDir", engine.logsDir().getFullPathName() } }));

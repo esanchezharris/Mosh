@@ -314,11 +314,13 @@ inline juce::String recoveredLine (const juce::String& id, double afterMs)
 }
 
 /** The newest stall entry in an audio-stalls.jsonl text that no ack line names, as the
-    snapshot's session.lastAudioStall {id, at, kind, reportPath, sinceMs, suspects[]};
-    void when there is none. Lines that do not parse, or lack an id, are skipped. */
+    snapshot's session.lastAudioStall {id, at, kind, reportPath, sinceMs, suspects[],
+    recovered}; void when there is none. `recovered` is true when a "recovered" line names
+    it (the callback or the playhead moved again). Lines that do not parse, or lack an id,
+    are skipped. */
 inline juce::var latestPending (const juce::String& jsonlText)
 {
-    juce::StringArray acked;
+    juce::StringArray acked, recovered;
     juce::var newest;
     for (const auto& line : juce::StringArray::fromLines (jsonlText))
     {
@@ -329,6 +331,7 @@ inline juce::var latestPending (const juce::String& jsonlText)
         const auto id = v.getProperty ("id", {}).toString();
         if (id.isEmpty()) continue;
         if (type == "ack") acked.addIfNotAlreadyThere (id);
+        else if (type == "recovered") recovered.addIfNotAlreadyThere (id);
         else if (type == "stall") newest = v;
     }
     if (newest.isVoid() || acked.contains (newest.getProperty ("id", {}).toString()))
@@ -336,6 +339,7 @@ inline juce::var latestPending (const juce::String& jsonlText)
     auto* o = new juce::DynamicObject();
     for (const auto* key : { "id", "at", "kind", "reportPath", "sinceMs", "suspects" })
         o->setProperty (key, newest.getProperty (key, {}));
+    o->setProperty ("recovered", recovered.contains (newest.getProperty ("id", {}).toString()));
     return juce::var (o);
 }
 

@@ -214,6 +214,13 @@ TEST_CASE ("the pending stall is the newest one nobody acknowledged", "[audiosta
     REQUIRE (pending.getProperty ("reportPath", {}).toString() == "/l/b.txt");
     REQUIRE ((int) pending.getProperty ("sinceMs", 0) == 1840);
     REQUIRE (pending.getProperty ("suspects", {})[0].toString() == "The God Particle");
+    // Only "a" recovered: "b" is still stuck as far as the file knows.
+    REQUIRE (pending.getProperty ("recovered", {}).isBool());
+    REQUIRE_FALSE ((bool) pending.getProperty ("recovered", true));
+    // A recovered line for the newest one: still pending (nobody dismissed it), but recovered.
+    const auto recoveredB = latestPending (entryLine (a) + entryLine (b) + recoveredLine ("b", 600.0));
+    REQUIRE (recoveredB.getProperty ("id", {}).toString() == "b");
+    REQUIRE ((bool) recoveredB.getProperty ("recovered", false));
 
     // The newest one acknowledged: nothing pending, even though an older one was not.
     REQUIRE (latestPending (entryLine (a) + entryLine (b) + ackLine ("b")).isVoid());

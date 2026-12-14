@@ -118,12 +118,13 @@ void MoshOTTPlugin::valueTreePropertyChanged (ValueTree& tree, const Identifier&
 void MoshOTTPlugin::timerCallback()
 {
     // Never rebuild under a take: its timing was captured with the old latency.
-    if (edit.getTransport().isRecording())
+    if (edit.getTransport().isRecording() || pretendRecordingForSelfTest)
     {
         startTimer (500);
         return;
     }
     stopTimer();
+    ++latencyRestarts;
     edit.restartPlayback();
 }
 

@@ -169,4 +169,57 @@ void runAudioStallSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
 
     runMasterRemoveSection (eng, ops, cb);
 }
+
+void runEditorLifetimeSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& cb)
+{
+    auto& check = cb.check;
+    auto& host = ops.pluginHostForScan();
+    auto undoDepth = [&eng] { return eng.edit().getUndoManager().getUndoDescriptions().size(); };
+    auto args = [] (std::initializer_list<std::pair<const char*, var>> fields)
+    {
+        auto* o = new juce::DynamicObject();
+        for (const auto& [name, value] : fields) o->setProperty (name, value);
+        return var (o);
+    };
+    auto loadMasterCompressor = [&]
+    {
+        const auto loaded = command (ops, "load_master_builtin", args ({ { "type", "compressor" } }));
+        return ok (loaded) ? (int) loaded.getProperty ("data", var()).getProperty ("index", -1) : -1;
+    };
+
+    cb.section ("EDITOR-LIFETIME: remove_track closes the editors of the plugins it takes away");
+    check (ok (command (ops, "new_project", args ({ { "name", "editor-lifetime-selftest" } }))), "new_project (editor lifetime) ok");
+    check (host.numTestMirrors() == 0, "EDITOR-LIFETIME: no editor open in the fresh song");
+    const auto tid = command (ops, "create_track", args ({ { "name", "Editor" } })).getProperty ("data", var()).getProperty ("trackId", var()).toString();
+    const auto loaded = command (ops, "load_builtin", args ({ { "trackId", tid }, { "type", "compressor" } }));
+    const int index = (int) loaded.getProperty ("data", var()).getProperty ("index", -1);
+    check (tid.isNotEmpty() && ok (loaded) && index >= 0, "EDITOR-LIFETIME: a track with a compressor");
+    check (ops.attachTrackEditorMirrorForSelfTest (tid, index) && host.numTestMirrors() == 1,
+           "EDITOR-LIFETIME: an editor (its parameter mirror) on the track's compressor");
+    const int depthBefore = undoDepth();
+    check (ok (command (ops, "remove_track", args ({ { "trackId", tid } }))), "EDITOR-LIFETIME: remove_track ok");
+    check (host.numTestMirrors() == 0, "EDITOR-LIFETIME: remove_track closed the editor of the plugin it took away");
+    check (undoDepth() == depthBefore + 1, "EDITOR-LIFETIME: remove_track is one undo step (added " + String (undoDepth() - depthBefore) + ")");
+    check (ok (command (ops, "undo")) && ops.attachTrackEditorMirrorForSelfTest (tid, index) && host.numTestMirrors() == 1,
+           "EDITOR-LIFETIME: undo brings the track back, and an editor opens on its compressor");
+
+    cb.section ("EDITOR-LIFETIME: every Edit swap closes the editors first");
+    // new_project: the editor above is on the outgoing song's plugin.
+    const auto firstSong = eng.editFile();
+    check (ok (command (ops, "new_project", args ({ { "name", "editor-lifetime-selftest-b" } }))) && host.numTestMirrors() == 0,
+           "EDITOR-LIFETIME: new_project closed the editor on the outgoing song");
+    // open_project: an editor on the new song's master.
+    const int masterIndex = loadMasterCompressor();
+    check (masterIndex >= 0 && ops.attachMasterEditorMirrorForSelfTest (masterIndex) && host.numTestMirrors() == 1,
+           "EDITOR-LIFETIME: an editor on the second song's master compressor");
+    check (ok (command (ops, "open_project", args ({ { "file", firstSong.getFullPathName() } }))) && eng.editFile() == firstSong
+               && host.numTestMirrors() == 0,
+           "EDITOR-LIFETIME: open_project closed the editor on the song it replaced");
+    // reload: an editor on the reopened song's master compressor, saved first.
+    const int reopenedIndex = loadMasterCompressor();
+    check (reopenedIndex >= 0 && ops.attachMasterEditorMirrorForSelfTest (reopenedIndex) && host.numTestMirrors() == 1,
+           "EDITOR-LIFETIME: an editor on the reopened song's master compressor");
+    check (ok (command (ops, "save")) && ok (command (ops, "reload")) && host.numTestMirrors() == 0,
+           "EDITOR-LIFETIME: reload closed the editor on the Edit it replaced");
+}
 }

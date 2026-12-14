@@ -110,6 +110,9 @@ public:
         out (friends round 2: remove_master_plugin used to add a stray
         set_master_plugin_param undo step and log line). */
     void closeEditor (te::Plugin&, bool discardPending = false);
+    /** Close every editor and test mirror, discarding pending gestures: at teardown and
+        before MoshOps replaces the Edit (an editor holds its plugin, which must be released
+        while its Edit still exists). */
     void closeAllEditors();
     /** Close, discarding pending gestures, every editor (and test mirror) whose plugin is
         not in `live`: after undo / redo / a history jump took a plugin out of the Edit.

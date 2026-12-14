@@ -79,11 +79,10 @@ double physical (const var& param)
 
 double toDb (double linear) { return 20.0 * std::log10 (juce::jmax (linear, 1.0e-12)); }
 
-// The playback graph's PluginNode, by hand.
-void drive (te::Plugin& plugin, juce::AudioBuffer<float>& io, int block)
+// The playback graph's PluginNode, by hand: `io` in blocks through an initialised plugin.
+void processBlocks (te::Plugin& plugin, juce::AudioBuffer<float>& io, int block)
 {
     const double rate = 48000.0;
-    plugin.baseClassInitialise ({ tracktion::TimePosition(), rate, block });
     const auto layout = io.getNumChannels() >= 2 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::mono();
     for (int start = 0; start < io.getNumSamples(); start += block)
     {
@@ -95,7 +94,33 @@ void drive (te::Plugin& plugin, juce::AudioBuffer<float>& io, int block)
                                          /*allowBypassedProcessing*/ false);
         plugin.applyToBufferWithAutomation (context);
     }
+}
+
+// ...and prepared for it first, released after (a fresh plugin each call).
+void drive (te::Plugin& plugin, juce::AudioBuffer<float>& io, int block)
+{
+    plugin.baseClassInitialise ({ tracktion::TimePosition(), 48000.0, block });
+    processBlocks (plugin, io, block);
     plugin.baseClassDeinitialise();
+}
+
+/** A stereo sine of `amp` at `hz`, `n` samples, 48 kHz. */
+juce::AudioBuffer<float> sine (int n, double hz, double amp)
+{
+    juce::AudioBuffer<float> b (2, n);
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < n; ++i)
+            b.setSample (ch, i, (float) (amp * std::sin (juce::MathConstants<double>::twoPi * hz * i / 48000.0)));
+    return b;
+}
+
+double maxAbsDifference (const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b)
+{
+    double worst = 0.0;
+    for (int ch = 0; ch < juce::jmin (a.getNumChannels(), b.getNumChannels()); ++ch)
+        for (int i = 0; i < juce::jmin (a.getNumSamples(), b.getNumSamples()); ++i)
+            worst = juce::jmax (worst, (double) std::abs (a.getSample (ch, i) - b.getSample (ch, i)));
+    return worst;
 }
 
 /** The amplitude of the component at `hz` over [from, from + count) of `x`. */
@@ -274,6 +299,46 @@ void runMoshOttSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTes
         check (bypassed (true) && ott->getLatencySeconds() == 0.0,
                "bypassed, it reports none (Tracktion does not delay a bypassed built-in)");
         check (bypassed (false) && ott->getLatencySeconds() == seconds, "back on, the lookahead again");
+
+        // The graph reads a plugin's latency when it is built, so a bypass change restarts
+        // playback (on a timer, after the toggle) -- but never under a take, whose timing
+        // was captured with the old latency: then it waits.
+        check (ott->latencyRestartPendingForSelfTest(), "a bypass change leaves a playback restart pending");
+        const int restarts = ott->latencyRestartsForSelfTest();
+        ott->runLatencyRestartForSelfTest (/*pretendRecording*/ true);
+        check (ott->latencyRestartsForSelfTest() == restarts && ott->latencyRestartPendingForSelfTest(),
+               "while a take rolls, the restart waits (none run, still pending)");
+        ott->runLatencyRestartForSelfTest (false);
+        check (ott->latencyRestartsForSelfTest() == restarts + 1 && ! ott->latencyRestartPendingForSelfTest(),
+               "after it, one restart, and nothing pending");
+        const int undoBefore = undoSteps();
+        check (setParam (tid, 8, 0.25) && ! ott->latencyRestartPendingForSelfTest(),
+               "a parameter change does not restart playback");
+        check (undoSteps() == undoBefore + 1 && ok (command (ops, "undo")), "(and its undo)");
+
+        // Re-enabled after a bypass it starts from silence: the lookahead ring and the band
+        // detectors forget what played before the bypass, so its next block is exactly what
+        // a freshly prepared Mosh OTT makes of that block.
+        const int block = 256;
+        auto loud = sine (block * 16, 80.0, 0.9);
+        auto after = sine (block * 4, 1000.0, 0.05);
+        auto fresh = after, carried = after, carriedLoud = loud;
+        drive (*ott, fresh, block);
+        ott->baseClassInitialise ({ tracktion::TimePosition(), 48000.0, block });
+        processBlocks (*ott, loud, block);
+        const bool toggled = bypassed (true) && bypassed (false);
+        processBlocks (*ott, after, block);
+        ott->baseClassDeinitialise();
+        ott->baseClassInitialise ({ tracktion::TimePosition(), 48000.0, block });   // anti-vacuity: no toggle
+        processBlocks (*ott, carriedLoud, block);
+        processBlocks (*ott, carried, block);
+        ott->baseClassDeinitialise();
+        const double resetDiff = maxAbsDifference (after, fresh), carriedDiff = maxAbsDifference (carried, fresh);
+        check (toggled && resetDiff < 1.0e-6,
+               "re-enabled after a bypass, the next block matches a fresh plugin's (max difference " + String (resetDiff, 9) + ")");
+        check (carriedDiff > 1.0e-3,
+               "...whereas without the bypass the loud audio before still shapes it (" + String (carriedDiff, 6) + "): the check can fail");
+        ott->runLatencyRestartForSelfTest (false);   // the toggles' restart, now
     }
 
     // The master bus gets the same new-insert Depth, in the same one step.

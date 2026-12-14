@@ -20,4 +20,10 @@ namespace mosh
 
     Runs in the deterministic core (no project of its own); leaves the master as it was. */
 void runAudioStallSelfTest (MoshEngine&, MoshOps&, const VocalPresetSelfTestCallbacks&);
+
+/** EDITOR-LIFETIME: an editor holds its plugin, so it must close before the plugin's place
+    goes. remove_track closes the editors of the track's plugins (one undo step), and
+    new_project, open_project and reload close every editor before the Edit is replaced.
+    Headless, on the editors' parameter mirrors. Opens its own projects. */
+void runEditorLifetimeSelfTest (MoshEngine&, MoshOps&, const VocalPresetSelfTestCallbacks&);
 }

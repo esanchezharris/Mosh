@@ -52,8 +52,15 @@ public:
     AudioStallWatchdog (juce::AudioDeviceManager&, juce::File logsDirectory, Hooks);
     ~AudioStallWatchdog() override;
 
-    /** Message thread. The payload is the audio_stall event: {kind, reportPath, sinceMs, id}. */
-    void setStallListener (std::function<void (const juce::var&)> listener);
+    /** Message thread. `type` is "audio_stall" (payload {id, kind, reportPath, sinceMs}) when
+        a report is written, and "audio_stall_recovered" (payload {id}) when that episode's
+        callback or playhead moves again. */
+    void setStallListener (std::function<void (const juce::String& type, const juce::var& payload)> listener);
+
+    /** Append one line to audio-stalls.jsonl under the lock the poller writes it with
+        (dismiss_audio_stall's ack: a JUCE append is open, seek to the end, write, so two
+        unlocked appends can land on the same offset). False if the write failed. */
+    bool appendJsonlLine (const juce::String& line);
 
     /** Hold the detectors off (offline export, a device reopen Mosh starts itself). Every
         pause ends with a 2 s grace so the first callbacks after it are not counted. */
@@ -108,14 +115,15 @@ private:
     void timerCallback() override;
     void handleAsyncUpdate() override;
     bool isPaused (double nowMs) const;
-    void pollOnce();
+    void pollOnce (audiostall::CallbackStuckDetector&);   // the poller thread's own detector
+    void postEvent (const juce::String& type, const juce::var& payload);   // any thread -> message thread
     void writeReport (audiostall::Kind, double sinceMs, double positionSeconds);
     void refreshCaches();
 
     juce::AudioDeviceManager& deviceManager;
     const juce::File logsDir;
     Hooks hooks;
-    std::function<void (const juce::var&)> stallListener;
+    std::function<void (const juce::String&, const juce::var&)> stallListener;
 
     Heartbeat heartbeat;
     std::unique_ptr<Poller> poller;
@@ -141,7 +149,7 @@ private:
     juce::String callbackEpisodeId, playheadEpisodeId;
 
     std::mutex eventLock;                 // poller -> message thread
-    juce::Array<juce::var> pendingEvents;
+    juce::Array<std::pair<juce::String, juce::var>> pendingEvents;
 
     audiostall::PlayheadStuckDetector playheadDetector;   // message thread only
     std::uint64_t lastTimerCallbackCount = 0;
