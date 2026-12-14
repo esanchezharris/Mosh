@@ -335,6 +335,7 @@ if (MOSH_BUILD_APP)
         src/moshops/MoshOps.Lyrics.cpp
         src/moshops/MoshOps.Notes.cpp
         src/moshops/MoshOps.Live.cpp
+        src/moshops/MoshOps.ScalePreview.cpp
         src/moshops/MoshOps.Record.cpp
         src/moshops/MoshOps.Loop.cpp
         src/moshops/MoshOps.RecWave.cpp

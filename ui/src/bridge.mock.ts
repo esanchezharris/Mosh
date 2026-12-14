@@ -742,6 +742,8 @@ const MOCK_TXN_READS = new Set([
   // keypress still works while an agent transaction is open (asserted byte-equal by
   // txnSafeRegistry.test.ts).
   "audition_note", "all_notes_off",
+  // "Hear the scale" — the same: a sound over the beat, no Edit state, no beginTxn.
+  "preview_scale",
   // LoRA Lab audition — renders a candidate adapter to a file and mutates no Edit
   // state, so listening to takes stays possible while an agent transaction is open.
   "render_lora_take", "promote_lora_checkpoint",
@@ -785,7 +787,7 @@ const listeners = new Map<string, Set<Listener>>();
 
 // Mock command log (drives the CommandLog panel). Read-only commands don't log.
 const cmdLog: { command: string; ok: boolean; undoable: boolean; ts: number; txn: string }[] = [];
-const READONLY = new Set(["get_snapshot", "get_clip_peaks", "file_peaks", "audition_file", "stop_audition", "get_command_log", "list_plugins", "list_builtins", "list_colors", "list_loras", "list_rave_models", "list_audio_devices", "list_wave_inputs", "list_midi_inputs", "list_track_outputs", "list_takes", "list_training_sources", "training_job_status",
+const READONLY = new Set(["get_snapshot", "get_clip_peaks", "file_peaks", "audition_file", "stop_audition", "preview_scale", "get_command_log", "list_plugins", "list_builtins", "list_colors", "list_loras", "list_rave_models", "list_audio_devices", "list_wave_inputs", "list_midi_inputs", "list_track_outputs", "list_takes", "list_training_sources", "training_job_status",
   "detect_clip_analysis",  // native writes no log line for it: the first-beat dialog's read must not look like an edit
   "agent_memory_read"]);   // AGT-MEM — reads are never logged, same posture as get_lyric_corpus_stats/get_rhymes
 /** set_transport's loop fields, as MoshOps::cmdSetTransport applies them: `loop` sets the flag,
@@ -1428,6 +1430,10 @@ function stopPlayback() {
 
 const num = (v: unknown, d = 0): number => (typeof v === "number" && isFinite(v) ? v : d);
 const str = (v: unknown, d = ""): string => (typeof v === "string" ? v : d);
+/** set_key's tonic spellings → pitch class (preview_scale; mirrors src/audio/ScalePreview.h). */
+const MOCK_TONIC_PC: Record<string, number> = {
+  C: 0, "C#": 1, Db: 1, D: 2, "D#": 3, Eb: 3, E: 4, F: 5, "F#": 6, Gb: 6, G: 7, "G#": 8, Ab: 8, A: 9, "A#": 10, Bb: 10, B: 11,
+};
 function mockMemoryLocation(value: unknown): {
   readonly value?: Annotation["memoryLocation"];
   readonly error?: string;
@@ -5060,6 +5066,47 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         // to arm to, so it answers false, exactly as a headless backend does.
         audible: false, path: "none", held: 0, recordable: false, reason: "no audio device",
       });
+    }
+    case "preview_scale": {
+      // "Hear the scale" (MoshOps.ScalePreview.cpp): validates as the engine does and answers
+      // with the schedule it would play. The mock has no device, so audible is always false.
+      const action = str(args.action);
+      if (action === "stop") return ok(command, { stopped: false });
+      if (action !== "start") return err(command, 'action must be "start" or "stop"');
+      const tonic = str(args.tonic);
+      const pc = Object.prototype.hasOwnProperty.call(MOCK_TONIC_PC, tonic) ? MOCK_TONIC_PC[tonic] : undefined;
+      if (pc === undefined) return err(command, "tonic must be one of C, C#, Db, D, D#, Eb, E, F, F#, Gb, G, G#, Ab, A, A#, Bb, B");
+      const mode = str(args.mode);
+      if (mode !== "major" && mode !== "minor") return err(command, 'mode must be "major" or "minor"');
+      let bpm = snapshot.session.tempo || 120;
+      if ("bpm" in args) {
+        const b = num(args.bpm, Number.NaN);
+        if (!(b >= 20 && b <= 999)) return err(command, "bpm must be a number from 20 to 999");
+        bpm = b;
+      }
+      let beatsPerNote = 1;
+      if ("beatsPerNote" in args) {
+        beatsPerNote = Math.trunc(num(args.beatsPerNote, 0));
+        if (beatsPerNote < 1 || beatsPerNote > 8) return err(command, "beatsPerNote must be 1 to 8");
+      }
+      let anchor = 0;
+      let grid = "edit";
+      if ("clipId" in args) {
+        const f = findClip(str(args.clipId));
+        if (!f) return err(command, `no clip: ${str(args.clipId)}`);
+        if (f.clip.type === "wave" && !f.clip.autoTempo) { anchor = f.clip.start; grid = "clip"; }
+      }
+      if (grid === "edit") bpm = snapshot.session.tempo || 120;
+      const beat = 60 / bpm;
+      const bar = beat * (snapshot.session.timeSigNumerator ?? 4);
+      const ahead = snapshot.transport.position + 0.12;
+      const startsAt = anchor + Math.ceil((ahead - anchor) / bar - 1e-9) * bar;
+      const steps = mode === "minor" ? [0, 2, 3, 5, 7, 8, 10, 12] : [0, 2, 4, 5, 7, 9, 11, 12];
+      const tonicMidi = 57 + ((pc - 9 + 12) % 12);
+      const step = beat * beatsPerNote;
+      const notes = steps.map((s, i) => ({ pitch: tonicMidi + s, time: startsAt + i * step, length: step * 0.85 }));
+      const endsAt = notes[7].time + notes[7].length + 0.06;
+      return ok(command, { tonic, mode, grid, audible: false, reason: "no audio device in the mock", startsAt, endsAt, notes });
     }
     case "all_notes_off":
       return ok(command, { released: 0, held: 0 });

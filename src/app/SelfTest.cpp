@@ -12481,6 +12481,117 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         cmd (ops, "remove_track", args1 ("trackId", trkId));   // tidy up the probe track
     }
 
+    // ─── "Hear the scale" (preview_scale) ───
+    // Headless: no device, so this proves the validation, the schedule (notes, the bar it
+    // starts on, the beat spacing, clip grid vs Edit grid), the audible:false answer, and the
+    // three negative properties of a transient command (no log line, no snapshot event, no
+    // revision bump). Sound and timing over a real beat are the owner's START-hear-scale row;
+    // the synth's sample-exact onsets and latency delay are MoshTests "[scalepreview]".
+    section ("Hear the scale (preview_scale)");
+    {
+        auto sess = [&] { return ops.snapshot().getProperty ("session", var()); };
+        const double tempoBefore = (double) sess().getProperty ("tempo", 120.0);
+        const int beatsPerBar = (int) sess().getProperty ("timeSigNumerator", 4);
+        auto st = cmd (ops, "create_track", args1 ("name", "ScalePreview"))["data"].getProperty ("trackId", var()).toString();
+        auto sc = cmd (ops, "add_test_tone_clip", objN ({{ "trackId", st }, { "seconds", 4.0 }, { "freq", 220.0 }}))["data"]
+                      .getProperty ("clipId", var()).toString();
+        const double clipStart = [&] {
+            for (auto& t : *ops.snapshot().getProperty ("tracks", var()).getArray())
+                if (auto* cs = t.getProperty ("clips", var()).getArray())
+                    for (auto& c : *cs)
+                        if (c.getProperty ("id", var()).toString() == sc) return (double) c.getProperty ("start", -1.0);
+            return -1.0;
+        }();
+        check (sc.isNotEmpty() && clipStart >= 0.0, "preview_scale: fixture clip exists");
+
+        auto bad = [&] (var a, const String& want, const String& label) {
+            auto r = cmd (ops, "preview_scale", a);
+            check (! ok (r) && r.getProperty ("error", var()).toString().contains (want),
+                   "preview_scale rejects " + label + " (" + r.getProperty ("error", var()).toString() + ")");
+        };
+        bad (objN ({{ "tonic", "G" }, { "mode", "major" }}), "action", "a missing action");
+        bad (objN ({{ "action", "play" }, { "tonic", "G" }, { "mode", "major" }}), "action", "an unknown action");
+        bad (objN ({{ "action", "start" }, { "tonic", "H" }, { "mode", "major" }}), "tonic", "tonic H");
+        bad (objN ({{ "action", "start" }, { "mode", "major" }}), "tonic", "a missing tonic");
+        bad (objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "dorian" }}), "mode", "mode dorian");
+        bad (objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" }, { "bpm", 5.0 }}), "bpm", "bpm 5");
+        bad (objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" }, { "beatsPerNote", 0 }}), "beatsPerNote", "beatsPerNote 0");
+        bad (objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" }, { "clipId", "nope" }}), "no clip", "an unknown clip");
+
+        auto pitchesOf = [] (const var& r) {
+            Array<int> out;
+            if (auto* a = r["data"].getProperty ("notes", var()).getArray())
+                for (auto& n : *a) out.add ((int) n.getProperty ("pitch", -1));
+            return out;
+        };
+        auto timeOf = [] (const var& r, int i) {
+            auto* a = r["data"].getProperty ("notes", var()).getArray();
+            return a != nullptr && i < a->size() ? (double) (*a)[i].getProperty ("time", -1.0) : -1.0;
+        };
+
+        // The beat's own grid: bars from the clip's start at the form's 88 BPM.
+        const double pos = clipStart + 1.3;
+        cmd (ops, "set_transport", objN ({{ "action", "stop" }, { "position", pos }}));
+        const double bar88 = beatsPerBar * 60.0 / 88.0;
+        auto g = cmd (ops, "preview_scale", objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" },
+                                                   { "clipId", sc }, { "bpm", 88.0 }}));
+        check (ok (g), "preview_scale start ok headless");
+        check (! (bool) g["data"].getProperty ("audible", true)
+                   && g["data"].getProperty ("reason", var()).toString().isNotEmpty(),
+               "preview_scale says audible:false and why (" + g["data"].getProperty ("reason", var()).toString() + ")");
+        check (pitchesOf (g) == Array<int> ({ 67, 69, 71, 72, 74, 76, 78, 79 }), "preview_scale: G major is 67 69 71 72 74 76 78 79");
+        check (g["data"].getProperty ("grid", var()).toString() == "clip", "preview_scale: an unwarped clip keeps its own grid");
+        const double s0 = (double) g["data"].getProperty ("startsAt", -1.0);
+        const double barsIn = (s0 - clipStart) / bar88;
+        check (std::abs (barsIn - std::round (barsIn)) < 1.0e-6 && s0 >= pos + 0.12 - 1.0e-9 && s0 < pos + 0.12 + bar88,
+               "preview_scale starts on the clip's next bar line at least 120 ms ahead (" + String (s0, 4) + ")");
+        check (std::abs (timeOf (g, 0) - s0) < 1.0e-9 && std::abs (timeOf (g, 7) - timeOf (g, 6) - 60.0 / 88.0) < 1.0e-9,
+               "preview_scale: one note per beat at 88 BPM");
+        check ((double) g["data"].getProperty ("endsAt", 0.0) > timeOf (g, 7), "preview_scale: endsAt is after the last note");
+
+        // A bar line inside the 120 ms lookahead is skipped for the next one.
+        cmd (ops, "set_transport", objN ({{ "position", clipStart + bar88 - 0.05 }}));
+        auto late = cmd (ops, "preview_scale", objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" },
+                                                      { "clipId", sc }, { "bpm", 88.0 }}));
+        check (std::abs ((double) late["data"].getProperty ("startsAt", -1.0) - (clipStart + 2.0 * bar88)) < 1.0e-6,
+               "preview_scale skips a bar line closer than 120 ms");
+
+        // No clip: the Edit's tempo sequence.
+        cmd (ops, "set_tempo", args1 ("bpm", 100.0));
+        cmd (ops, "set_transport", objN ({{ "position", 1.3 }}));
+        auto e = cmd (ops, "preview_scale", objN ({{ "action", "start" }, { "tonic", "E" }, { "mode", "minor" }, { "beatsPerNote", 2 }}));
+        check (pitchesOf (e) == Array<int> ({ 64, 66, 67, 69, 71, 72, 74, 76 }), "preview_scale: E minor is 64 66 67 69 71 72 74 76");
+        check (e["data"].getProperty ("grid", var()).toString() == "edit", "preview_scale: no clip follows the Edit's grid");
+        const double bar100 = beatsPerBar * 0.6;
+        check (std::abs ((double) e["data"].getProperty ("startsAt", -1.0) - bar100) < 1.0e-6
+                   && std::abs (timeOf (e, 1) - timeOf (e, 0) - 1.2) < 1.0e-6,
+               "preview_scale: Edit grid at 100 BPM, next bar, two beats a note (" + String (timeOf (e, 0), 4) + ")");
+
+        // Transient: no log line, no snapshot event, no revision bump.
+        auto revision = [&] {
+            return (int) cmd (ops, "batch_status", args1 ("transactionId", "probe"))["data"].getProperty ("revision", -1);
+        };
+        const int rev0 = revision();
+        eventTypes.clear();
+        for (int i = 0; i < 3; ++i)
+            cmd (ops, "preview_scale", objN ({{ "action", "start" }, { "tonic", "C" }, { "mode", "major" }}));
+        auto stop = cmd (ops, "preview_scale", args1 ("action", "stop"));
+        check (ok (stop) && ! (bool) stop["data"].getProperty ("stopped", true), "preview_scale stop ok (nothing was playing headless)");
+        check (! hadEvent ("snapshot_invalidated"), "preview_scale emits NO snapshot_invalidated");
+        check (rev0 >= 0 && revision() == rev0, "preview_scale does not bump the edit revision (no beginTxn)");
+        eventTypes.clear();
+        auto lg = cmd (ops, "get_command_log", args1 ("limit", 400))["data"].getProperty ("entries", var());
+        int lines = 0;
+        if (auto* a = lg.getArray())
+            for (auto& le : *a)
+                if (le.getProperty ("command", var()).toString() == "preview_scale") ++lines;
+        check (lines == 0, "preview_scale writes ZERO command-log lines");
+
+        cmd (ops, "set_tempo", args1 ("bpm", tempoBefore));
+        cmd (ops, "set_transport", objN ({{ "position", 0.0 }}));
+        cmd (ops, "remove_track", args1 ("trackId", st));
+    }
+
     // ─── Live note audition (audition_note / all_notes_off) ───
     // WHAT THIS SECTION CANNOT DO: prove a note is audible. --selftest runs with no audio
     // device, so ensurePlaybackContext() bails, no LiveMidiInjectingNode is ever reached,

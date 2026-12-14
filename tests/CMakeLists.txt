@@ -42,6 +42,8 @@ target_sources(MoshTests PRIVATE
     test_bpm_estimate.cpp
     # Offline key estimate behind detect_clip_analysis (src/audio/KeyEstimate.h, header-only).
     test_key_estimate.cpp
+    # "Hear the scale" notes, bar grid and synth behind preview_scale (src/audio/ScalePreview.h).
+    test_scale_preview.cpp
     # The file half of detect_clip_analysis (src/audio/ClipAnalysis.h, header-only,
     # juce_audio_formats): one decode, then tempo and key, on any thread.
     test_clip_analysis.cpp

@@ -44,6 +44,8 @@ LockManager::Scope LockManager::classify (const juce::String& command)
         // playing notes on the same track can never conflict (nor can a peer's keypress
         // be blocked by someone else's lock on the track they are auditioning).
         "audition_note", "all_notes_off",
+        // "Hear the scale": a sound through this Mac's device only, no Edit state.
+        "preview_scale",
         "stop_audition", "export_audio", "export_stems", "export_clip_consolidated", "save", "reload", "save_as", "new_project",
         // CAP-001 — local file recovery: reads/renames under the project dir, never a track edit.
         "list_recording_residue", "adopt_recording_residue", "quarantine_recording_residue",

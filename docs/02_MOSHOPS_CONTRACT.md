@@ -50,6 +50,7 @@ Every command: **validate → begin a Tracktion undo transaction (if undoable) �
 | `stretch_clip` | `{clipId, length? \| bars?}` | ✓ | `{clipId, sourceBpm, length}` | `snapshot_invalidated` |
 | `detect_clip_bpm` | `{clipId}` | ✗ (read-only) | `{clipId, bpm, confidence}` | — |
 | `detect_clip_analysis` | `{clipId}` | ✗ (read-only) | `{clipId, bpm, bpmConfidence, key: {tonic, mode, confidence, margin} \| null}` | — |
+| `preview_scale` | `{action: start\|stop, tonic?, mode?: major\|minor, clipId?, bpm?, beatsPerNote?}` | ✗ (transient sound) | start: `{audible, reason?, tonic, mode, grid: clip\|edit, startsAt, endsAt, notes: [{pitch, time, length}]}`; stop: `{stopped}` | — |
 | `list_loras` | `{}` | ✗ (read-only) | `{loras: [{name, displayName, trigger, hint, notes, rank, sha12, valid, reason?}], dir}` | — |
 | `add_automation_point` | `{trackId, pluginIndex, paramIndex, time, value: 0-1}` | ✓ | `{pointIndex}` | `snapshot_invalidated` |
 | `remove_automation_point` | `{trackId, pluginIndex, paramIndex, pointIndex}` | ✓ | — | `snapshot_invalidated` |
@@ -595,17 +596,25 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
 ## The first beat's tempo and key: `detect_clip_analysis`, `session.key.explicit` (2026-12-02)
 
 - `detect_clip_analysis {clipId}` reads a wave clip's source file once and answers its tempo (the
-  first 30 s, the same numbers as `detect_clip_bpm`) and its key (the first 45 s,
-  `src/audio/KeyEstimate.h`). Read-only like `detect_clip_bpm`: no transaction, no log line, no
+  same numbers as `detect_clip_bpm`) and its key (`src/audio/KeyEstimate.h`). Since 2026-12-14
+  both listen to the same windows across the whole track (`src/audio/ClipAnalysis.h`
+  `decodeWindows`): the whole file up to 120 s, otherwise 8 evenly spaced 15 s windows from the
+  start to the end; the old first-30 s (tempo) and first-45 s (key) caps are gone. The tempo is a
+  coarse 0.5 BPM scan refined across the whole span to 0.01 BPM, snapped to a whole number (below
+  90 BPM also a half) when that grid explains the beat as well, and, when the 15 s stretches
+  disagree by more than 1 % or one has another pulse, the first stretch's own tempo with half the
+  confidence. `detect_clip_bpm` and `set_clip_warp {detect:true}` use the same read and the same
+  estimate, so the three agree. Read-only like `detect_clip_bpm`: no transaction, no log line, no
   event, no snapshot change. `bpm: 0` (no pulse) and `key: null` (nothing pitched) are ok answers.
   `tonic` is spelt with sharps, as `set_key` takes it; `mode` is `major` or `minor`. `confidence`
   is the correlation with the key's profile and `margin` its lead over the best key that is not
   its relative; they only choose the UI's wording. Errors: `no wave clip: <id>`, `cannot read
-  the audio file`. `detect_clip_bpm` is unchanged.
+  the audio file`. `detect_clip_bpm`'s result shape is unchanged.
 - It is a UI command (`UI_ONLY_COMMANDS`), not an agent command, `Class::Async` for agent
   transactions and `Unguarded` for multiplayer locks.
 - From the WebView it runs in two halves, because listening to a four-minute file measured
-  170 ms (WAV) to 226 ms (MP3) on an M1 Max: the bridge sends the command through
+  170 ms (WAV) to 226 ms (MP3) on an M1 Max in 2026-12 (0.36 s for the 250 s Life2.wav with the
+  whole-track windows, 2026-12-14; `detect_clip_bpm`'s part of that, decode and tempo, is 0.2 s): the bridge sends the command through
   `MoshOps::execute()` with a private `__resolveOnly` arg (clip → file, behind the usual
   chokepoints) and runs `MoshOps::clipAnalysisResult` on a worker (`setClipAnalysisWorker`).
   Selftest, remote and conformance callers get both halves inline. BEAT-KEY checks that the two
@@ -616,11 +625,42 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
 - Snapshot, additive: `session.key.explicit` is true once the project holds a stored tonic
   (`set_key`), so the A minor the engine reports for a new song can be told from a key somebody
   chose.
-- The estimator is checked against synthesised chords only (`MoshTests "[key]"`,
-  `"[clipanalysis]"`, BEAT-KEY). Its accuracy on real beats is unmeasured:
-  `scripts/verify-hardware/key_bakeoff.py` and the owner's START-key row are where that gets a
-  number.
+- The estimator's unit tests are synthesised (`MoshTests "[key]"`, `"[bpm]"`,
+  `"[clipanalysis]"`, BEAT-KEY). A hidden `MoshTests "[.corpus]"` case scores a labelled manifest
+  (`MOSH_ANALYSIS_CORPUS=<csv path,key,bpm>`; key exact/relative/fifth/parallel/wrong, tempo
+  exact/octave/close/ratio/wrong and the drift at the end of the file). On 306 labelled
+  royalty-free loops and owner beats (2026-12-14, manifest and results in
+  `~/Library/Mosh/task-evidence/2026-12-14-round2/key-bpm/`) the key was exact on 107 of 300 and
+  the tempo exact on 132 of 306 (101 before the whole-track read). These are pack labels, mostly
+  minor melodic loops, not full songs; the owner's START-key and START-beat rows remain the
+  judgement on real beats.
 - Nothing new mutates. The UI's Accept is existing commands: `batch_begin {name:"Beat tempo and
   key"}`, `set_tempo`, `set_plugin_param` (AutoTune Key / Scale on the Lead and Takes lanes),
   `batch_end` (one undo step; no batch when nothing differs), then `set_key` (`undoable:false`).
 
+## "Hear the scale": `preview_scale` (2026-12-14)
+
+- `preview_scale {action:"start", tonic, mode, clipId?, bpm?, beatsPerNote?}` plays the key's
+  scale once over the beat: the tonic (MIDI 57–68, A3 to G#4) up through the seven degrees to its
+  octave, one note per beat (`beatsPerNote`, 1–8, default 1). Major is 0 2 4 5 7 9 11 12, minor
+  0 2 3 5 7 8 10 12. `tonic` is one of `set_key`'s spellings; `mode` is `major` or `minor`.
+- The grid: with `clipId` naming a wave clip that is not warped (`autoTempo` off), bars run from the
+  clip's start at `bpm` (default the Edit's tempo there), in the time signature's beats per bar;
+  otherwise the Edit's tempo sequence. The scale starts on the first bar line at least 120 ms ahead
+  of the playhead.
+- The answer, in Edit seconds: `startsAt`, `endsAt` (the last note's release), `notes:
+  [{pitch, time, length}]`, `grid`, and `audible`. Headless (`reason: "no audio device"`) or with
+  the transport stopped (`reason: "the transport is stopped; start playback first"`) nothing plays
+  but the schedule is still answered. The UI starts the transport itself before asking.
+- It sounds through a device callback beside the Edit's, delayed by the playback context's latency
+  so it lands on the beat as heard, in unlooped time. It stops when the transport stops or jumps,
+  when the project is replaced, after its last note, and on `{action:"stop"}` (`{stopped}` says
+  whether one was playing); a new start replaces it. A triangle voice, 10 ms attack, 60 ms release,
+  about −14 dBFS.
+- Transient: no transaction, no log line, no event, no snapshot change. `UI_ONLY_COMMANDS`,
+  `KEEPS_UNDO_HEAD`, `readOnlyDuringTransaction`, `Unguarded` for multiplayer. Errors: `action
+  must be "start" or "stop"`, `tonic must be one of …`, `mode must be "major" or "minor"`, `bpm
+  must be a number from 20 to 999`, `beatsPerNote must be 1 to 8`, `no clip: <id>`.
+- Checked: `MoshTests "[scalepreview]"` (notes, bar grid, sample-exact onsets across block edges,
+  the latency delay) and the selftest's validation and headless answer. Whether it sounds in time
+  over a real beat is the owner's START-hear-scale row.

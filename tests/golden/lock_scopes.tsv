@@ -159,6 +159,7 @@ open_project	Unguarded
 open_recent	SessionGlobal
 open_without_plugins	Unguarded
 paste_clip	Track
+preview_scale	Unguarded
 promote_lora_checkpoint	Unguarded
 promote_take_region	Clip
 quantize_notes	Clip
