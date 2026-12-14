@@ -18,6 +18,7 @@
 > - Showing the phone code sets the remote up on the Lead vocal (`loop_setup`) and puts the
 >   Lead's chain on the new Takes track, so the live voice keeps its tuning. A phone that is
 >   already paired when a new song opens gets the same setup by itself (`RecordingSetup.tsx`).
+> - Since 2026-12-02 the beat's key is proposed with its tempo (`detect_clip_analysis`, one new read-only command, replaces `detect_clip_bpm` here), one button applies both ("Use 88 BPM, F minor"), and with the checklist closed the song's first beat raises the same form as a pop-up; the key's accuracy on real beats is unproven (VERIFICATION START-key).
 >
 > What still holds from this brief: the beat rules (bar 1 on the beat's track, detect then
 > confirm, ÷2 / ×2), the mic-permission-before-`new_project` rule, the speaker guard, the

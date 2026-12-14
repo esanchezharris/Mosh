@@ -207,6 +207,38 @@ const AUTOTUNE_KEY_LABELS = ["C", "C#/Db", "D", "D#/Eb", "E", "F", "F#/Gb", "G",
 const AUTOTUNE_SCALE_LABELS = ["Chromatic", "Major", "Minor"];
 
 const norm = (index: number, count: number) => (count < 2 ? 0 : Math.min(count - 1, Math.max(0, index)) / (count - 1));
+const choiceOf = (value: number, count: number) => Math.round(Math.min(1, Math.max(0, value)) * (count - 1));
+
+/** Mosh AutoTune's two key parameters (MoshAutoTunePlugin.cpp): 0 is Key, 1 is Scale. */
+export interface TunerKeyWrite { paramIndex: 0 | 1; value: number }
+
+/** The set_plugin_param writes that put `key` on an AutoTune: Key, then Scale. Given the
+ *  stage's `current` values (normalised, as the snapshot carries them), only the ones that
+ *  would change the choice; a parameter whose current value is not given is always written. */
+export function tunerKeyWrites(key: VoiceKey, current?: { key?: number; scale?: number }): TunerKeyWrite[] {
+  const keyIdx = AUTOTUNE_KEY_LABELS.indexOf(key.keyLabel);
+  const scaleIdx = AUTOTUNE_SCALE_LABELS.indexOf(key.scale);
+  const writes: TunerKeyWrite[] = [];
+  const keyValue = norm(keyIdx, 12);
+  const scaleValue = norm(scaleIdx, 3);
+  if (typeof current?.key !== "number" || choiceOf(current.key, 12) !== choiceOf(keyValue, 12)) writes.push({ paramIndex: 0, value: keyValue });
+  if (typeof current?.scale !== "number" || choiceOf(current.scale, 3) !== choiceOf(scaleValue, 3)) writes.push({ paramIndex: 1, value: scaleValue });
+  return writes;
+}
+
+/** Write `key` onto the AutoTune at `tunerIndex` of `laneId`, stopping at the first refusal.
+ *  Opens no undo step of its own: the caller's batch is the step. `wrote` counts the writes
+ *  that landed, so a caller knows whether its batch holds anything to undo. */
+export async function writeTunerKey(run: VocalSetupIO["run"], laneId: string, tunerIndex: number, key: VoiceKey,
+  current?: { key?: number; scale?: number }): Promise<{ ok: boolean; error: string | null; wrote: number }> {
+  let wrote = 0;
+  for (const { paramIndex, value } of tunerKeyWrites(key, current)) {
+    const set = await run("set_plugin_param", { trackId: laneId, index: tunerIndex, paramIndex, value });
+    if (!set?.ok) return { ok: false, error: set?.error ?? "Couldn't set the key", wrote };
+    wrote += 1;
+  }
+  return { ok: true, error: null, wrote };
+}
 
 /** Replace whatever bundled vocal chain Lead and Takes carry with `to`, as ONE undo step
  *  (just the Lead when the phone remote's Takes lane does not exist yet):
@@ -259,12 +291,8 @@ export async function switchVocalPreset(io: VocalSetupIO, opts: {
       const tuner = io.snapshot()?.tracks.find((t) => t.id === laneId)?.plugins?.find((p) => p.type === "moshAutoTune");
       if (!tuner) return fail("The tuner didn't load. Try again.");
       if (!opts.key || opts.key.scale === "Chromatic") continue;
-      const keyIdx = AUTOTUNE_KEY_LABELS.indexOf(opts.key.keyLabel);
-      const scaleIdx = AUTOTUNE_SCALE_LABELS.indexOf(opts.key.scale);
-      for (const [paramIndex, value] of [[0, norm(keyIdx, 12)], [1, norm(scaleIdx, 3)]] as const) {
-        const set = await io.run("set_plugin_param", { trackId: laneId, index: tuner.index, paramIndex, value });
-        if (!set?.ok) return fail(set?.error ?? "Couldn't set the key");
-      }
+      const keyed = await writeTunerKey(io.run, laneId, tuner.index, opts.key);
+      if (!keyed.ok) return fail(keyed.error ?? "Couldn't set the key");
     }
   }
 

@@ -54,3 +54,20 @@ runs while three sibling builds were running. The conditions are:
 `direct_render_idle` (no Direct Re-Imagine request or worker in flight, no layer
 queued/rendering), `render_job_submitted` (`clipId`'s layer shows a service jobId), and
 `file_exists` (`file`, relative to the script's directory).
+
+## Key bake-off (owner; `docs/VERIFICATION.md` START-key)
+
+```bash
+python3 scripts/verify-hardware/key_bakeoff.py <folder of beats> [--keys keys.csv] [--json out.json]
+```
+
+Runs `detect_clip_analysis` over a folder of beats whose keys are known and prints
+correct / relative / wrong / none per file and in total. The expected key comes from
+`keys.csv` in the folder (`file name, key` per line; `none` for a drums-only beat), else
+from a key in the file name, read by the app's own rule. It drives `Mosh --run-script` in
+a throwaway `_harness/key-bakeoff-<pid>` session, which holds copies of the beats and is
+deleted when the run ends; the originals are only read. It measures and never fails on
+the tally. `key_bakeoff_test.py` covers the labels and the verdicts without launching
+Mosh. The estimator has only ever been tested on synthesised chords: this script is how
+its accuracy on real beats gets a number.
+

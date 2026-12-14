@@ -3,9 +3,10 @@ import type { CommandResult } from "../types";
 // The Start page's Beat step, React-free: getting a beat onto the Backing track at bar 1,
 // proposing its tempo, and confirming it.
 //
-// Owner decision (2026-10-30): DETECT, THEN CONFIRM. detect_clip_bpm proposes; the singer
-// confirms ("Use 88 BPM") or nudges (÷2 / ×2) or types; confirming sets the project tempo
-// and the loop to the clip. Imports never warp (LOOPINFO is pre-seeded on import since
+// Owner decision (2026-10-30): DETECT, THEN CONFIRM. detect_clip_analysis proposes (tempo
+// and key; beatSuggest.ts); the singer confirms ("Use 88 BPM, F minor") or nudges (÷2 / ×2)
+// or types; confirming sets the project tempo and key (acceptSuggestion) and the loop to
+// the clip (loopBeat). Imports never warp (LOOPINFO is pre-seeded on import since
 // 89d6090a), so the tempo moves the GRID under the beat, never the beat itself.
 
 export type Exec = (command: string, args?: Record<string, unknown>) => Promise<CommandResult | null>;
@@ -119,24 +120,8 @@ export async function importBeat(exec: Exec, source: BeatSource, backingTrackId:
   return { ok: true, clipId, error: null };
 }
 
-/** detect_clip_bpm, read-only. Null when the engine can't hear a pulse. */
-export async function detectBpm(exec: Exec, clipId: string): Promise<Detected | null> {
-  try {
-    const r = await exec("detect_clip_bpm", { clipId });
-    const d = r?.ok ? r.data as { bpm?: unknown; confidence?: unknown } | undefined : undefined;
-    const bpm = typeof d?.bpm === "number" ? d.bpm : 0;
-    if (!(bpm > 0)) return null;
-    return { bpm, confidence: typeof d?.confidence === "number" ? d.confidence : 0 };
-  } catch {
-    return null;
-  }
-}
-
-/** "Use N BPM": the tempo (one undo step), then the loop to the clip (machine state). */
-export async function confirmTempo(exec: Exec, bpm: number, clip: { start: number; length: number }): Promise<string | null> {
-  const tempo = await exec("set_tempo", { bpm: clampBpm(bpm) });
-  if (!tempo?.ok) return tempo?.error ?? "Couldn't set the tempo";
+/** Loop the beat end to end (machine state: not an undo step). Null, or the engine's words. */
+export async function loopBeat(exec: Exec, clip: { start: number; length: number }): Promise<string | null> {
   const loop = await exec("set_transport", { loop: true, loopStart: clip.start, loopEnd: clip.start + clip.length });
-  if (!loop?.ok) return loop?.error ?? "Couldn't loop the beat";
-  return null;
+  return loop?.ok ? null : loop?.error ?? "Couldn't loop the beat";
 }

@@ -207,6 +207,14 @@ public:
         message-thread jobManager reads, whose posture is unchanged). */
     juce::var fetchBeatRecipeProgram (const juce::var& cmdArgs);
 
+    /** The engine-free half of detect_clip_analysis: decodes `file` once and answers
+        with the command's own result envelope ({clipId, bpm, bpmConfidence, key|null},
+        or "cannot read the audio file"). Static and safe on any thread: it touches no
+        Edit. The WebView bridge resolves the clip through the ordinary command seam
+        (args.__resolveOnly) and then runs this on a worker, because it takes about
+        0.2 s; every other caller gets it inline from cmdDetectClipAnalysis. */
+    static juce::var clipAnalysisResult (const juce::String& clipId, const juce::File& file);
+
     /** The GUI auto-save timer's entry point (Main.cpp, every 30 s). Every save runs
         beforePersist → restoreDirectAuditions, so a plain saveIfDirty on the timer ends a
         Direct Re-Imagine Source/Result audition while the producer is listening. This
@@ -391,6 +399,8 @@ private:
     // loop BPM offline (read-only) so enabling warp can lock a loop to the grid.
     juce::var cmdStretchClip    (const juce::var& args);
     juce::var cmdDetectClipBpm  (const juce::var& args);
+    // Read-only tempo AND key of a wave clip's file, for the first-beat dialog.
+    juce::var cmdDetectClipAnalysis (const juce::var& args);
     juce::var cmdDuplicateClip  (const juce::var& args);
     juce::var cmdPasteClip      (const juce::var& args);
     // Wave C — ARR-010: time-range as a true delete target. One undoable

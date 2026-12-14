@@ -8,6 +8,10 @@ import {
 } from "./fileDrop";
 import { activeSampleDrag, beginSampleDrag, endSampleDrag } from "../ui/sampleBrowserUtil";
 import { useV3 } from "./shellState";
+import {
+  __resetBeatSuggestForTests, __setBeatListenForTests, beatAmongLanded, keepBeatSuggest, mountBeatSuggestHost, setBeatIntake, useBeatSuggest,
+} from "./beatSuggestStore";
+import { __resetStartMemoryForTests } from "./startMemory";
 import { DROP_CAP_BYTES } from "./beatImport";
 import { useStore } from "../store";
 import { useTaskStore } from "../agent/loop/taskStore";
@@ -411,6 +415,187 @@ describe("routeFileDrop / routeSampleDrop", () => {
     expect(importTargetForSelection()).toEqual({ newTrack: true });
     useStore.setState({ masterSelected: false });
     expect(importTargetForSelection()).toEqual({ trackId: "vox" });
+  });
+});
+
+// ── every import that lands is announced to the first-beat suggestion ───────────────────
+describe("routeFileDrop / routeSampleDrop announce what landed (beatSuggestStore.notifyAudioImported)", () => {
+  let calls: { command: string; args: Record<string, unknown> }[];
+  let refuseImport: (name: string) => boolean;
+  let unmountHost: () => void;
+  const file = (name: string) => new File([new Uint8Array([82, 73, 70, 70])], name, { type: "audio/wav" });
+  const prompt = () => useBeatSuggest.getState().prompt;
+  const settle = async () => { for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0)); };
+
+  beforeEach(() => {
+    buildArrangement();
+    __resetBeatSuggestForTests();
+    __resetStartMemoryForTests();
+    calls = [];
+    refuseImport = () => false;
+    let nextClip = 1;
+    // A small engine: an import puts a wave clip on its track (a new track for newTrack) and
+    // answers with the clip and the track, as native does.
+    let tracks: Track[] = [track("vox", { name: "Lead vocal" }), track("keys", { plugins: [{ isInstrument: true } as never] })];
+    const publish = () => useStore.setState({ snapshot: { tracks, session: { tempo: 120 }, transport: {} } as never });
+    const engine = async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
+      calls.push({ command, args });
+      if (command === "import_clip_data" || command === "import_clip") {
+        const name = command === "import_clip" ? String(args.file).split("/").pop()! : String(args.name);
+        if (refuseImport(name)) return { ok: false, command, error: "not a supported audio file" };
+        // A file named kick… is a 0.4 s one-shot, one named bar… a 1.71 s one-bar loop; the rest are 4 s.
+        const length = /^kick/.test(name) ? 0.4 : /^bar/.test(name) ? 1.71 : 4;
+        const clip = { id: `clip${nextClip++}`, name, type: "wave", start: 0, length, offset: 0 } as Track["clips"][number];
+        const trackId = typeof args.trackId === "string" ? args.trackId : `new${nextClip}`;
+        tracks = tracks.some((t) => t.id === trackId)
+          ? tracks.map((t) => (t.id === trackId ? { ...t, clips: [...t.clips, clip] } : t))
+          : [...tracks, track(trackId, { name, clips: [clip] })];
+        return { ok: true, command, data: { clipId: clip.id, trackId, file: `/imports/${name}` } };
+      }
+      if (command === "detect_clip_analysis") {
+        await new Promise((r) => setTimeout(r, 0));   // it answers after the drop has finished, as the worker does
+        return { ok: true, command, data: { clipId: args.clipId, bpm: 140, bpmConfidence: 0.8, key: { tonic: "F", mode: "minor", confidence: 0.8, margin: 0.2 } } };
+      }
+      return { ok: true, command };
+    };
+    // Edits go through the store's exec, which (like the real one) clears the error bar on
+    // a success; the listening read goes straight to the engine, as it does over the bridge.
+    const exec = vi.fn(async (command: string, args: Record<string, unknown> = {}): Promise<CommandResult> => {
+      const result = await engine(command, args);
+      if (result.ok) useStore.setState({ lastError: null });
+      return result;
+    });
+    __setBeatListenForTests(engine);
+    useStore.setState({
+      exec: exec as never, refresh: vi.fn(async () => { publish(); }) as never,
+      selectedTrackId: "keys", pxPerSec: 100, snap: false, lastError: null, agentBusy: false,
+    });
+    publish();
+    useStore.setState((s) => ({ transport: { ...s.transport, position: 6, recording: false } }));
+    useTaskStore.setState({ current: null });
+    unmountHost = mountBeatSuggestHost();
+  });
+  afterEach(() => { unmountHost(); document.body.innerHTML = ""; useStore.setState({ snapshot: null, lastError: null }); });
+
+  it("a first beat dropped on a lane is listened to once and proposed", async () => {
+    await routeFileDrop([file("drill.wav")], { x: 460, y: 10, target: el("vox-lane") });
+    await settle();
+    expect(calls.map((c) => c.command)).toEqual(["import_clip_data", "detect_clip_analysis"]);
+    expect(calls[1].args).toEqual({ clipId: "clip1" });
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: "clip1", fileName: "drill.wav", form: { bpmText: "140", keyLabel: "F", scale: "Minor" } });
+  });
+
+  it("several files at once: only the first that landed is asked about, after the batch has closed", async () => {
+    await routeFileDrop([file("a.wav"), file("b.wav"), file("c.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(calls.map((c) => c.command)).toEqual([
+      "batch_begin", "import_clip_data", "import_clip_data", "import_clip_data", "batch_end", "detect_clip_analysis",
+    ]);
+    expect(prompt()).toMatchObject({ clipId: "clip1", fileName: "a.wav" });
+  });
+
+  it("a one-shot dropped together with the beat: the beat is the one asked about, not the kick that landed first", async () => {
+    await routeFileDrop([file("kick.wav"), file("beat.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(calls.filter((c) => c.command === "detect_clip_analysis").map((c) => c.args)).toEqual([{ clipId: "clip2" }]);
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: "clip2", fileName: "beat.wav" });
+  });
+
+  it("only one-shots dropped: the first is reported, nothing is raised, and a beat dropped later still asks", async () => {
+    await routeFileDrop([file("kick.wav"), file("kick2.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(prompt()).toBeNull();
+    expect(calls.some((c) => c.command === "detect_clip_analysis")).toBe(false);
+    await routeFileDrop([file("beat.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(prompt()).toMatchObject({ clipId: "clip3", fileName: "beat.wav" });
+  });
+
+  it("a one-bar loop under 2 s on a track of its own is a one-shot: the longer file beside it is asked about", async () => {
+    // On a new track (the empty space) the 1.71 s loop is under the floor: the 4 s file after it is asked about.
+    await routeFileDrop([file("bar140.wav"), file("pad.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(prompt()).toMatchObject({ clipId: "clip2", fileName: "pad.wav" });
+  });
+
+  it("an 808 over the Beat lane's 1 s floor does not stand in for the beat dropped beside it", () => {
+    const beat = track("beat", { name: "Beat" });
+    const before = { tracks: [beat, track("vox", { name: "Lead vocal" })] } as never;
+    const clip = (id: string, length: number) => ({ id, name: id, type: "wave", start: 0, length, offset: 0 }) as Track["clips"][number];
+    useStore.setState({ snapshot: { tracks: [{ ...beat, clips: [clip("c808", 1.2)] }, track("new1", { clips: [clip("cbeat", 4)] })], session: { tempo: 120 }, transport: {} } as never });
+    const landed = [{ clipId: "c808", trackId: "beat" }, { clipId: "cbeat", trackId: "new1" }];
+    expect(beatAmongLanded(landed, before)?.clipId).toBe("cbeat");
+    // Alone with a shorter one-shot, the 1.2 s clip on the Beat lane is still the one picked.
+    useStore.setState({ snapshot: { tracks: [{ ...beat, clips: [clip("c808", 1.2)] }, track("new1", { clips: [clip("ckick", 0.4)] })], session: { tempo: 120 }, transport: {} } as never });
+    expect(beatAmongLanded([{ clipId: "ckick", trackId: "new1" }, { clipId: "c808", trackId: "beat" }], before)?.clipId).toBe("c808");
+  });
+
+  it("the first file refused: the next one that landed is the one asked about", async () => {
+    refuseImport = (name) => name === "a.wav";
+    await routeFileDrop([file("a.wav"), file("b.wav")], { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(prompt()).toMatchObject({ clipId: "clip1", fileName: "b.wav" });
+    expect(useStore.getState().lastError).toContain("a.wav wasn't added");
+  });
+
+  it("a first beat dropped on a track HEADER is asked about too (it lands at the playhead)", async () => {
+    await routeFileDrop([file("drill.wav")], { x: 40, y: 10, target: el("vox-hd") });
+    await settle();
+    expect(calls.map((c) => c.command)).toEqual(["import_clip_data", "detect_clip_analysis"]);
+    expect(calls[0].args).toMatchObject({ trackId: "vox", start: 6 });
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: "clip1", fileName: "drill.wav" });
+  });
+
+  it("the drop's own notes are still in the error bar after the beat has been listened to", async () => {
+    // A beat and a cover image in one drop: the image is skipped with a note, and the
+    // analysis answers a moment later. Its success must not wipe the note.
+    const cover = new File([new Uint8Array([1, 2, 3])], "cover.png", { type: "image/png" });
+    await routeFileDrop([file("beat.wav"), cover], { x: 460, y: 10, target: el("vox-lane") });
+    const note = useStore.getState().lastError;
+    expect(note).toContain("cover.png");
+    expect(prompt()?.phase).toBe("listening");
+    await settle();
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: "clip1" });
+    expect(useStore.getState().lastError).toBe(note);
+  });
+
+  it("with the checklist's Beat step open a dragged browser row is handed to the step, not imported here", async () => {
+    const taken: string[] = [];
+    const close = setBeatIntake((path, name) => { taken.push(`${path} as ${name}`); });
+    await routeSampleDrop("/samples/dark loop.wav", { x: 460, y: 10, target: el("vox-lane") });
+    await settle();
+    expect(taken).toEqual(["/samples/dark loop.wav as dark loop.wav"]);
+    expect(calls).toEqual([]);
+    expect(prompt()).toBeNull();
+    // A drop on a dialog is still refused before anything is offered.
+    await routeSampleDrop("/samples/dark loop.wav", { x: 10, y: 10, target: el("dialog-btn") });
+    expect(taken).toHaveLength(1);
+    close();
+    await routeSampleDrop("/samples/dark loop.wav", { x: 460, y: 10, target: el("vox-lane") });
+    await settle();
+    expect(calls.map((c) => c.command)).toEqual(["import_clip", "detect_clip_analysis"]);
+  });
+
+  it("an import that did not land announces nothing", async () => {
+    refuseImport = () => true;
+    await routeFileDrop([file("a.wav")], { x: 460, y: 10, target: el("vox-lane") });
+    await routeSampleDrop("/samples/kick.wav", { x: 460, y: 10, target: el("vox-lane") });
+    await settle();
+    expect(calls.map((c) => c.command)).toEqual(["import_clip_data", "import_clip"]);
+    expect(prompt()).toBeNull();
+  });
+
+  it("a sample-browser row dragged in is announced the same way, and a later drop is silent", async () => {
+    await routeSampleDrop("/samples/dark loop.wav", { x: 460, y: 10, target: el("vox-lane") });
+    await settle();
+    expect(prompt()).toMatchObject({ phase: "ready", clipId: "clip1", fileName: "dark loop.wav" });
+    keepBeatSuggest();
+    calls = [];
+    await routeFileDrop([file("vocal.wav")], { x: 460, y: 10, target: el("vox-lane") });
+    await routeSampleDrop("/samples/kick.wav", { x: 660, y: 300, target: el("tracks") });
+    await settle();
+    expect(calls.map((c) => c.command)).toEqual(["import_clip_data", "import_clip"]);   // no second listen
+    expect(prompt()).toBeNull();
   });
 });
 

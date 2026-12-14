@@ -1,0 +1,115 @@
+import { useEffect, useRef, type KeyboardEvent } from "react";
+import { useStore } from "../store";
+import { useEscapeToClose } from "../hooks/useEscapeToClose";
+import type { Snapshot } from "../types";
+import { tunedTrackHolding, tunerLanes } from "./beatSuggest";
+import { BeatSuggestForm, BeatSuggestLine, SUGGEST_BEAT_IDS, readBeatForm } from "./BeatSuggestForm";
+import {
+  acceptBeatSuggest, closeStaleBeatSuggest, editBeatSuggest, keepBeatSuggest, mountBeatSuggestHost, useBeatSuggest,
+} from "./beatSuggestStore";
+import { resolveIds } from "./startFlow";
+import { useStartMemory } from "./startMemory";
+
+// The first-beat pop-up (owner, 2026-12-01: "give a pop up window that asks if we want to
+// accept the suggestions"). It appears once, for the song's first beat (beatSuggestStore.ts
+// decides), over the workspace, in the Settings dialog's chrome (DESIGN.md §5): what was
+// heard, the same tempo-and-key form the checklist's Beat step uses (BeatSuggestForm), a
+// primary button that names what it writes, and "Keep current".
+//
+// Keep current, the scrim, × and Esc run no command. Nothing can be accepted while a take
+// is being recorded. An engine refusal is shown in the engine's own words.
+
+const FOCUSABLE = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex='-1'])";
+const names = (list: string[]) => list.join(" and ");
+
+export function BeatSuggestModal({ snapshot }: { snapshot: Snapshot }) {
+  const prompt = useBeatSuggest((s) => s.prompt);
+  const projectEpoch = useStore((s) => s.projectEpoch);
+  const recording = useStore((s) => s.transport.recording) || !!snapshot.transport?.recording;
+  const remembered = useStartMemory((s) => s.ids);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const open = prompt !== null;
+  const token = prompt?.token;
+
+  useEffect(() => mountBeatSuggestHost(), []);
+  useEscapeToClose(open, keepBeatSuggest);
+  // Another project, or the import was undone: the suggestion is about a beat that is gone.
+  // Judged against the store's own snapshot, which is never behind the one passed down.
+  useEffect(() => { closeStaleBeatSuggest(useStore.getState().snapshot, projectEpoch); }, [snapshot, projectEpoch, token]);
+  // Focus starts on "Keep current": the choice that changes nothing.
+  useEffect(() => {
+    if (token === undefined) return;
+    const trigger = document.activeElement;
+    const keep = dialogRef.current?.querySelector<HTMLElement>(`[data-testid="${SUGGEST_BEAT_IDS.keep}"]`);
+    (keep ?? dialogRef.current)?.focus();
+    return () => { if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus(); };
+  }, [token]);
+
+  if (!prompt) return null;
+
+  const trapFocus = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Tab") return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const controls = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE));
+    const first = controls[0];
+    const last = controls.at(-1);
+    const active = document.activeElement;
+    if (!first || !last) {
+      event.preventDefault();
+      dialog.focus();
+    } else if (event.shiftKey && (active === first || !dialog.contains(active))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || !dialog.contains(active))) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const listening = prompt.phase === "listening";
+  const sessionTempo = snapshot.session.tempo ?? 120;
+  const chosenKey = listening ? null : readBeatForm(prompt.form, sessionTempo).key;
+  const { lanes, skipped } = tunerLanes(snapshot, resolveIds(snapshot, remembered));
+  const tunedHolder = tunedTrackHolding(snapshot, prompt.clipId);
+
+  return (
+    <div className="modal-root" data-testid="v3-beat-suggest" data-phase={prompt.phase}>
+      <div className="scrim" data-testid="v3-beat-suggest-scrim" onClick={keepBeatSuggest} />
+      <div ref={dialogRef} className="modal glass beat-suggest" role="dialog" aria-label="Your beat's tempo and key"
+        aria-modal="true" tabIndex={-1} onKeyDown={trapFocus}>
+        <div className="modal-hd">
+          <b>Your beat</b>
+          <button type="button" className="icon-x" aria-label="Close" data-testid="v3-beat-suggest-close" onClick={keepBeatSuggest}>×</button>
+        </div>
+        <div className="modal-body">
+          <p className="set-hint beat-suggest-file" data-testid="v3-beat-suggest-file">{prompt.fileName}</p>
+          <BeatSuggestForm ids={SUGGEST_BEAT_IDS} value={prompt.form} onChange={editBeatSuggest}
+            fallbackTempo={sessionTempo} disabled={listening || prompt.busy || recording}
+            line={listening || !prompt.proposal ? "Listening to your beat…" : <BeatSuggestLine proposal={prompt.proposal} />}
+            onAccept={() => void acceptBeatSuggest()} onKeep={keepBeatSuggest}>
+            {prompt.error && (
+              <p className="start-warn" role="alert" data-testid="v3-beat-suggest-error">{prompt.error}</p>
+            )}
+            {recording && <p className="set-hint warn" data-testid="v3-beat-suggest-recording">Stop the take first.</p>}
+            {chosenKey && lanes.length > 0 && (
+              <p className="set-hint" data-testid="v3-beat-suggest-tuner">
+                The tuning on {names(lanes.map((l) => l.name))} follows this key.
+              </p>
+            )}
+            {chosenKey && skipped.length > 0 && (
+              <p className="set-hint" data-testid="v3-beat-suggest-frozen">
+                {names(skipped)} {skipped.length > 1 ? "are" : "is"} frozen, so the tuning there keeps its key.
+              </p>
+            )}
+            {tunedHolder && (
+              <p className="set-hint" data-testid="v3-beat-suggest-tuned">
+                The beat is on {tunedHolder}, which is tuned — drag it to its own track.
+              </p>
+            )}
+          </BeatSuggestForm>
+        </div>
+      </div>
+    </div>
+  );
+}

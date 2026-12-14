@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CommandResult, Snapshot, Track } from "../types";
-import { defaultChainTargets, looksLikeSpeakers, setInputMonitor, setupVocalLoop, switchVocalPreset, type VocalSetupIO } from "./vocalSetup";
+import { defaultChainTargets, looksLikeSpeakers, setInputMonitor, setupVocalLoop, switchVocalPreset, tunerKeyWrites, writeTunerKey, type VocalSetupIO } from "./vocalSetup";
 
 const track = (id: string, over: Partial<Track> = {}): Track =>
   ({ id, index: 0, name: id, type: "audio", volumeDb: 0, pan: 0, mute: false, solo: false, clips: [], plugins: [], ...over }) as unknown as Track;
@@ -242,5 +242,50 @@ describe("switchVocalPreset", () => {
     expect(lead[lead.length - 1]).toEqual({ command: "apply_track_preset", args: { trackId: "L", file: TUNED } });
     expect(f.tracks[0]!.plugins!.map((p) => p.type)).toEqual(["moshAutoTune", "eq", "compressor"]);
     expect(f.names()).not.toContain("set_plugin_param");
+  });
+});
+
+describe("writeTunerKey / tunerKeyWrites (AutoTune's Key and Scale, shared with the first-beat Accept)", () => {
+  type Call = { command: string; args?: Record<string, unknown> };
+  const recorder = (refuseNth?: number) => {
+    const calls: Call[] = [];
+    const run = async (command: string, args?: Record<string, unknown>): Promise<CommandResult | null> => {
+      calls.push({ command, args });
+      return calls.length === refuseNth ? { ok: false, command, error: "track is frozen" } : { ok: true, command };
+    };
+    return { calls, run };
+  };
+
+  it("writes Key then Scale, normalised over 12 and 3 choices", async () => {
+    const r = recorder();
+    expect(await writeTunerKey(r.run, "L", 2, { keyLabel: "F", scale: "Minor" })).toEqual({ ok: true, error: null, wrote: 2 });
+    expect(r.calls).toEqual([
+      { command: "set_plugin_param", args: { trackId: "L", index: 2, paramIndex: 0, value: 5 / 11 } },
+      { command: "set_plugin_param", args: { trackId: "L", index: 2, paramIndex: 1, value: 1 } },
+    ]);
+  });
+
+  it("given the stage's current values, only what differs is written (a float32 round trip is not a difference)", async () => {
+    expect(tunerKeyWrites({ keyLabel: "F", scale: "Minor" }, { key: Math.fround(5 / 11), scale: 1 })).toEqual([]);
+    expect(tunerKeyWrites({ keyLabel: "F", scale: "Minor" }, { key: Math.fround(5 / 11), scale: 0.5 })).toEqual([{ paramIndex: 1, value: 1 }]);
+    expect(tunerKeyWrites({ keyLabel: "F", scale: "Minor" }, { key: 0, scale: 1 })).toEqual([{ paramIndex: 0, value: 5 / 11 }]);
+    expect(tunerKeyWrites({ keyLabel: "C", scale: "Major" }, { key: 0, scale: 0 })).toEqual([{ paramIndex: 1, value: 0.5 }]);
+    // an unknown current value is always written
+    expect(tunerKeyWrites({ keyLabel: "F", scale: "Minor" }, { scale: 1 })).toEqual([{ paramIndex: 0, value: 5 / 11 }]);
+    expect(tunerKeyWrites({ keyLabel: "B", scale: "Major" })).toEqual([{ paramIndex: 0, value: 1 }, { paramIndex: 1, value: 0.5 }]);
+
+    const r = recorder();
+    expect(await writeTunerKey(r.run, "T", 0, { keyLabel: "F", scale: "Minor" }, { key: 5 / 11, scale: 1 })).toEqual({ ok: true, error: null, wrote: 0 });
+    expect(r.calls).toEqual([]);
+  });
+
+  it("stops at the first refusal with the engine's words and says how many landed", async () => {
+    let r = recorder(1);
+    expect(await writeTunerKey(r.run, "L", 0, { keyLabel: "F", scale: "Minor" })).toEqual({ ok: false, error: "track is frozen", wrote: 0 });
+    expect(r.calls).toHaveLength(1);
+    r = recorder(2);
+    expect(await writeTunerKey(r.run, "L", 0, { keyLabel: "F", scale: "Minor" })).toEqual({ ok: false, error: "track is frozen", wrote: 1 });
+    const dead = async () => null;
+    expect(await writeTunerKey(dead, "L", 0, { keyLabel: "F", scale: "Minor" })).toEqual({ ok: false, error: "Couldn't set the key", wrote: 0 });
   });
 });

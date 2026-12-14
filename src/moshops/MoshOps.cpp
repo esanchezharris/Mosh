@@ -972,6 +972,7 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "set_clip_warp")     return cmdSetClipWarp (args);
     if (name == "stretch_clip")      return cmdStretchClip (args);
     if (name == "detect_clip_bpm")   return cmdDetectClipBpm (args);
+    if (name == "detect_clip_analysis") return cmdDetectClipAnalysis (args);
     if (name == "duplicate_clip")    return cmdDuplicateClip (args);
     if (name == "delete_time_range") return cmdDeleteTimeRange (args);
     if (name == "insert_time")       return cmdInsertTime (args);      // CAP-CLP-017
