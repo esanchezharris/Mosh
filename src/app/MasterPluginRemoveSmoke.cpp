@@ -433,11 +433,16 @@ int runMasterPluginRemoveSmoke (MoshEngine& engine, MoshOps& ops)
         const int depthAfter = um.getUndoDescriptions().size();
         const double advance = lastPosition - firstPosition;
         const bool removes = caseName.startsWith ("remove") || builtinControl || caseName == "reorder";
+        // Closing the window (and nothing else) ends the drag in flight: that drag is the
+        // user's own edit, written once as one step. Every other case must write none.
+        const bool closeOnly = caseName == "close-editor-only";
+        const int expectedParamLines = closeOnly && editorGestureOpen ? 1 : 0;
         const bool pass = succeeded (load) && index >= 0 && succeeded (action)
             && probe.maxGap.load() < 250.0 && advance >= 4.0 && longestFlatMs < 500.0
             && maxMasterDb.load() > -80.0
-            && paramLinesAfter == paramLinesBefore
-            && (! removes || depthAfter == depthBefore + 1);
+            && paramLinesAfter - paramLinesBefore == expectedParamLines
+            && (! removes || depthAfter == depthBefore + 1)
+            && (! closeOnly || depthAfter == depthBefore + expectedParamLines);
         allPass = allPass && pass;
 
         runs.add (object ({
