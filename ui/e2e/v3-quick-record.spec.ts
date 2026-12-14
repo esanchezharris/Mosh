@@ -124,10 +124,10 @@ test("a song with no Takes lane: Record is dark, the setup button adds the lane,
   await expect(status).toContainText("Kept Part 1");
   await expect(transportRec).toHaveClass(/on/);
 
-  // ── Again: redoes the take being sung and rolls again ────────────────────────────
+  // ── Again: deletes the take being sung (friends round 2) and rolls again ─────────
   await pad(page, "again").click();
   await expectDispatched(page, "loop_again");
-  await expect(status).toContainText("Redoing Part 2");
+  await expect(status).toContainText("Deleted Part 2");
   await expect(transportRec).toHaveClass(/on/);
 
   // ── Stop ─────────────────────────────────────────────────────────────────────────
@@ -276,4 +276,59 @@ test("over speakers the Takes lane is muted before Record can open the microphon
   expect(trace.lastIndexOf("set_input_monitor:off")).toBeLessThan(trace.indexOf("loop_record"));
   expect((await monitorModes()).slice(sentBefore)).toEqual(["off"]);
   await pad(page, "stop").click();
+});
+
+// Friends round 2, the owner's report: takes recorded, then deleted, a click near bar 1,
+// Record -- and the take started where the old ones had been, not at the click. Record now
+// starts from the playhead: a seek (ruler or lane click) moves the loop's start.
+type QrWindow = Window & { __moshStore: { getState: () => {
+  exec: (c: string, a?: Record<string, unknown>) => Promise<{ ok: boolean; data?: Record<string, unknown> }>;
+  snapshot: { tracks: { id: string; name: string; clips: { id: string; start: number; moshLoopPassId?: string }[] }[];
+    loop?: { takesTrackId: string; listening: { entryQn: number } } };
+} } };
+const run = (page: Page, command: string, args: Record<string, unknown> = {}) => page.evaluate(async ([c, a]) =>
+  (await (window as unknown as QrWindow).__moshStore.getState().exec(c as string, a as Record<string, unknown>)).data ?? {}, [command, args] as const);
+
+test("Again leaves no clip and one Undo brings it back; after deleting takes, a click at bar 1 then Record starts at bar 1", async ({ page }) => {
+  await bootV3(page);
+  await page.getByLabel("Count-in").selectOption("0");
+  await selectKeys(page);
+  await page.getByTestId("v3-quick-record-trigger").click();
+  await page.getByTestId("v3-quick-setup").click();
+  await expectDispatched(page, "loop_setup");
+  const status = page.getByTestId("v3-quick-status");
+  const takesRow = () => page.locator('[data-testid="v3-track"]').filter({ hasText: "Keys · Takes" });
+
+  // Two takes, sung further into the song: the playhead was at bar 3 (4 s at 120 BPM).
+  await page.getByTestId("v3-ruler").click({ position: { x: 320 + 3, y: 10 } });
+  await pad(page, "record").click();
+  await expect(status).toContainText("Rolling from bar 3");
+  await pad(page, "stop").click();
+  await expect(takesRow().getByTestId("v3-clip")).toHaveCount(1);
+  const part1 = await takesRow().getByTestId("v3-clip").first().getAttribute("data-clip-id");
+  // Again on that take: its clip leaves the song, and Undo (the Mac's) brings the same one back.
+  await pad(page, "again").click();
+  await expect(status).toContainText("Deleted Part 1");
+  await expect(takesRow().locator(`[data-testid="v3-clip"][data-clip-id="${part1}"]`)).toHaveCount(0);
+  await pad(page, "stop").click();
+  await expect(takesRow().locator(`[data-testid="v3-clip"][data-clip-id="${part1}"]`)).toHaveCount(0);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(takesRow().locator(`[data-testid="v3-clip"][data-clip-id="${part1}"]`)).toHaveCount(1);
+  const passes = await page.evaluate(() => (window as unknown as QrWindow).__moshStore.getState().snapshot.tracks
+    .flatMap((t) => t.clips).filter((c) => c.moshLoopPassId).map((c) => c.id));
+  // Delete every take by hand, as the owner did.
+  for (const clipId of passes) await run(page, "remove_clip", { clipId });
+  await expect(takesRow().getByTestId("v3-clip")).toHaveCount(0);
+
+  // A click on an EMPTY lane near bar 1 seeks there (snapped), then Record.
+  const lane = takesRow().locator(".lane");
+  const box = (await lane.boundingBox())!;
+  await page.mouse.click(box.x + 1 + 6, box.y + box.height / 2);           // 6 px past bar 1 snaps to it
+  await expect.poll(() => page.evaluate(() => (window as unknown as QrWindow).__moshStore.getState().snapshot.loop?.listening.entryQn)).toBe(0);
+  await pad(page, "record").click();
+  await expect(status).toContainText("Rolling from bar 1");
+  await pad(page, "stop").click();
+  const landed = await page.evaluate(() => (window as unknown as QrWindow).__moshStore.getState().snapshot.tracks
+    .flatMap((t) => t.clips).filter((c) => c.moshLoopPassId).map((c) => c.start));
+  expect(landed).toEqual([0]);
 });

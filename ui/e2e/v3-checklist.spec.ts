@@ -2,8 +2,8 @@ import { test, expect, type Page } from "@playwright/test";
 import { bootV3, bootV3Start } from "./helpers";
 
 // The friends-first first launch (StartChecklist.tsx + RecordingSetup.tsx): Mosh opens into
-// the regular workspace with the recording template already made (Beat, Lead vocal,
-// Ad-libs) and a small checklist over it: beat, voice, phone. Against the in-memory mock
+// the regular workspace with the recording template already made (Recording, Lead vocal,
+// Ad-libs, Beat) and a small checklist over it: beat, voice, phone. Against the in-memory mock
 // (bridge.mock.ts) on a fresh-install session (?mockSeed=fresh: no tracks, headphones).
 // The Booth is never shown. Failure paths live in v3-checklist-failures.spec.
 
@@ -53,11 +53,11 @@ test("a fresh install opens into the workspace with the recording song and the c
   await noBooth(page);
 
   const s = await snap(page);
-  expect(s.tracks.map((t) => t.name)).toEqual(["Beat", "Lead vocal", "Lead vocal · Takes", "Ad-libs"]);
+  expect(s.tracks.map((t) => t.name)).toEqual(["Recording", "Lead vocal", "Ad-libs", "Beat"]);
   const lead = named(s, "Lead vocal")!;
   // The Takes lane under the Lead is part of the song from the start: it holds the arm and
   // the mic, and carries the Lead's chain so the live voice is tuned.
-  const takes = named(s, "Lead vocal · Takes")!;
+  const takes = named(s, "Recording")!;
   expect(takes.armed).toBe(true);
   expect(takes.monitor).toBe("automatic");
   expect(presetIds(takes)).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
@@ -108,7 +108,7 @@ test("beat: chosen, tempo and key detected and confirmed, on the Beat track at b
   expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
   // The tuner on the Lead and on its Takes lane (what the mic is heard through) took the key.
   expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: F, scale: MINOR });
+  expect(tunerKey(named(s, "Recording"))).toEqual({ key: F, scale: MINOR });
   expect(s.transport.loopStart).toBeCloseTo(0, 3);
   expect(s.transport.loopEnd).toBeCloseTo(beat.clips[0].start + beat.clips[0].length, 3);
   // Never on the vocal tracks.
@@ -122,7 +122,7 @@ test("beat: chosen, tempo and key detected and confirmed, on the Beat track at b
   s = await snap(page);
   expect(s.session.tempo).toBe(before.session.tempo);
   expect(tunerKey(named(s, "Lead vocal"))).toEqual(tunerBefore);
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual(tunerBefore);
+  expect(tunerKey(named(s, "Recording"))).toEqual(tunerBefore);
   expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
   expect(named(s, "Beat")!.clips).toHaveLength(1);
   await expect(item(page, "beat")).toHaveAttribute("data-state", "todo");
@@ -145,7 +145,7 @@ test("beat: an edited key is what Use writes to the song and to the tuner on Lea
   // The key in the menus, not the one that was heard.
   expect(s.session.key).toMatchObject({ tonic: "G#", mode: "major", explicit: true });
   expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: G_SHARP, scale: MAJOR });
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: G_SHARP, scale: MAJOR });
+  expect(tunerKey(named(s, "Recording"))).toEqual({ key: G_SHARP, scale: MAJOR });
 });
 
 test("beat: No key writes the tempo alone and leaves the song's key and the tuner as they were", async ({ page }) => {
@@ -162,7 +162,7 @@ test("beat: No key writes the tempo alone and leaves the song's key and the tune
   expect(s.session.tempo).toBe(88);
   expect(s.session.key.explicit).toBe(false);
   expect(tunerKey(named(s, "Lead vocal"))).toEqual(tunerKey(named(before, "Lead vocal")));
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual(tunerKey(named(before, "Lead vocal · Takes")));
+  expect(tunerKey(named(s, "Recording"))).toEqual(tunerKey(named(before, "Recording")));
 });
 
 test("beat: a second beat replaces the first, and ÷2 and ×2 nudge the proposed tempo", async ({ page }) => {
@@ -293,7 +293,7 @@ test("voice: Tuned Lead takes the key the beat gave the song, read-only, and the
   await expect(page.getByTestId("v3-check-tuned")).toHaveAttribute("aria-checked", "true");
   const s = await snap(page);
   expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: F, scale: MINOR });
+  expect(tunerKey(named(s, "Recording"))).toEqual({ key: F, scale: MINOR });
   await expect(page.getByTestId("v3-check-voice-key")).toHaveText("Tuned to F minor, from your beat.");
 });
 
@@ -336,12 +336,12 @@ test("phone: the code sets the remote up on the Lead vocal with its tuned chain 
   expect(s.loop?.engaged).toBe(true);
   expect(s.loop?.leadTrackId).toBe(lead.id);
   const takes = s.tracks.find((t) => t.id === s.loop?.takesTrackId)!;
-  expect(takes.name).toBe("Lead vocal · Takes");
+  expect(takes.name).toBe("Recording");
   expect(presetIds(takes)).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
   expect(takes.armed).toBe(true);
   // Pairing reuses the Takes lane the song started with: no second one.
   expect(s.tracks.map((t) => t.id)).toEqual(tracksBefore);
-  expect(s.tracks.filter((t) => t.name.endsWith("· Takes"))).toHaveLength(1);
+  expect(s.tracks.filter((t) => t.id === s.loop?.takesTrackId || t.name === "Recording" || t.name.endsWith("· Takes"))).toHaveLength(1);
   await noBooth(page);
   await expect(page.getByTestId("v3-arrangement")).toBeVisible();
 });
@@ -363,7 +363,7 @@ test("the checklist can be dismissed and reopened from the File menu and the Sta
   await page.reload();
   await expect(page.getByTestId("v3-arrangement")).toBeVisible();
   // The song is still made at launch; the checklist stays away.
-  await expect.poll(async () => (await snap(page))?.tracks.map((t) => t.name)).toEqual(["Beat", "Lead vocal", "Lead vocal · Takes", "Ad-libs"]);
+  await expect.poll(async () => (await snap(page))?.tracks.map((t) => t.name)).toEqual(["Recording", "Lead vocal", "Ad-libs", "Beat"]);
   await expect(list(page)).toHaveCount(0);
   await noBooth(page);
   await page.getByTestId("v3-start-trigger").click();
@@ -394,7 +394,7 @@ test("unticking 'Set up a song when Mosh opens' survives a reload: a plain empty
   await page.getByTestId("v3-start-trigger").click();
   await expect(list(page)).toBeVisible();
   await page.getByTestId("v3-check-new-song").first().click();
-  await expect.poll(async () => (await snap(page)).tracks.map((t) => t.name)).toEqual(["Beat", "Lead vocal", "Lead vocal · Takes", "Ad-libs"]);
+  await expect.poll(async () => (await snap(page)).tracks.map((t) => t.name)).toEqual(["Recording", "Lead vocal", "Ad-libs", "Beat"]);
   await noBooth(page);
 });
 
@@ -405,13 +405,13 @@ test("a session that already has tracks is left alone, and File › New Recordin
   await expect(list(page)).toHaveCount(0);   // "set up a song when Mosh opens" is off in workspace specs
   await page.getByTestId("v3-file-trigger").click();
   await page.getByTestId("v3-new-vocal").click();
-  await expect.poll(async () => (await snap(page)).tracks.map((t) => t.name)).toEqual(["Beat", "Lead vocal", "Lead vocal · Takes", "Ad-libs"]);
+  await expect.poll(async () => (await snap(page)).tracks.map((t) => t.name)).toEqual(["Recording", "Lead vocal", "Ad-libs", "Beat"]);
 });
 
 test("Hear myself is one click on the armed track, with the checklist closed, and stays in step with the checklist's switch", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
   const row = (name: string) => page.getByTestId("v3-track").filter({ has: page.getByRole("button", { name: `Select track ${name}`, exact: true }) });
-  const mic = "Lead vocal · Takes";   // the lane that holds the arm and the mic
+  const mic = "Recording";   // the lane that holds the arm and the mic
   const hear = row(mic).getByTestId("v3-track-hear");
   await expect(hear).toHaveAttribute("aria-pressed", "true");
   // Only a track that is taking the mic has the switch.

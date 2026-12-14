@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { bootV3, clipNum, dragClipBy, trimClipRightBy } from "./helpers";
+import { bootV3, clipNum, commandTrace, dragClipBy, trimClipRightBy } from "./helpers";
 
 // V3 parity brief row 11 — zoom on the shared pxPerSec, and pointer move / trim / split through
 // the same gesture table, drag commit and command seam v2 uses. At 120 BPM the default snap
@@ -432,4 +432,97 @@ test("with ripple on, a vertical drag keeps the clip on its own track", async ({
   await page.mouse.up();
   expect(await trackOfClip(page, wave.id)).toBe(from.name);
   expect(await sessionTracks(page)).toEqual(before);
+});
+
+// ── Friends round 2: a lane click seeks; the start marker; dragging it and the playhead ──
+type StartWindow = Window & { __moshStore: { getState: () => {
+  transport: { position: number; playing: boolean; recording: boolean; startMarker?: number };
+  exec: (c: string, a?: Record<string, unknown>) => Promise<unknown>;
+} } };
+type Pg = Parameters<typeof bootV3>[0];
+const tp = (page: Pg) => page.evaluate(() => (window as unknown as StartWindow).__moshStore.getState().transport);
+const run = (page: Pg, command: string, args: Record<string, unknown> = {}) =>
+  page.evaluate(([c, a]) => (window as unknown as StartWindow).__moshStore.getState().exec(c as string, a as Record<string, unknown>), [command, args] as const);
+const transportCalls = async (page: Pg) => (await commandTrace(page)).filter((c) => c.command === "set_transport");
+/** The client x of lane second `sec` at 80 px/s (lane content starts inside its 1 px border). */
+async function laneX(page: Pg, sec: number): Promise<number> {
+  const lane = page.locator('[data-testid="v3-track"]').first().locator(".lane");
+  return (await lane.boundingBox())!.x + 1 + sec * 80;
+}
+async function drag(page: Pg, handle: ReturnType<Pg["getByTestId"]>, toX: number, steps = 12): Promise<void> {
+  const box = (await handle.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(toX, box.y + box.height / 2, { steps });
+  await page.mouse.up();
+}
+
+test("a plain click on an empty lane moves the playhead there, snapped like the ruler", async ({ page }) => {
+  await bootV3(page);
+  const keys = page.locator('[data-testid="v3-track"]').filter({ hasText: "Keys" }).locator(".lane");
+  const box = (await keys.boundingBox())!;
+  await page.mouse.click(await laneX(page, 1) + 7, box.y + box.height / 2);   // 1.09 s snaps to the 1 s beat
+  await expect.poll(async () => (await tp(page)).position).toBe(1);
+  // A click on a clip selects it and does not seek.
+  const before = (await transportCalls(page)).length;
+  await chords(page).click({ position: { x: 60, y: 10 } });
+  expect((await transportCalls(page)).length).toBe(before);
+});
+
+test("the start marker sits on the ruler, distinct from the green playhead; dragging it stopped moves both in one command", async ({ page }) => {
+  await bootV3(page);
+  const marker = page.getByTestId("v3-start-marker");
+  await expect(marker).toBeVisible();
+  // Not the accent green: the marker's flag is the text colour.
+  const flag = await marker.evaluate((el) => getComputedStyle(el, "::after").backgroundColor);
+  const accent = await page.getByTestId("v3-playhead").evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(flag).not.toBe(accent);
+  const before = (await transportCalls(page)).length;
+  await drag(page, page.getByTestId("v3-ruler-marker"), await laneX(page, 3));
+  const calls = (await transportCalls(page)).slice(before);
+  expect(calls.map((c) => c.args)).toEqual([{ position: 3 }]);              // one, on release
+  await expect.poll(async () => (await tp(page)).position).toBe(3);
+  expect((await tp(page)).startMarker).toBe(3);
+  await expect.poll(async () => Number(await marker.getAttribute("data-sec"))).toBe(3);
+});
+
+test("while playing: dragging the marker moves only the return point; dragging the playhead jumps playback, throttled, and keeps the marker", async ({ page }) => {
+  await bootV3(page);
+  await run(page, "set_transport", { position: 1 });
+  await run(page, "set_transport", { action: "play" });
+  await expect.poll(async () => (await tp(page)).playing).toBe(true);
+  // Where the two handles overlap the playhead's is on top; wait for playback to move it.
+  await expect.poll(async () => (await tp(page)).position).toBeGreaterThan(1.3);
+  // The marker: one {marker} on release, playback carries on.
+  let before = (await transportCalls(page)).length;
+  await drag(page, page.getByTestId("v3-start-marker"), await laneX(page, 5));
+  let calls = (await transportCalls(page)).slice(before);
+  expect(calls.map((c) => c.args)).toEqual([{ marker: 5 }]);
+  expect((await tp(page)).playing).toBe(true);
+  await expect.poll(async () => (await tp(page)).startMarker).toBe(5);
+  // The playhead: seeks keep the marker; a 40-step drag sends a handful, never one per move.
+  before = (await transportCalls(page)).length;
+  await drag(page, page.getByTestId("v3-ruler-marker"), await laneX(page, 10), 40);
+  calls = (await transportCalls(page)).slice(before);
+  expect(calls.length).toBeGreaterThanOrEqual(1);
+  expect(calls.length).toBeLessThan(20);
+  for (const c of calls) expect(c.args).toMatchObject({ keepMarker: true });
+  expect(calls.at(-1)!.args).toEqual({ position: 10, keepMarker: true });
+  expect((await tp(page)).startMarker).toBe(5);
+  await run(page, "set_transport", { action: "stop" });
+  await expect.poll(async () => (await tp(page)).position).toBe(5);         // Stop returns to the marker
+});
+
+test("while recording nothing on the ruler drags", async ({ page }) => {
+  await bootV3(page);
+  await run(page, "set_transport", { action: "record" });
+  await expect.poll(async () => (await tp(page)).recording).toBe(true);
+  await expect(page.getByTestId("v3-start-marker")).toHaveAttribute("data-disabled", "1");
+  await expect(page.getByTestId("v3-ruler-marker")).toHaveAttribute("data-disabled", "1");
+  await expect.poll(async () => (await tp(page)).position).toBeGreaterThan(0.5);   // the playhead's handle has left the marker
+  const before = (await transportCalls(page)).length;
+  await drag(page, page.getByTestId("v3-start-marker"), await laneX(page, 6));
+  expect((await transportCalls(page)).slice(before)).toEqual([]);
+  expect((await tp(page)).startMarker).toBe(0);
+  await run(page, "set_transport", { action: "stop" });
 });

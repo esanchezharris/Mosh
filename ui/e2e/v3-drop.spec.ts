@@ -19,7 +19,7 @@ const snap = (page: Page): Promise<Snap> =>
 const named = (s: Snap, name: string) => s.tracks.find((t) => t.name === name);
 const row = (page: Page, name: string) => page.getByTestId("v3-track").filter({ hasText: name });
 const veil = (page: Page) => page.getByTestId("v3-drop-veil");
-const errbar = (page: Page) => page.locator(".v2-errbar");
+const errbar = (page: Page) => page.getByTestId("v3-notice").locator(".v3-notice-text");
 
 type Dropped = { name: string; type?: string };
 /** Fire file-drag events at a viewport point, on the element under it (as a real drag does). */
