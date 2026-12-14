@@ -108,6 +108,7 @@ option(MOSH_BUILD_TESTS "Build the Catch2 + command-surface test target" ON)
 option(MOSH_BUILD_PLUGIN_FIXTURES "Build deterministic in-repo VST3 fixtures for plugin-host smoke tests" OFF)
 option(MOSH_BUILD_RETUNE_CLI "Build MoshRetuneCli, the offline AutoTune renderer for listening tests" OFF)
 option(MOSH_BUILD_OTT_MEASURE "Build MoshOttMeasure, the developer tool that measures an installed Xfer OTT (never in the gate, CI or the package)" OFF)
+option(MOSH_BUILD_PLUGIN_SANDBOX_BENCH "Build MoshPluginSandboxBench, the developer tool that measures out-of-process plug-in hosting (never in the gate, CI or the package)" OFF)
 option(MOSH_BUILD_REIMAGINE_PLUGIN "Build the owner-local Mosh Re-Imagine VST3" ${APPLE})
 # Linux audio backend: ALSA is JUCE's Linux default and is always on. JACK is opt-in
 # (needs libjack-dev); it is additive — the ALSA path is unchanged when this is OFF.
@@ -291,6 +292,7 @@ if (MOSH_BUILD_APP)
         src/app/selftest/MoshOttSelfTest.cpp
         src/app/selftest/RecordingTargetSelfTest.cpp
         src/app/selftest/PluginPanelsSelfTest.cpp
+        src/app/selftest/PluginSandboxSelfTest.cpp
         src/multiplayer/AudioRefValidation.cpp
         src/webview/WebBridge.cpp
         # AL-012 — UI resource-provider path-traversal guard (see WebBridge.cpp's
@@ -361,6 +363,10 @@ if (MOSH_BUILD_APP)
         # Stage 3 — VST3 hosting (04 PART 1)
         src/plugins/hosting/PluginHost.cpp
         src/plugins/hosting/Vst3ScanWorker.cpp
+        # Out-of-process hosting, slice S1 (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md)
+        src/plugins/hosting/sandbox/Sandbox.cpp
+        src/plugins/hosting/sandbox/SandboxHelper.cpp
+        src/plugins/hosting/sandbox/SandboxProtocol.cpp
         # Moshi reactivity — master-output spectral tap (pure measure)
         src/plugins/spectral/MasterSpectralTapPlugin.cpp
         # CAP-AUT-006 — the per-track mute gate (hidden mixer element, one automatable param)
@@ -804,6 +810,10 @@ endif()
 
 if (MOSH_BUILD_OTT_MEASURE)
     add_subdirectory(tools/ott-measure)
+endif()
+
+if (MOSH_BUILD_PLUGIN_SANDBOX_BENCH)
+    add_subdirectory(tools/plugin-sandbox-bench)
 endif()
 
 if (MOSH_BUILD_PLUGIN_FIXTURES)

@@ -362,6 +362,7 @@ MoshOps::MoshOps (MoshEngine& engineToUse)
     initTxnLedger();                          // FS-B2a — surface a crash-orphaned agent transaction
     initAgentRequests();
     pluginHost.initialise();                 // formats + curated VST3 scan
+    mosh::sandbox::setStateListener ([this] (juce::AudioPluginInstance& inst) { onSandboxStateChanged (inst); });
     previewFormats.registerBasicFormats();   // audition (file preview) reader formats
     // Live-note audition: we ARE the wasted-message listener, registered for our whole
     // lifetime and read around each individual injection (see MoshOps.Live.cpp).
@@ -437,6 +438,7 @@ MoshOps::MoshOps (MoshEngine& engineToUse)
 
 MoshOps::~MoshOps()
 {
+    mosh::sandbox::setStateListener ({});
     eventSink = {};
     destroyOutputRouteWatcher();   // HAL listeners + the device-manager listener, before anything else goes
     cancelDirectRenders ("Application closing; inference may continue.");
@@ -1074,6 +1076,9 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "set_track_automation_mode") return cmdSetTrackAutomationMode (args);
     if (name == "write_automation_curve")    return cmdWriteAutomationCurve (args);
     if (name == "open_plugin_editor")return cmdOpenPluginEditor (args);
+    if (name == "restart_plugin")    return cmdRestartPlugin (args);
+    if (name == "restart_master_plugin") return cmdRestartMasterPlugin (args);
+    if (name == "set_plugin_hosting") return cmdSetPluginHosting (args);
     if (name == "add_midi_clip")     return cmdAddMidiClip (args);
     if (name == "add_drum_pattern")  return cmdAddDrumPattern (args);
     if (name == "transcribe_clip")   return cmdTranscribeClip (args);
@@ -3911,6 +3916,7 @@ juce::var MoshOps::snapshot()
     // reading this never runs python, so a fresh Mac can't be shown the developer-tools
     // dialog by a snapshot. The UI hides generative surfaces until state is "on".
     root->setProperty ("aiTools", probeAiTools().toVar());
+    root->setProperty ("pluginHosting", pluginHostingToVar());   // sandbox design §7, additive
 
     // Aux buses (Wave 8) — one entry per AuxReturn-carrying track.
     Array<var> buses;

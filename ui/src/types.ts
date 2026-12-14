@@ -481,6 +481,9 @@ export type Plugin = {
   // resolved plugin_by_name binding's identity (docs/superpowers/plans/
   // 2026-08-14-moshi-skill-foundry-slice-a-contract-registry.md, Task 2).
   catalogId?: string;
+  /** Out-of-process hosting (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md). Present only on a
+   *  plug-in running in its own helper process; absent = hosted inside Mosh. */
+  sandbox?: PluginSandbox;
 };
 
 /** One Mosh AutoTune's live pitch reading: the 30 Hz "tuner" event, never the snapshot.
@@ -1230,6 +1233,8 @@ export type Snapshot = {
   /** Optional AI tools present on this Mac (src/generative/AiTools.h), machine state.
    *  Absent on a backend that predates the gate: treat everything as available. */
   aiTools?: AiToolsSnapshot;
+  /** Machine setting: whether newly loaded third-party effects run in their own process. */
+  pluginHosting?: { mode: "inProcess" | "sandboxEffects"; available: boolean; appliesTo?: string };
   training?: TrainingState;
   /** MOSHI-LOOP — the recording loop, additive. Absent on a backend that predates it. */
   loop?: LoopState;
@@ -1289,3 +1294,13 @@ export type CommandLog = {
   currentTxn?: string;
   restorableTxns?: string[];
 };
+
+/** A sandboxed plug-in's helper (sandbox design §7). `stopped` = it crashed or hung three
+ *  times in a minute and now passes audio through dry until restart_plugin. */
+export interface PluginSandbox {
+  mode: "helper";
+  state: "running" | "late" | "restarting" | "stopped";
+  restarts: number;
+  dryBlocks: number;
+  pid?: number;
+}
