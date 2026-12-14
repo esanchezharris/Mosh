@@ -4,7 +4,8 @@
 // MoshTests can unit it (tests/test_key_estimate.cpp). It shares the FFT in BpmEstimate.h.
 //
 // What it does, in order:
-//   1. low-passes and decimates to about 11 kHz, and reads at most the first 45 s;
+//   1. low-passes and decimates to about 11 kHz the parts of the beat mosh::bpm::plan names
+//      (all of it up to 120 s, else 8 evenly spaced 15 s windows), each on its own;
 //   2. takes a Hann STFT (4096 points, ~0.37 s, a quarter-frame hop) and keeps, per frame,
 //      the spectral peaks up to 2000 Hz that stand well above the median of the spectrum
 //      around them, have a valley on both sides, and are there in a neighbouring frame too;
@@ -13,12 +14,25 @@
 //      stops here with no key;
 //   4. finds how far the beat sits from A = 440 Hz (kept internal), discounts peaks that
 //      a lower peak (down to 27 Hz: an 808's root) explains as its overtone, folds the rest
-//      to twelve pitch classes, and correlates that profile with the 24 rotations of one
-//      major and one minor profile.
+//      to twelve pitch classes, and scores that profile against each of the 24 keys (below).
+//      The windows' frames are pooled: the gate counts them all and the profile sums them,
+//      so a drumless opening does not hide a later key.
+//
+// How a key is scored: the correlation with that key's probe-tone profile, plus
+// kScaleWeight times the correlation with its scale (its seven notes, all alike), over
+// 1 + kScaleWeight so the score stays within -1..1. The profile alone leans on the tonic and
+// the fifth, so a melody that dwells on its fifth reads as the key a fifth up, whose scale
+// differs by one note the beat plays (a minor beat's flat sixth, a major beat's fourth). The
+// scale term counts every note inside the scale alike, so the note the beat plays decides
+// the scale and the profile picks the tonic within it. Relative keys share a scale, so the
+// profile alone chooses between them, as before. Measured on the owner's 300 labelled loops
+// and beats (2026-12-14; filename keys, A/B halves by manifest order): exact or relative went
+// from 61 to 73 of 150 on half A (where the weight was chosen) and 73 to 82 on half B, with
+// "sure" answers right 70 % of the time instead of 60 %.
 //
 // Why the gate is not the correlation: the best of 24 correlations over twelve random
 // bins is typically 0.5 to 0.7, so "r below some floor" cannot tell noise from music.
-// The correlation and its margin are only for the caller's "how sure" wording.
+// The correlation and the margin are only for the caller's "how sure" wording.
 //
 // Key profiles: the probe-tone ratings of Krumhansl & Kessler, "Tracing the dynamic
 // changes in perceived tonal organization in a spatial representation of musical keys",
@@ -29,7 +43,12 @@
 // Known limits:
 //   - Relative major/minor are confused (A minor for C major and back). Harmless to
 //     AutoTune: the note set is the same.
-//   - Modal beats (phrygian, dorian) land on the nearest major or minor, one note off.
+//   - Modal beats report the major or minor key with the same seven notes, not their own
+//     tonic: a G dorian loop (G minor with E natural) reads as F major or D minor. Its notes
+//     are right for AutoTune; its name differs from a producer's "G minor".
+//   - A loop that hardly plays its own tonic (a fragment meant to sit over a bass that is
+//     not in the file) can only be named from the notes it has: often the key a fifth away,
+//     which shares six of its seven notes.
 //   - A tuned 808 (or any single sustained note with overtones, a long distorted kick
 //     included) on its own reports its own note as the tonic.
 //   - A loud kick that rings at one pitch is heard as that note: it cannot move the tuning
@@ -46,8 +65,13 @@
 //     out of tune with itself to pass the gate.
 //   - A beat halfway between two tunings (about 50 cents off A = 440) reports one of the
 //     two neighbouring keys.
-//   - Only the first 45 s is heard; a key change is not followed.
-//   - Accuracy on real beats is unproven: the tests are synthesised progressions.
+//   - The windows are pooled into one profile: a key change is not followed, and a song
+//     that moves between two keys reports a blend (often one of them, sometimes a
+//     neighbour of both).
+//   - On the owner's labelled corpus (300 files, mostly loops of 2 to 30 s, filename keys)
+//     155 get the labelled key or its relative, 50 give no key (vocals that glide,
+//     one-shots, drum stems) and the rest are a fifth off or wrong. The unit tests are synthesised; whether
+//     the key is right on a real beat by ear is the owner's START-key row.
 
 #include "audio/BpmEstimate.h"
 
@@ -65,15 +89,14 @@ struct Estimate
 {
     int tonic = -1;          // 0 = C .. 11 = B; -1 when no key was heard
     bool minor = false;
-    double confidence = 0.0; // correlation with the chosen key profile, 0..1
-    double margin = 0.0;     // that correlation minus the best key that is not its relative
+    double confidence = 0.0; // correlation with the chosen key's profile, 0..1
+    double margin = 0.0;     // its key score (profile and scale) minus the best key that is not its relative
 };
 
 // Pi, spelt out: <cmath> has the usual macro only as an extension (not under MSVC or a
 // strict ISO mode).
 constexpr double kPi = 3.14159265358979323846;
 
-constexpr double kMaxSeconds = 45.0;
 constexpr double kTargetRate = 11025.0;
 constexpr int kFftSize = 4096;
 constexpr int kHop = 1024;
@@ -131,6 +154,13 @@ constexpr double kSilentRms = 1.0e-4;
 // Krumhansl & Kessler (1982) probe-tone ratings, tonic first.
 constexpr std::array<double, 12> kMajorProfile { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 };
 constexpr std::array<double, 12> kMinorProfile { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
+
+// The major scale from its tonic, every note alike (a minor key's scale is its relative
+// major's). How much its correlation counts against the profile's: chosen on half A of the
+// owner's labelled corpus from 1, 1.5, 2, 2.5, 3, 4 and 6 (3 scored best; 2 to 6 all
+// beat the profile alone on both halves).
+constexpr std::array<double, 12> kMajorScale { 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1 };
+constexpr double kScaleWeight = 3.0;
 
 namespace detail
 {
@@ -192,18 +222,45 @@ inline std::vector<double> decimate (const float* mono, int numSamples, int fact
     return y;
 }
 
-inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
+} // namespace detail
+
+/** A part of the signal to read (see mosh::bpm::plan). */
+struct Segment
+{
+    const float* samples = nullptr;
+    int numSamples = 0;
+};
+
+namespace detail
+{
+inline Analysis analyseSegments (const std::vector<Segment>& segments, double sampleRate)
 {
     Analysis out;
-    if (mono == nullptr || numSamples <= 0 || ! (sampleRate >= 4000.0) || ! std::isfinite (sampleRate)) return out;
+    if (! (sampleRate >= 4000.0) || ! std::isfinite (sampleRate)) return out;
 
-    numSamples = (int) std::min ((double) numSamples, kMaxSeconds * sampleRate);
+    // Each segment is decimated on its own; frames never straddle two segments, and a
+    // peak is "stable" only against a neighbouring frame of the same segment.
     const int factor = std::max (1, (int) std::lround (sampleRate / kTargetRate));
-    const auto x = decimate (mono, numSamples, factor);
     const double rate = sampleRate / (double) factor;
-    const int n = (int) x.size();
-    if (n < kFftSize) return out;
-    const int frames = 1 + (n - kFftSize) / kHop;
+    std::vector<double> x;
+    std::vector<size_t> frameStart;
+    std::vector<int> frameSeg;
+    for (size_t si = 0; si < segments.size(); ++si)
+    {
+        const auto& seg = segments[si];
+        if (seg.samples == nullptr || seg.numSamples <= 0) continue;
+        const auto part = decimate (seg.samples, seg.numSamples, factor);
+        if ((int) part.size() < kFftSize) continue;
+        const size_t base = x.size();
+        x.insert (x.end(), part.begin(), part.end());
+        for (size_t at = 0; at + (size_t) kFftSize <= part.size(); at += (size_t) kHop)
+        {
+            frameStart.push_back (base + at);
+            frameSeg.push_back ((int) si);
+        }
+    }
+    const int frames = (int) frameStart.size();
+    if (frames == 0) return out;
 
     const double binHz = rate / (double) kFftSize;
     const int valley = 6;
@@ -237,7 +294,7 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
 
     for (int f = 0; f < frames; ++f)
     {
-        const double* s = x.data() + (size_t) f * (size_t) kHop;
+        const double* s = x.data() + frameStart[(size_t) f];
         double energy = 0.0;
         for (int i = 0; i < kFftSize; ++i)
         {
@@ -284,9 +341,9 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
     }
 
     // Stable: the same partial is in the previous or the next frame too.
-    auto hasNear = [&] (int f, double pitch)
+    auto hasNear = [&] (int f, int segment, double pitch)
     {
-        if (f < 0 || f >= frames) return false;
+        if (f < 0 || f >= frames || frameSeg[(size_t) f] != segment) return false;
         for (const auto& p : peaks[(size_t) f])
             if (std::abs (p.pitch - pitch) <= kStableSemitones) return true;
         return false;
@@ -304,7 +361,7 @@ inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
         double frameRe = 0.0, frameIm = 0.0, frameWeight = 0.0;
         for (auto& p : peaks[(size_t) f])
         {
-            p.stable = hasNear (f - 1, p.pitch) || hasNear (f + 1, p.pitch);
+            p.stable = hasNear (f - 1, frameSeg[(size_t) f], p.pitch) || hasNear (f + 1, frameSeg[(size_t) f], p.pitch);
             if (! p.stable || p.sub) continue;
             const double turn = 2.0 * kPi * (p.pitch - std::round (p.pitch));
             const double w = std::sqrt (p.mag);
@@ -406,14 +463,25 @@ inline double correlate (const std::array<double, 12>& chroma, const std::array<
     return dc > 1.0e-18 && dp > 0.0 ? num / std::sqrt (dc * dp) : 0.0;
 }
 
-/** The key of a pitch-class profile; no key when the profile is empty or flat. */
+/** Key k (0..11 major from C, 12..23 minor from C): the profile's correlation and the
+    scale's, weighted (see kScaleWeight), within -1..1. */
+inline double keyScore (const std::array<double, 12>& chroma, int k)
+{
+    const int tonic = k % 12;
+    const int scaleTonic = k < 12 ? tonic : (tonic + 3) % 12; // a minor key's relative major
+    const double profile = correlate (chroma, k < 12 ? kMajorProfile : kMinorProfile, tonic);
+    return (profile + kScaleWeight * correlate (chroma, kMajorScale, scaleTonic)) / (1.0 + kScaleWeight);
+}
+
+/** The key of a pitch-class profile; no key when the profile is empty or flat. Confidence
+    is the chosen key's profile correlation; the margin is on the weighted scores. */
 inline Estimate keyOfChroma (const std::array<double, 12>& chroma)
 {
     double scores[24];
     int best = -1;
     for (int k = 0; k < 24; ++k)
     {
-        scores[k] = correlate (chroma, k < 12 ? kMajorProfile : kMinorProfile, k % 12);
+        scores[k] = keyScore (chroma, k);
         if (best < 0 || scores[k] > scores[best]) best = k;
     }
     if (! (scores[best] > 0.0)) return {};
@@ -425,17 +493,43 @@ inline Estimate keyOfChroma (const std::array<double, 12>& chroma)
     Estimate e;
     e.tonic = best % 12;
     e.minor = best >= 12;
-    e.confidence = std::clamp (scores[best], 0.0, 1.0);
+    e.confidence = std::clamp (correlate (chroma, e.minor ? kMinorProfile : kMajorProfile, e.tonic), 0.0, 1.0);
     e.margin = scores[best] - other;
     return e;
 }
 } // namespace detail
 
-/** Key of a mono signal, or tonic -1 when it carries no pitch to name one from. */
-inline Estimate estimate (const float* mono, int numSamples, double sampleRate)
+/** Key of parts of one signal, their frames pooled; tonic -1 when they carry no pitch. */
+inline Estimate estimateSegments (const std::vector<Segment>& segments, double sampleRate)
 {
-    const auto a = detail::analyse (mono, numSamples, sampleRate);
+    const auto a = detail::analyseSegments (segments, sampleRate);
     if (! a.tonal) return {};
     return detail::keyOfChroma (a.chroma);
 }
+
+/** The parts of a mono signal of this length that are read: mosh::bpm::plan's windows. */
+inline std::vector<Segment> planSegments (const float* mono, int numSamples, double sampleRate)
+{
+    std::vector<Segment> segments;
+    if (mono == nullptr || numSamples <= 0 || ! (sampleRate > 0.0) || ! std::isfinite (sampleRate)) return segments;
+    for (const auto& s : bpm::plan (numSamples, sampleRate))
+        segments.push_back ({ mono + s.start, (int) s.length });
+    return segments;
+}
+
+/** Key of a mono signal, or tonic -1 when it carries no pitch to name one from. Reads the
+    parts mosh::bpm::plan names: all of it up to 120 s, else evenly spaced windows. */
+inline Estimate estimate (const float* mono, int numSamples, double sampleRate)
+{
+    return estimateSegments (planSegments (mono, numSamples, sampleRate), sampleRate);
+}
+
+namespace detail
+{
+/** The analysis of a mono signal over the parts mosh::bpm::plan names (for tests). */
+inline Analysis analyse (const float* mono, int numSamples, double sampleRate)
+{
+    return analyseSegments (planSegments (mono, numSamples, sampleRate), sampleRate);
+}
+} // namespace detail
 } // namespace mosh::key

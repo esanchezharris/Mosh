@@ -144,6 +144,12 @@ describe("URL knobs (module re-imported per location)", () => {
     mod = await withSearch("?mockFault=bpm-fail,key-fail");
     clipId = await beatIn(mod);
     expect((await runIn(mod, "detect_clip_analysis", { clipId })).data).toEqual({ clipId, bpm: 0, bpmConfidence: 0, key: null });
+
+    mod = await withSearch("?mockFault=key-unsure");
+    clipId = await beatIn(mod);
+    expect((await runIn(mod, "detect_clip_analysis", { clipId })).data).toEqual({
+      clipId, bpm: 88, bpmConfidence: 0.8, key: { tonic: "F", mode: "minor", confidence: 0.4, margin: 0.01 },
+    });
   });
 
   it("?mockFault=analysis-slow answers detect_clip_analysis late, but refuses at once", async () => {

@@ -26,13 +26,12 @@ export interface DetectedKey extends BeatKey {
 }
 
 /** At or above both, the card tells ("F minor") instead of asking ("sounds like F minor?").
- *  Guesses until the owner's START-key row runs real beats through the estimator. */
+ *  Guesses until the owner's START-key row runs real beats through the estimator. However
+ *  weak, a heard key fills the form with its own scale (2026-12-14: the owner's pop-up opened
+ *  on "No key" with the Key menu locked, so Accept wrote no key); "Hear the scale" is the
+ *  check by ear. */
 export const KEY_SURE = 0.6;
 export const KEY_SURE_MARGIN = 0.05;
-/** Below this margin the heard key is close to a coin toss between keys: the line still
- *  names the guess, but the form starts on "No key", so the primary button writes no key
- *  to AutoTune unless somebody picks one. A guess, like the two above. */
-export const KEY_PREFILL_MARGIN = 0.02;
 
 export interface BeatAnalysis {
   /** False when the command was refused or the bridge failed: nothing was heard at all. */
@@ -123,11 +122,6 @@ export interface KeyProposal extends BeatKey {
    *  "detected"). Absent on a key the file name confirmed. */
   margin?: number;
 }
-
-/** A guess too weak to fill the form with: heard (not confirmed by the file name) with a
- *  margin under KEY_PREFILL_MARGIN. */
-export const keyTooUnsureToFill = (key: KeyProposal): boolean =>
-  key.source === "detected" && typeof key.margin === "number" && key.margin < KEY_PREFILL_MARGIN;
 
 /** The key the card proposes, or null for "no key heard". A key in the file name wins only
  *  when detection agrees with it or heard its relative (the estimator's one common

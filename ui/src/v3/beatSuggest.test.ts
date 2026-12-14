@@ -2,8 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { __resetMockForTests, mockExecute, mockSnapshot } from "../bridge.mock";
 import type { CommandResult, Snapshot, Track } from "../types";
 import {
-  BEAT_BATCH_NAME, KEY_PREFILL_MARGIN, KEY_SURE, KEY_SURE_MARGIN, MIN_BEAT_SECONDS, MIN_BEAT_SECONDS_ON_BEAT_TRACK,
-  beatFloorSeconds, keyTooUnsureToFill, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
+  BEAT_BATCH_NAME, KEY_SURE, KEY_SURE_MARGIN, MIN_BEAT_SECONDS, MIN_BEAT_SECONDS_ON_BEAT_TRACK,
+  beatFloorSeconds, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
   keyFromName, keyLabelOf, keyOfChoice, proposeBeat, proposeKey, relativeKey, sessionVoiceKey, suggestionLine,
   tunedTrackHolding, tunerLanes,
   type AcceptIO, type BeatKey, type BeatProposal, type DetectedKey,
@@ -155,7 +155,8 @@ describe("the words", () => {
     expect(formatKey({ tonic: "F", mode: "minor" })).toBe("F minor");
     expect(formatKey({ tonic: "G#", mode: "major" })).toBe("G#/Ab major");
     expect(acceptLabel(140, { tonic: "F", mode: "minor" })).toBe("Use 140 BPM, F minor");
-    expect(acceptLabel(87.96, { tonic: "C#", mode: "major" })).toBe("Use 88 BPM, C#/Db major");
+    expect(acceptLabel(87.996, { tonic: "C#", mode: "major" })).toBe("Use 88 BPM, C#/Db major");
+    expect(acceptLabel(139.87, null)).toBe("Use 139.87 BPM");
     expect(acceptLabel(92.5, null)).toBe("Use 92.5 BPM");
   });
 
@@ -206,22 +207,10 @@ describe("the words", () => {
   });
 });
 
-describe("a key too unsure to fill the form with", () => {
-  it("a heard key carries its margin; under KEY_PREFILL_MARGIN it is too unsure, at the line it is not", () => {
-    const weak = proposeKey(heard("D", "major", 0.4, KEY_PREFILL_MARGIN - 0.001), "beat.wav")!;
-    expect(weak).toMatchObject({ source: "detected", sure: false, margin: KEY_PREFILL_MARGIN - 0.001 });
-    expect(keyTooUnsureToFill(weak)).toBe(true);
-    expect(keyTooUnsureToFill(proposeKey(heard("D", "major", 0.4, KEY_PREFILL_MARGIN), "beat.wav")!)).toBe(false);
-    // unsure (under KEY_SURE_MARGIN) but not that unsure: still filled in
-    expect(keyTooUnsureToFill(proposeKey(heard("D", "major", 0.9, 0.03), "beat.wav")!)).toBe(false);
-  });
-
-  it("a key the file name confirmed is never too unsure, however weak the hearing was", () => {
-    const named = proposeKey(heard("F", "minor", 0.2, 0), "drill Fmin.wav")!;
-    expect(named.source).toBe("name");
-    expect(keyTooUnsureToFill(named)).toBe(false);
-    // a proposal remembered from before the margin was kept (no margin on it)
-    expect(keyTooUnsureToFill({ tonic: "F", mode: "minor", source: "detected", sure: false })).toBe(false);
+describe("a weak key", () => {
+  it("a heard key carries its margin and asks (sure:false) when the margin is small", () => {
+    const weak = proposeKey(heard("D", "major", 0.4, 0.001), "beat.wav")!;
+    expect(weak).toMatchObject({ tonic: "D", mode: "major", source: "detected", sure: false, margin: 0.001 });
   });
 });
 
@@ -499,7 +488,7 @@ describe("acceptSuggestion", () => {
     const s = await song();
     await acceptSuggestion(s.io, { bpm: 88, key: F_MINOR, ids: s.ids });
     s.calls.length = 0;
-    const again = await acceptSuggestion(s.io, { bpm: 88.04, key: F_MINOR, ids: s.ids });   // rounds to the session's 88
+    const again = await acceptSuggestion(s.io, { bpm: 88.004, key: F_MINOR, ids: s.ids });   // rounds to the session's 88
     expect(again).toEqual({ ok: true, error: null, tempoSet: false, tuned: [], skipped: [], keySet: true });
     expect(s.calls).toEqual([{ command: "set_key", args: { tonic: "F", mode: "minor" } }]);
     // …and no key chosen at the same tempo runs nothing at all
@@ -608,8 +597,8 @@ describe("acceptSuggestion", () => {
 
   it("the tempo is clamped and rounded as the card shows it", async () => {
     const s = await song();
-    await acceptSuggestion(s.io, { bpm: 87.96, key: null, ids: s.ids });
-    expect(s.calls.find((c) => c.command === "set_tempo")!.args).toEqual({ bpm: 88 });
+    await acceptSuggestion(s.io, { bpm: 139.874, key: null, ids: s.ids });
+    expect(s.calls.find((c) => c.command === "set_tempo")!.args).toEqual({ bpm: 139.87 });
     s.calls.length = 0;
     await acceptSuggestion(s.io, { bpm: 300, key: null, ids: s.ids });
     expect(s.calls.find((c) => c.command === "set_tempo")!.args).toEqual({ bpm: 240 });

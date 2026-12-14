@@ -1,4 +1,4 @@
-import { useEffect, useRef, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useStore } from "../store";
 import { useEscapeToClose } from "../hooks/useEscapeToClose";
 import type { Snapshot } from "../types";
@@ -9,6 +9,7 @@ import {
 } from "./beatSuggestStore";
 import { resolveIds } from "./startFlow";
 import { useStartMemory } from "./startMemory";
+import { hearScale, sameScaleKey, scaleTransportStopped, stopScale, storeScaleIO, useScalePreview } from "./scalePreview";
 
 // The first-beat pop-up (owner, 2026-12-01: "give a pop up window that asks if we want to
 // accept the suggestions"). It appears once, for the song's first beat (beatSuggestStore.ts
@@ -30,8 +31,32 @@ export function BeatSuggestModal({ snapshot }: { snapshot: Snapshot }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const open = prompt !== null;
   const token = prompt?.token;
+  const hearing = useScalePreview((s) => (s.hearing?.owner === "popup" ? s.hearing : null));
+  const [hearNote, setHearNote] = useState<string | null>(null);
+  const formKey = prompt && prompt.phase === "ready" ? readBeatForm(prompt.form, snapshot.session.tempo ?? 120) : null;
+  const clipStart = prompt ? snapshot.tracks.flatMap((t) => t.clips).find((c) => c.id === prompt.clipId)?.start ?? 0 : 0;
 
   useEffect(() => mountBeatSuggestHost(), []);
+  // "Hear the scale" ends with the pop-up: Keep, ×, Esc, the scrim and Accept all close it.
+  useEffect(() => {
+    if (open) return;
+    setHearNote(null);
+    void stopScale(storeScaleIO, "popup");
+  }, [open]);
+  useEffect(() => () => { void stopScale(storeScaleIO, "popup"); }, []);
+  // The transport stopped some other way: the engine already ended the scale.
+  // The live transport: the snapshot's only changes on a refresh, so a TopBar or Space stop
+  // would never reach it.
+  const playing = useStore((s) => s.transport.playing);
+  useEffect(() => { if (!playing && hearing) scaleTransportStopped(); }, [playing]);   // eslint-disable-line react-hooks/exhaustive-deps
+  // A key or scale change while hearing plays the new scale; No key stops it.
+  const keySig = formKey?.key ? `${formKey.key.tonic}/${formKey.key.mode}` : "";
+  useEffect(() => {
+    if (!hearing || !prompt || !formKey) return;
+    if (!formKey.key) { void stopScale(storeScaleIO, "popup"); return; }
+    if (sameScaleKey(hearing.key, formKey.key)) return;
+    void hearScale(storeScaleIO, "popup", { key: formKey.key, clipId: prompt.clipId, clipStart, bpm: formKey.bpm }).then(setHearNote);
+  }, [keySig]);   // eslint-disable-line react-hooks/exhaustive-deps
   useEscapeToClose(open, keepBeatSuggest);
   // Another project, or the import was undone: the suggestion is about a beat that is gone.
   // Judged against the store's own snapshot, which is never behind the one passed down.
@@ -67,6 +92,11 @@ export function BeatSuggestModal({ snapshot }: { snapshot: Snapshot }) {
     }
   };
 
+  const toggleHear = () => {
+    if (hearing) { void stopScale(storeScaleIO, "popup"); return; }
+    if (!formKey?.key) return;
+    void hearScale(storeScaleIO, "popup", { key: formKey.key, clipId: prompt.clipId, clipStart, bpm: formKey.bpm }).then(setHearNote);
+  };
   const listening = prompt.phase === "listening";
   const sessionTempo = snapshot.session.tempo ?? 120;
   const chosenKey = listening ? null : readBeatForm(prompt.form, sessionTempo).key;
@@ -87,7 +117,9 @@ export function BeatSuggestModal({ snapshot }: { snapshot: Snapshot }) {
           <BeatSuggestForm ids={SUGGEST_BEAT_IDS} value={prompt.form} onChange={editBeatSuggest}
             fallbackTempo={sessionTempo} disabled={listening || prompt.busy || recording}
             line={listening || !prompt.proposal ? "Listening to your beat…" : <BeatSuggestLine proposal={prompt.proposal} />}
+            proposal={prompt.proposal} onHearScale={toggleHear} hearing={!!hearing}
             onAccept={() => void acceptBeatSuggest()} onKeep={keepBeatSuggest}>
+            {hearing && hearNote && <p className="set-hint" data-testid="v3-beat-suggest-hear-note">{hearNote}</p>}
             {prompt.error && (
               <p className="start-warn" role="alert" data-testid="v3-beat-suggest-error">{prompt.error}</p>
             )}

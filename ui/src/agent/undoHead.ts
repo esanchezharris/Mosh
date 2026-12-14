@@ -26,7 +26,7 @@ export const KEEPS_UNDO_HEAD: ReadonlySet<string> = new Set([
   "mp_serialize_track", "mp_serialize_project", "mp_sync_locks",
   // Transport and audition: sound and position — except that a set_transport issued WHILE
   // RECORDING lands the take first (see LANDS_TAKE_WHILE_RECORDING).
-  "set_transport", "audition_file", "stop_audition", "audition_note", "all_notes_off",
+  "set_transport", "audition_file", "stop_audition", "audition_note", "all_notes_off", "preview_scale",
   // Device / engine preferences (TransactionSafe.h: NonUndoable).
   "set_metronome", "set_key", "set_count_in", "set_project_settings", "set_record_options",
   "set_input_monitor", "arm_track", "set_audio_device", "retry_audio_device",

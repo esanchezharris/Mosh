@@ -1187,15 +1187,23 @@ juce::var MoshOps::cmdRelinkClip (const juce::var& args)
 // over the map-tempo default. A pure tone / silence scores ~0 and falls back.
 static constexpr double kBpmDetectConfidence = 0.10;
 
-// Offline loop-BPM estimate from an audio file: the first 30 s, mixed to mono, through
-// mosh::bpm::estimate (src/audio/BpmEstimate.h — log spectral flux, a 1/2/4-beat comb and
-// a 120 BPM prior). Pure + deterministic (no service) so it runs inside --selftest.
-// Returns {bpm, confidence}; confidence is the normalized autocorrelation at the winning
-// beat lag (0 == flat/no beat, up toward 1 == a strong periodic pulse). The decode is
-// shared with detect_clip_analysis (src/audio/ClipAnalysis.h).
+// Offline loop-BPM estimate from an audio file: the whole file up to 120 s, else 8 evenly
+// spaced 15 s windows, mixed to mono, through mosh::bpm::estimateSegments
+// (src/audio/BpmEstimate.h — log spectral flux, a 1/2/4-beat comb and a 120 BPM prior for
+// the metrical level, then a long-span grid fit and a whole-number snap). Pure +
+// deterministic (no service) so it runs inside --selftest. Returns {bpm, confidence};
+// confidence is the normalized autocorrelation at the winning beat lag (0 == flat/no beat,
+// up toward 1 == a strong periodic pulse), halved when the beat is not one steady tempo.
+// The read and the estimate are detect_clip_analysis's own (src/audio/ClipAnalysis.h), so
+// detect_clip_bpm, set_clip_warp detect:true and detect_clip_analysis agree. This runs on
+// the message thread. Decode + tempo, best of five with the [.timing] tag on an M1 Max,
+// 2026-12-14: 0.20 s for the 250 s Life2.wav (decode 11 ms), 0.33 s for a 115 s MP3 (read
+// whole, decode 148 ms) and 0.40 s for a 265 s MP3 (8 seeked windows, decode 215 ms). Under
+// a second, but a visible hitch on a long MP3; the UI's own beat read goes through
+// detect_clip_analysis, which runs on a worker.
 static std::pair<double, double> detectBpmFromFile (const juce::File& file)
 {
-    const auto est = mosh::clipanalysis::tempoOf (mosh::clipanalysis::decodeMono (file, mosh::clipanalysis::kTempoSeconds));
+    const auto est = mosh::clipanalysis::tempoOf (mosh::clipanalysis::decodeWindows (file));
     return { est.bpm, est.confidence };
 }
 
@@ -1338,9 +1346,9 @@ juce::var MoshOps::cmdDetectClipAnalysis (const juce::var& args)
     //
     // Two halves. This one resolves the clip to its file and needs the Edit, so it runs
     // here on the message thread behind execute()'s chokepoints (locks, the transaction
-    // pre-dispatch). The other, clipAnalysisResult, decodes and listens: about 0.17 s for
-    // a WAV and 0.23 s for an MP3 on an M1 Max, measured 2026-12-02, too long to hold the
-    // message thread. The WebView bridge therefore asks for this half alone
+    // pre-dispatch). The other, clipAnalysisResult, decodes and listens: about 0.36 s for
+    // a 250 s WAV (8 windows of 15 s; tempo 0.19 s, key 0.16 s) on an M1 Max, measured
+    // 2026-12-14 with the [.timing] tag on Life2.wav, too long to hold the message thread. The WebView bridge therefore asks for this half alone
     // (args.__resolveOnly, added by the hop in src/webview/ClipAnalysisHop.h) and runs the other
     // on a worker.
     // Every other caller (selftest, remote, conformance) gets both halves inline.

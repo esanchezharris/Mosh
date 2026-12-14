@@ -29,7 +29,13 @@ let viaStoreExec: string[];
 const commands = () => calls.map((c) => c.command);
 const mutations = () => commands().filter((c) => c !== "detect_clip_analysis");
 
-const sync = async () => { useStore.setState({ snapshot: await mockSnapshot<Snapshot>() }); };
+// As the store's refresh: the snapshot, and the live transport seeded from it (all but
+// `recording`, which the tests set by hand: the mock cannot record).
+const sync = async () => {
+  const snapshot = await mockSnapshot<Snapshot>();
+  const recording = useStore.getState().transport.recording;
+  useStore.setState({ snapshot, ...(snapshot.transport ? { transport: { ...snapshot.transport, recording } } : {}) });
+};
 const snap = () => useStore.getState().snapshot!;
 const named = (name: string) => snap().tracks.find((t) => t.name === name)!;
 const prompt = () => useBeatSuggest.getState().prompt;
@@ -202,7 +208,7 @@ describe("notifyAudioImported: which import raises the suggestion", () => {
     expect(prompt()).toMatchObject({ phase: "ready", clipId: beat.clipId, form: { bpmText: "88" } });
   });
 
-  it("a key heard with a margin under 0.02: the line names the guess, the form starts on No key, and Use writes no key", async () => {
+  it("a key heard with a tiny margin: the line asks, the form still fills its scale, and Use writes that key (the owner's case)", async () => {
     mountBeatSuggestHost();
     __setBeatListenForTests(async (command, args) => {
       calls.push({ command, args: args ?? {} });
@@ -210,12 +216,16 @@ describe("notifyAudioImported: which import raises the suggestion", () => {
     });
     const tunerBefore = tunerOn("Lead vocal");
     await (await importFile(BEAT, { trackId: named("Beat").id })).done;
-    expect(prompt()).toMatchObject({ phase: "ready", proposal: { key: { tonic: "D", mode: "major", sure: false } }, form: { bpmText: "88", keyLabel: "D", scale: "none" } });
+    expect(prompt()).toMatchObject({ phase: "ready", proposal: { key: { tonic: "D", mode: "major", sure: false } }, form: { bpmText: "88", keyLabel: "D", scale: "Major" } });
     calls = [];
     await acceptBeatSuggest();
-    expect(commands()).toEqual(["batch_begin", "set_tempo", "batch_end"]);
-    expect(tunerOn("Lead vocal")).toBe(tunerBefore);
-    expect(snap().session.key.explicit).toBe(false);
+    expect(commands()[0]).toBe("batch_begin");
+    expect(commands()).toContain("set_tempo");
+    expect(commands().at(-1)).toBe("set_key");
+    expect(tunerBefore).not.toBe("D Major");
+    expect(tunerOn("Lead vocal")).toBe("D Major");
+    expect(tunerOn("Lead vocal · Takes")).toBe("D Major");
+    expect(snap().session.key).toMatchObject({ tonic: "D", mode: "major", explicit: true });
   });
 
   it("a one-bar 140 BPM loop (1.71 s) on the Beat track is the beat: it asks, and of several landed it is the one picked", async () => {
@@ -646,9 +656,66 @@ describe("BeatSuggestModal", () => {
     expect(q("v3-beat-suggest-accept")!.textContent).toBe("Use 176 BPM, F minor");
     act(() => editBeatSuggest({ scale: "none" }));
     expect(q("v3-beat-suggest-accept")!.textContent).toBe("Use 176 BPM");
-    expect(q<HTMLSelectElement>("v3-beat-suggest-key")!.disabled).toBe(true);
     expect(q("v3-beat-suggest-tuner")).toBeNull();        // no key: nothing is written to the tuning
+    // The Key menu stays live on No key; picking a key there brings the heard key's scale.
+    const key = q<HTMLSelectElement>("v3-beat-suggest-key")!;
+    expect(key.disabled).toBe(false);
+    act(() => {
+      key.value = "G";
+      key.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(q<HTMLSelectElement>("v3-beat-suggest-scale")!.value).toBe("Minor");   // night-drive was heard in F minor
+    expect(q("v3-beat-suggest-accept")!.textContent).toBe("Use 176 BPM, G minor");
     expect(mutations()).toEqual(["import_clip"]);         // editing the form runs nothing
+  });
+
+  it("Hear the scale: off on No key; starts the beat and the scale, then Keep current stops both", async () => {
+    await settle(async () => { await (await importFile("/mock/beats/night-drive.wav", { trackId: named("Beat").id })).done; });
+    const hear = () => q<HTMLButtonElement>("v3-beat-suggest-hear")!;
+    expect(hear().textContent).toBe("▶ Hear the scale");
+    act(() => editBeatSuggest({ scale: "none" }));
+    expect(hear().disabled).toBe(true);
+    act(() => editBeatSuggest({ scale: "Minor" }));
+    expect(hear().disabled).toBe(false);
+    calls = [];
+    await settle(async () => { hear().click(); await new Promise((r) => setTimeout(r, 0)); });
+    const start = calls.find((c) => c.command === "preview_scale");
+    expect(commands().filter((c) => c !== "get_snapshot")).toEqual(["set_transport", "preview_scale"]);
+    expect(calls[0].args).toMatchObject({ action: "play", position: 0 });
+    expect(start!.args).toMatchObject({ action: "start", tonic: "F", mode: "minor", bpm: 88, clipId: prompt()!.clipId });
+    expect(hear().textContent).toBe("■ Stop");
+    expect(q("v3-beat-suggest-hear-note")!.textContent).toBe("no audio device in the mock");
+    // a key change while hearing plays the new scale; the transport is already rolling
+    calls = [];
+    await settle(async () => { editBeatSuggest({ scale: "Major" }); await new Promise((r) => setTimeout(r, 0)); });
+    rerender();
+    await settle(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(calls.filter((c) => c.command !== "get_snapshot")).toEqual([
+      { command: "preview_scale", args: expect.objectContaining({ action: "start", tonic: "F", mode: "major" }) },
+    ]);
+    calls = [];
+    await settle(async () => { q<HTMLElement>("v3-beat-suggest-keep")!.click(); await new Promise((r) => setTimeout(r, 0)); });
+    expect(q("v3-beat-suggest")).toBeNull();
+    expect(commands().filter((c) => c !== "get_snapshot")).toEqual(["preview_scale", "set_transport"]);
+    expect(calls[0].args).toEqual({ action: "stop" });
+  });
+
+  it("Hear the scale: a stop from elsewhere (the live transport, no refresh) flips the button back, and Hear plays the beat again", async () => {
+    await settle(async () => { await (await importFile("/mock/beats/night-drive.wav", { trackId: named("Beat").id })).done; });
+    const hear = () => q<HTMLButtonElement>("v3-beat-suggest-hear")!;
+    await settle(async () => { hear().click(); await new Promise((r) => setTimeout(r, 0)); });
+    expect(hear().textContent).toBe("■ Stop");
+    expect(snap().transport?.playing).toBe(true);
+    // The TopBar's ■ or Space: set_transport stop, seen only as a "transport" event. The
+    // snapshot is not refreshed and still says playing.
+    await mockExecute({ command: "set_transport", args: { action: "stop" } });
+    await settle(async () => { useStore.setState((s) => ({ transport: { ...s.transport, playing: false } })); });
+    expect(snap().transport?.playing).toBe(true);
+    expect(hear().textContent).toBe("▶ Hear the scale");
+    calls = [];
+    await settle(async () => { hear().click(); await new Promise((r) => setTimeout(r, 0)); });
+    expect(commands().filter((c) => c !== "get_snapshot")).toEqual(["set_transport", "preview_scale"]);
+    expect(calls[0].args).toMatchObject({ action: "play" });
   });
 
   it.each([

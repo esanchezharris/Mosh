@@ -456,6 +456,7 @@ MoshOps::~MoshOps()
     unregisterAllMeterClients();
     if (previewWired) adm().removeAudioCallback (&previewPlayer);   // stop audio-thread access first
     stopAudition();
+    unwireScalePreview();
     // Silence anything the keyboard/piano roll left sounding, then detach the listener.
     // Order matters: releaseAllVoices injects, which can call back into us, so we must
     // still be registered while it runs — and must not stay registered on the Edit, which
@@ -495,6 +496,9 @@ void MoshOps::timerCallback()
     // frozen page, dropped event). Running it here means it lives in the native process
     // and survives anything the UI does; it is a no-op when nothing is held.
     sweepStuckVoices();
+
+    // "Hear the scale" ends with the transport: stopped, jumped, or the scale has played.
+    tickScalePreview();
 
     // LAT-001 — finish a calibration sweep that the audio thread has completed.
     pollLatencyCalibration();
@@ -1130,6 +1134,8 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     // Live note audition (MoshOps.Live.cpp) — transient, like the two above: no
     // transaction, no log line, no snapshot event. See that file's header for why.
     if (name == "audition_note")     return cmdAuditionNote (args);
+    // "Hear the scale" (MoshOps.ScalePreview.cpp) — transient the same way.
+    if (name == "preview_scale")     return cmdPreviewScale (args);
     if (name == "all_notes_off")     return cmdAllNotesOff (args);
     if (name == "new_project")       return cmdNewProject (args);
     if (name == "open_project")      return cmdOpenProject (args);
@@ -4669,6 +4675,7 @@ void MoshOps::emitProjectReplaced (const juce::String& reason)
     // loop_state naming a pass that no longer exists.
     loopCurrent_ = {};
     loopAuditionedId_.clear();
+    stopScalePreview();   // its schedule was in the old Edit's time
     // 2026-09-24 finding c — a set_input_monitor deferred against the OLD Edit's recording
     // is meaningless once that Edit is gone: drop it rather than applying a stale intent to
     // whatever the new project's input devices happen to be.

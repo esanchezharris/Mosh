@@ -52,7 +52,8 @@ export function AppV3() {
   useKeyboardShortcuts();
   useNativeContextMenuGuard();
   useQwertyMidi();
-  const dragging = useFileDrop();
+  // The veil stays away while the checklist's Beat step owns drops: its card lights instead.
+  const { veil } = useFileDrop();
   // Where a dropped file lands is decided by what it is dropped on (fileDrop.ts); the veil
   // says which track, or that a new one will be made.
   useV3FileDrop();
@@ -105,7 +106,7 @@ export function AppV3() {
           workspace (never over the Booth view) and is not a modal. */}
       {snapshot && <RecordingSetup snapshot={snapshot} />}
       {snapshot && posture === "studio" && <StartChecklist snapshot={snapshot} />}
-      {dragging && (
+      {veil && (
         <div className="drop-veil" data-testid="v3-drop-veil" aria-hidden="true"
           data-drop-target={dropHover?.target}><span>{dropHover?.label ?? "Drop to add audio"}</span></div>
       )}

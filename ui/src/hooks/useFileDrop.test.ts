@@ -1,7 +1,7 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NO_DROP_TARGET_NOTE, setFileDragHover, setFileDropIntercept, setFileDropRouter, useFileDrop } from "./useFileDrop";
+import { NO_DROP_TARGET_NOTE, setFileDragHover, setFileDropIntercept, setFileDropRouter, useFileDrop, type FileDragState } from "./useFileDrop";
 import { useStore } from "../store";
 import type { CommandResult } from "../types";
 
@@ -21,7 +21,7 @@ if (typeof File.prototype.arrayBuffer !== "function") {
 // (a shell that places it by where it landed). With neither registered it is refused with a
 // plain note: it never lands on the selected track.
 
-function Probe({ seen }: { seen: (dragging: boolean) => void }) {
+function Probe({ seen }: { seen: (state: FileDragState) => void }) {
   seen(useFileDrop());
   return null;
 }
@@ -42,6 +42,7 @@ describe("useFileDrop: intercept, then router, else refused", () => {
   let root: Root;
   let exec: ReturnType<typeof vi.fn>;
   let dragging: boolean[];
+  let veils: boolean[];
   let cleanups: (() => void)[];
 
   beforeEach(async () => {
@@ -50,11 +51,12 @@ describe("useFileDrop: intercept, then router, else refused", () => {
     document.body.appendChild(host);
     root = createRoot(host);
     dragging = [];
+    veils = [];
     cleanups = [];
     exec = vi.fn(async (command: string): Promise<CommandResult> => ({ ok: true, command }));
     useStore.setState({ exec: exec as never, refresh: vi.fn(async () => {}), selectedTrackId: "sel", lastError: null });
     useStore.setState((s) => ({ transport: { ...s.transport, position: 2.5 } }));
-    await act(async () => { root.render(React.createElement(Probe, { seen: (d) => dragging.push(d) })); });
+    await act(async () => { root.render(React.createElement(Probe, { seen: (d) => { dragging.push(d.dragging); veils.push(d.veil); } })); });
   });
   afterEach(() => {
     for (const c of cleanups) c();
@@ -152,6 +154,76 @@ describe("useFileDrop: intercept, then router, else refused", () => {
     cleanups.push(setFileDropIntercept(vi.fn()));
     over.dispatchEvent(dragEvent("dragover", [], { x: 50, y: 60 }));
     expect(hover).toHaveBeenLastCalledWith(null);
+  });
+
+  it("a zoned intercept takes drops in its zone; elsewhere the router places them and the hover is reported", async () => {
+    const router = vi.fn();
+    const intercept = vi.fn();
+    const hover = vi.fn();
+    const card = document.createElement("aside");
+    card.dataset.zone = "checklist";
+    const inside = document.createElement("div");
+    card.appendChild(inside);
+    const lane = document.createElement("div");
+    host.append(card, lane);
+    cleanups.push(setFileDropRouter(router), setFileDragHover(hover),
+      setFileDropIntercept(intercept, { zone: (t) => !!t?.closest('[data-zone="checklist"]'), hidesVeil: true }));
+
+    inside.dispatchEvent(dragEvent("dragover", [], { x: 5, y: 5 }));
+    expect(hover).toHaveBeenLastCalledWith(null);                       // the card owns it: no lane outline
+    lane.dispatchEvent(dragEvent("dragover", [], { x: 300, y: 80 }));
+    expect(hover).toHaveBeenLastCalledWith({ x: 300, y: 80, target: lane });
+
+    inside.dispatchEvent(dragEvent("drop", [wav()], { x: 5, y: 5 }));
+    await settle();
+    expect(intercept).toHaveBeenCalledTimes(1);
+    expect(router).not.toHaveBeenCalled();
+
+    lane.dispatchEvent(dragEvent("drop", [wav()], { x: 300, y: 80 }));
+    await settle();
+    expect(intercept).toHaveBeenCalledTimes(1);
+    expect(router).toHaveBeenCalledTimes(1);
+    expect(router.mock.calls[0][1]).toEqual({ x: 300, y: 80, target: lane });
+  });
+
+  it("the veil shows for a file drag unless the intercept hides it", async () => {
+    await act(async () => { window.dispatchEvent(dragEvent("dragenter", [])); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, true]);
+    await act(async () => { window.dispatchEvent(dragEvent("drop", [])); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([false, false]);
+
+    const clear = setFileDropIntercept(vi.fn(), { hidesVeil: true });
+    await act(async () => { window.dispatchEvent(dragEvent("dragenter", [])); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, false]);
+    await act(async () => { window.dispatchEvent(dragEvent("drop", [])); });
+    clear();
+    // an intercept that does not hide it keeps the veil
+    cleanups.push(setFileDropIntercept(vi.fn()));
+    await act(async () => { window.dispatchEvent(dragEvent("dragenter", [])); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, true]);
+    await act(async () => { window.dispatchEvent(dragEvent("drop", [])); });
+  });
+
+  it("a zoned intercept hides the veil only while the drag is over its zone", async () => {
+    const card = document.createElement("aside");
+    card.dataset.zone = "checklist";
+    const inside = document.createElement("div");
+    card.appendChild(inside);
+    const lane = document.createElement("div");
+    host.append(card, lane);
+    cleanups.push(setFileDropRouter(vi.fn()),
+      setFileDropIntercept(vi.fn(), { zone: (t) => !!t?.closest('[data-zone="checklist"]'), hidesVeil: true }));
+    // in over the arrangement: the router places the file, so its veil names where
+    await act(async () => { lane.dispatchEvent(dragEvent("dragenter", [], { x: 300, y: 80 })); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, true]);
+    // over the checklist: the card lights instead, no veil
+    await act(async () => { inside.dispatchEvent(dragEvent("dragover", [], { x: 5, y: 5 })); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, false]);
+    // and back out over a lane: the veil again
+    await act(async () => { lane.dispatchEvent(dragEvent("dragover", [], { x: 300, y: 80 })); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, true]);
+    await act(async () => { lane.dispatchEvent(dragEvent("drop", [], { x: 300, y: 80 })); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([false, false]);
   });
 
   it("still says a file drag is over the window", async () => {

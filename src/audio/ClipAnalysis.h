@@ -1,36 +1,43 @@
 #pragma once
 
-// What a beat's audio file says about itself: one decode, then the tempo estimate
-// (BpmEstimate.h) and the key estimate (KeyEstimate.h). Behind detect_clip_analysis and
-// detect_clip_bpm (src/moshops/MoshOps.Clips.cpp).
+// What a beat's audio file says about itself: one read, then the tempo estimate
+// (BpmEstimate.h) and the key estimate (KeyEstimate.h). Behind detect_clip_analysis,
+// detect_clip_bpm and set_clip_warp's detect:true (src/moshops/MoshOps.Clips.cpp): all three
+// read the same windows through the same functions, so they agree.
 //
 // Free functions on purpose. They hold no engine or Edit pointer and build their own
 // AudioFormatManager, so they are safe on any thread and MoshTests can call them
 // (tests/test_clip_analysis.cpp).
 //
-// The tempo is read from the first 30 s and the key from the first 45 s. The 30 s window
-// is the one detect_clip_bpm has always used, so that command's numbers do not move.
+// How much is read (mosh::bpm::plan): the whole file up to 120 s, else 8 evenly spaced
+// windows of 15 s from the start to the end. Tempo and key both read those windows. Each
+// window is read straight into a mono buffer in blocks, so a long stereo file never sits
+// in memory whole (a 250 s file reads 120 s, about 21 MB of mono floats at 44.1 kHz).
 
 #include "audio/BpmEstimate.h"
 #include "audio/KeyEstimate.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
 
+#include <limits>
 #include <memory>
 #include <vector>
 
 namespace mosh::clipanalysis
 {
-constexpr double kTempoSeconds = 30.0;
-
-struct Mono
+/** The analysis windows of one file, mixed to mono, each with where it starts. */
+struct Windows
 {
-    std::vector<float> samples; // empty when the file could not be read
+    std::vector<std::vector<float>> mono; // one per window
+    std::vector<long long> start;         // in samples from the start of the file
     double sampleRate = 0.0;
+    long long totalSamples = 0;
+    bool empty() const { return mono.empty(); }
 };
 
-/** The first `maxSeconds` of an audio file, mixed to mono. Empty when unreadable. */
-inline Mono decodeMono (const juce::File& file, double maxSeconds)
+/** The windows mosh::bpm::plan names for this file, mixed to mono (an average, not a sum).
+    Empty when the file cannot be read. */
+inline Windows decodeWindows (const juce::File& file)
 {
     juce::AudioFormatManager fm;
     fm.registerBasicFormats();
@@ -38,30 +45,50 @@ inline Mono decodeMono (const juce::File& file, double maxSeconds)
     if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0.0)
         return {};
 
-    const double sr = reader->sampleRate;
+    Windows w;
+    w.sampleRate = reader->sampleRate;
+    w.totalSamples = (long long) reader->lengthInSamples;
     const int chans = juce::jmax (1, (int) reader->numChannels);
-    const int n = (int) juce::jmin ((double) reader->lengthInSamples, sr * maxSeconds);
-    if (n <= 0) return {};
-    juce::AudioBuffer<float> buf (chans, n);
-    reader->read (&buf, 0, n, 0, true, chans > 1);
-
-    Mono mono;
-    mono.sampleRate = sr;
-    mono.samples.assign ((size_t) n, 0.0f);
-    for (int c = 0; c < chans; ++c)
+    constexpr int kBlock = 1 << 16;
+    juce::AudioBuffer<float> buf (chans, kBlock);
+    for (const auto& span : mosh::bpm::plan (w.totalSamples, w.sampleRate))
     {
-        const float* p = buf.getReadPointer (c);
-        for (int i = 0; i < n; ++i) mono.samples[(size_t) i] += p[i] / (float) chans;
+        if (span.length <= 0 || span.length > (long long) std::numeric_limits<int>::max()) continue;
+        std::vector<float> mono ((size_t) span.length, 0.0f);
+        for (long long done = 0; done < span.length;)
+        {
+            const int n = (int) juce::jmin ((long long) kBlock, span.length - done);
+            buf.clear();
+            reader->read (&buf, 0, n, span.start + done, true, chans > 1);
+            for (int c = 0; c < chans; ++c)
+            {
+                const float* p = buf.getReadPointer (c);
+                for (int i = 0; i < n; ++i) mono[(size_t) (done + i)] += p[i] / (float) chans;
+            }
+            done += n;
+        }
+        w.mono.push_back (std::move (mono));
+        w.start.push_back (span.start);
     }
-    return mono;
+    return w;
 }
 
-/** Tempo of the first 30 s of `mono`. bpm 0 when there is no usable pulse. */
-inline mosh::bpm::Estimate tempoOf (const Mono& mono)
+/** Tempo of the windows. bpm 0 when there is no usable pulse. */
+inline mosh::bpm::Estimate tempoOf (const Windows& w)
 {
-    if (mono.samples.empty()) return {};
-    const int n = (int) juce::jmin ((double) mono.samples.size(), mono.sampleRate * kTempoSeconds);
-    return mosh::bpm::estimate (mono.samples.data(), n, mono.sampleRate);
+    std::vector<mosh::bpm::Segment> segments;
+    for (size_t i = 0; i < w.mono.size(); ++i)
+        segments.push_back ({ w.mono[i].data(), (int) w.mono[i].size(), w.start[i] });
+    return mosh::bpm::estimateSegments (segments, w.sampleRate);
+}
+
+/** Key of the windows, their pitch-class profiles summed. Tonic -1 when no key was heard. */
+inline mosh::key::Estimate keyOf (const Windows& w)
+{
+    std::vector<mosh::key::Segment> segments;
+    for (size_t i = 0; i < w.mono.size(); ++i)
+        segments.push_back ({ w.mono[i].data(), (int) w.mono[i].size() });
+    return mosh::key::estimateSegments (segments, w.sampleRate);
 }
 
 struct Analysis
@@ -74,13 +101,13 @@ struct Analysis
 /** Tempo and key of an audio file. Reads the file once. */
 inline Analysis analyseFile (const juce::File& file)
 {
-    const auto mono = decodeMono (file, mosh::key::kMaxSeconds);
-    if (mono.samples.empty()) return {};
+    const auto w = decodeWindows (file);
+    if (w.empty()) return {};
 
     Analysis a;
     a.readable = true;
-    a.tempo = tempoOf (mono);
-    a.key = mosh::key::estimate (mono.samples.data(), (int) mono.samples.size(), mono.sampleRate);
+    a.tempo = tempoOf (w);
+    a.key = keyOf (w);
     return a;
 }
 

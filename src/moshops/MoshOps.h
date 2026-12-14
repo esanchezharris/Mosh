@@ -1447,6 +1447,24 @@ private:
     bool previewWired = false;
     void stopAudition();
 
+    // ── "Hear the scale" (preview_scale, MoshOps.ScalePreview.cpp): the chosen key's scale,
+    //    one note a beat, played over the beat in time through its own device callback
+    //    beside the Edit's. Transient like the audition above: no undo, no log line, no
+    //    snapshot event. The 30 Hz timer stops it when the transport stops or jumps. ──
+    struct ScalePreviewPlayer;
+    struct ScalePreviewPlayerDeleter { void operator() (ScalePreviewPlayer*) const; };
+    std::unique_ptr<ScalePreviewPlayer, ScalePreviewPlayerDeleter> scalePreview_;
+    bool   scalePreviewWired_ = false;
+    bool   scalePreviewActive_ = false;
+    bool   scalePreviewArmed_ = false;  // false: waiting for a posted play/seek to land
+    double scalePreviewOffset_ = 0.0;   // edit time (unlooped) minus Tracktion's stream time
+    double scalePreviewEndUnlooped_ = 0.0;
+    juce::var cmdPreviewScale (const juce::var& args);
+    void stopScalePreview();
+    void armScalePreview();              // latch the offset and hand the waiting notes to the device
+    void tickScalePreview();             // timer: arm once a posted play/seek lands; stop on stop / jump / end
+    void unwireScalePreview();           // destructor: off the device before anything goes
+
     // ── Live note audition (MoshOps.Live.cpp): play a pitch through a track's REAL
     //    instrument on demand — the piano roll's "hear it as you drag", the drum pad
     //    preview, and the computer-keyboard MIDI controller all ride this.
