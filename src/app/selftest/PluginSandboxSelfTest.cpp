@@ -317,7 +317,8 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
                "the export across the hang fails and names the plug-in (" + error + ")");
         const bool replaced = waitFor ([&] { return sandboxVar (index).getProperty ("state", var()).toString() == "running"
                                                     && (int) sandboxVar (index).getProperty ("restarts", 0) == 2; }, 10000);
-        check (replaced && pidOf (index) != pid2, "the supervisor replaced the hung helper (restarts 2)");
+        check (replaced && pidOf (index) != pid2, "the supervisor replaced the hung helper (restarts 2; now "
+                                                   + juce::JSON::toString (sandboxVar (index), true) + ")");
         check (! alive (pid2), "the hung process was killed");
         const auto afterHang = render (error);
         check (error.isEmpty() && maxDiff (halved, afterHang) == 0.0f, "the next export is whole again" + (error.isEmpty() ? String() : " -- " + error));
@@ -327,11 +328,18 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     section ("SANDBOX REOPEN: a saved project brings the plug-in back in a helper");
     check (ok (command (ops, "save")), "save ok");
     check (ok (command (ops, "reload")), "reload ok");
-    index = 0;
+    // The reopened chain is the saved one: find the fixture in it rather than assume a slot.
+    index = -1;
+    for (auto* t : te::getAudioTracks (eng.edit()))
+        if (t != nullptr && t->itemID.toString() == tid)
+            for (int i = 0; i < t->pluginList.size(); ++i)
+                if (auto* e = dynamic_cast<te::ExternalPlugin*> (t->pluginList[i]); e != nullptr && e->getName() == sandbox::kFixtureName)
+                    index = i;
+    check (index >= 0, "the reopened track has the fixture in its chain");
     {
         const auto sb = sandboxVar (index);
         check (sb.getProperty ("state", var()).toString() == "running" && (int) sb.getProperty ("restarts", -1) == 0,
-               "reopened in a fresh helper (state running, restarts 0)");
+               "reopened in a fresh helper (state running, restarts 0; " + juce::JSON::toString (sb, true) + ")");
         ext = liveExternal (index);
         inst = ext != nullptr ? ext->getAudioPluginInstance() : nullptr;
         juce::MemoryBlock got;

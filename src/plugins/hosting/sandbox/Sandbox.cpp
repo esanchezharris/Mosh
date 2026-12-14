@@ -36,7 +36,16 @@ constexpr uint64_t kReconcileDelayNs = 500'000'000ull;
 constexpr double   kFadeSeconds      = 0.005;
 
 uint64_t stallLimitNs() { return (uint64_t) juce::jmax (50, stallLimitMs.load()) * 1'000'000ull; }
+
+// MOSH_SANDBOX_TRACE=1: supervisor decisions on stderr (never on the audio thread).
+bool traceOn()
+{
+    static const bool on = juce::SystemStats::getEnvironmentVariable ("MOSH_SANDBOX_TRACE", {}).isNotEmpty();
+    return on;
+}
 } // namespace
+
+#define SBX_TRACE(...) do { if (traceOn()) { std::fprintf (stderr, "[sandbox] " __VA_ARGS__); std::fputc ('\n', stderr); std::fflush (stderr); } } while (0)
 
 juce::String toString (HostingMode m) { return m == HostingMode::sandboxEffects ? "sandboxEffects" : "inProcess"; }
 
@@ -194,6 +203,8 @@ public:
         {
             lastTimeoutNs.store (nowNs());
             if (timeoutNs >= kStateTimeoutNs) timedOut.store (true);
+            SBX_TRACE ("call op %d to pid %d timed out after %llu ms%s", (int) op, (int) pid,
+                       (unsigned long long) (timeoutNs / 1'000'000ull), dead.load() ? " (helper dead)" : "");
             return false;
         }
         read (*sh);
@@ -1023,6 +1034,8 @@ void Supervisor::watch (const std::shared_ptr<Core>& c)
     const bool hung = lateFor > stallLimitNs() || l->timedOut.load();
     if (dead || hung)
     {
+        SBX_TRACE ("watch: pid %d dead=%d late=%d lateFor=%llu ms timedOut=%d -> restart",
+                   (int) l->pid, (int) dead, l->late.load(), (unsigned long long) (lateFor / 1'000'000ull), (int) l->timedOut.load());
         restartCore (c, false);
         return;
     }
@@ -1084,6 +1097,7 @@ void Supervisor::restartCore (const std::shared_ptr<Core>& c, bool manual)
     };
     if ((int) times.size() >= kRestartBudget)
     {
+        SBX_TRACE ("restart: budget spent (%d in the window) -> stopped", (int) times.size());
         setState (State::stopped);
         return;
     }
@@ -1093,6 +1107,9 @@ void Supervisor::restartCore (const std::shared_ptr<Core>& c, bool manual)
     juce::String error;
     auto next = std::shared_ptr<Link> (Link::spawn (c->desc, c->rate.load() > 0 ? c->rate.load() : 44100.0,
                                                     c->block.load() > 0 ? c->block.load() : 512, error));
+    SBX_TRACE ("restart%s #%d: spawn %s in %llu ms (pid %d)%s%s", manual ? " (manual)" : "", (int) times.size(),
+               next != nullptr ? "ok" : "FAILED", (unsigned long long) ((nowNs() - now) / 1'000'000ull),
+               next != nullptr ? (int) next->pid : -1, error.isNotEmpty() ? ": " : "", error.toRawUTF8());
     if (c->dying.load())
         return;
     if (next == nullptr)
@@ -1217,7 +1234,11 @@ std::unique_ptr<juce::AudioPluginInstance> createSandboxed (const juce::PluginDe
                                                             juce::String& error, bool& fallBack)
 {
     fallBack = false;
+    const auto t0 = nowNs();
     auto link = Link::spawn (desc, rate, block, error);
+    SBX_TRACE ("load %s: spawn %s in %llu ms (pid %d)%s%s", desc.name.toRawUTF8(), link != nullptr ? "ok" : "FAILED",
+               (unsigned long long) ((nowNs() - t0) / 1'000'000ull), link != nullptr ? (int) link->pid : -1,
+               error.isNotEmpty() ? ": " : "", error.toRawUTF8());
     if (link == nullptr)
     {
         // "unsupported" is a limit of the sandbox, not the plug-in: host it as before.
