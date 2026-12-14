@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { bootV3 } from "./helpers";
+import { bootV3, nativeMenu } from "./helpers";
 
 for (const width of [900, 1440]) {
   test(`V3 Settings stays readable with the light theme at ${width}`, async ({ page }, info) => {
@@ -106,8 +106,7 @@ test("a click on a track header's padding selects the track; its buttons do not"
 
 test("empty V3 session offers existing track and import actions", async ({ page }, info) => {
   await bootV3(page);
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByRole("menuitem", { name: "New Session" }).click();
+  await nativeMenu(page, "new_project");   // File › New Song ⌘N (the native menu bar)
   await expect(page.getByTestId("v3-track")).toHaveCount(0);
   await expect(page.getByText("Start your session")).toBeVisible();
   await page.screenshot({ path: info.outputPath("empty.png") });

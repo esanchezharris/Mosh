@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3Start } from "./helpers";
+import { bootV3Start, nativeMenu } from "./helpers";
 
 // The first-beat pop-up (ui/src/v3/BeatSuggestModal.tsx + beatSuggestStore.ts): the first
 // beat that comes into a song is listened to, and a dialog proposes its tempo and key.
@@ -226,8 +226,7 @@ test("a key heard by a hair (?mockFault=key-unsure): the line asks, the menus st
   expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
   expect(tunerKey(named(s, "Recording"))).toEqual({ key: F, scale: MINOR });
   // The checklist's Beat step now reads the accepted key, and both menus are live.
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-open-checklist").click();
+  await nativeMenu(page, "open_checklist");   // Help › Getting Started Checklist (the native menu bar)
   await page.getByTestId("v3-check-item-beat").click();
   await expect(page.getByTestId("v3-check-beat-key")).toHaveValue("F");
   await expect(page.getByTestId("v3-check-beat-scale")).toHaveValue("Minor");

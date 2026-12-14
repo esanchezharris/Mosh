@@ -20,7 +20,7 @@ import { bootV3, clipNum, expectDispatched } from "./helpers";
 //                       drag, no range band). A plain click on empty lane space clears the selection:
 //                       PORT.
 //   anchored-panel-     v2 useAnchoredPanel / MoshMenu only. V3 has no panel that dismisses on scroll;
-//     scroll-race       the V3 equivalent (a menu opened in the same task as a scroll survives) is a
+//     scroll-race       the V3 equivalent (a panel opened in the same task as a scroll survives) is a
 //                       cheap regression guard, PORT below.
 //   arrange             ALREADY COVERED: drag move + right-edge trim + split (v3-timeline.spec.ts:35,
 //                       :61), delete (v3-timeline.spec.ts:83, context menu; V3 has no Delete-key
@@ -251,15 +251,15 @@ test("a plain click on empty lane space clears the clip selection (DESELECT)", a
 });
 
 // ── anchored panel vs the scroll its own click caused ───────────────────────
-test("a menu opened in the same task as a scroll survives the scroll", async ({ page }) => {
+test("a panel opened in the same task as a scroll survives the scroll", async ({ page }) => {
   await bootV3(page);
   await page.evaluate(() => {
     const sc = document.querySelector(".v3-shell .tracks") as HTMLElement | null;
     if (sc) { if (sc.scrollHeight > sc.clientHeight) sc.scrollTop += 20; else if (sc.scrollWidth > sc.clientWidth) sc.scrollLeft += 20; }
     // ...and open the menu synchronously, before the queued scroll event is delivered.
-    (document.querySelector('[data-testid="v3-file-trigger"]') as HTMLButtonElement).click();
+    (document.querySelector('[data-testid="v3-history"]') as HTMLButtonElement).click();
   });
   await page.evaluate(() => document.dispatchEvent(new Event("scroll")));   // and one delivered after it is open
   await page.waitForTimeout(150);
-  await expect(page.getByTestId("v3-open-settings")).toBeVisible();
+  await expect(page.getByTestId("v3-history-flyout")).toBeVisible();
 });

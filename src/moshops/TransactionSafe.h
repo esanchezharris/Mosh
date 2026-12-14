@@ -166,7 +166,7 @@ inline Class classify (const juce::String& command, juce::String& reason)
     }
 
     static const std::set<juce::String> lifecycle {
-        "new_project", "open_project", "open_recent", "save", "save_as", "reload",
+        "new_project", "open_project", "open_recent", "save", "save_as", "rename_project", "reload",
         "recover_session", "discard_recovery", "export_audio", "export_stems",
         "set_transport", "stop_recording", "undo", "redo",
         // CAP-PRJ-005 — jump_to_history walks the UndoManager across transaction

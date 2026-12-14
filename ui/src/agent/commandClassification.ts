@@ -15,6 +15,7 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
   open_project: "replaces the open project — project-lifecycle decisions stay with the producer",
   open_recent: "replaces the open project — project-lifecycle decisions stay with the producer",
   save_as: "picks a filesystem destination — a file-picker decision, not a musical move (plain save IS agent-callable)",
+  rename_project: "renames the song's file on disk and trashes the old one — the song's name is the producer's call, from the V3 title",
   reload: "discards unsaved changes back to the last save — a data-loss gate that stays human",
   recover_session: "crash-recovery acceptance is an explicit human decision",
   discard_recovery: "throwing away a recovery point is an explicit human decision",

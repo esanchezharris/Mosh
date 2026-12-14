@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3, expectDispatched } from "./helpers";
+import { bootV3, expectDispatched, nativeMenu } from "./helpers";
 
 // Ported from track-color, track-reorder, track-icon and audio-routing (v2 / classic shells, retired).
 //
@@ -125,8 +125,7 @@ test("move_track: an out-of-range index clamps to the end, a same-index move suc
 test.describe("audio routing in Settings (set_audio_device / set_track_input)", () => {
   test.beforeEach(async ({ page }) => {
     await bootV3(page);
-    await page.getByTestId("v3-file-trigger").click();
-    await page.getByTestId("v3-open-settings").click();
+    await nativeMenu(page, "open_settings");   // Mosh › Settings… ⌘, (the native menu bar)
     await expect(page.getByTestId("v3-settings")).toBeVisible();
   });
 

@@ -1094,6 +1094,17 @@ if (MOCK_ENABLED && typeof window !== "undefined") {
   (window as Window & { __moshMockEmitForTests?: typeof __mockEmitForTests })
     .__moshMockEmitForTests = __mockEmitForTests;
 }
+/** TEST-ONLY: what a click in the native macOS menu bar sends (src/app/MenuModel.h): a
+ * `mosh_menu` event `{ action, file? }`. The browser has no native menu, so e2e specs drive
+ * File / Templates / Help / Settings… through this. */
+export function __mockMenuForTests(action: string, file?: string): void {
+  const ls = listeners.get("mosh_menu");
+  if (ls) for (const fn of ls) fn(file ? { action, file } : { action });
+}
+if (MOCK_ENABLED && typeof window !== "undefined") {
+  (window as Window & { __moshMockMenuForTests?: typeof __mockMenuForTests })
+    .__moshMockMenuForTests = __mockMenuForTests;
+}
 const invalidate = () => { emit("snapshot_invalidated"); emitMuteAutomation(); };
 
 // CAP-AUT-006 — the mute button's follow-the-curve rail, mirroring the native
@@ -5474,6 +5485,39 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       mockProjects.set(file, clone(snapshot));
       invalidate();
       return ok(command, { file });
+    }
+
+    // The V3 song title (2026-12-14) — mirrors native cmdRenameProject: the song saved under
+    // a sibling name with the same extension, the old one gone (native: to the Trash), the
+    // Recent list naming only the new one, the undo history untouched. Refuses an empty
+    // name and a name another song already has.
+    case "rename_project": {
+      const name = str(args.name).trim();
+      if (!name) return err(command, "give the song a name");
+      const legal = name.replace(/[\\/:*?"<>|]/g, "").trim();
+      if (!legal || legal === "." || legal === "..") return err(command, "that name cannot be a file name");
+      const old = snapshot.session.editFile;
+      const slash = old.lastIndexOf("/");
+      const dir = slash >= 0 ? old.slice(0, slash) : "";
+      const base = old.slice(slash + 1);
+      const dot = base.lastIndexOf(".");
+      const ext = dot > 0 ? base.slice(dot) : ".mosh";
+      const target = `${dir}/${legal}${ext}`;
+      if (target === old) return ok(command, { file: old, name: legal });
+      if (mockProjects.has(target) || recentPaths.includes(target))
+        return err(command, `a song called "${legal}" is already there`);
+      mockProjects.delete(old);
+      recentPaths = recentPaths.filter((p) => p !== old);
+      // The file is not session state: native undo never moves it back. The mock's undo
+      // restores whole snapshots, so re-point the ones it holds.
+      for (const h of [...history, ...future]) if (h.session.editFile === old) h.session.editFile = target;
+      snapshot.session.editFile = target;
+      snapshot.session.dirty = false;
+      rememberProject(target);
+      syncRecents();
+      mockProjects.set(target, clone(snapshot));
+      invalidate();
+      return ok(command, { file: target, name: legal });
     }
 
     // Open an existing project — by path, or by index into the live Recent list. The

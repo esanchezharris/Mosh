@@ -1,14 +1,15 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3, enterBooth } from "./helpers";
+import { bootV3, enterBooth, nativeMenu } from "./helpers";
 
 async function bootV3Page(page: Page): Promise<void> {
   await bootV3(page);
 }
 
-test("idle studio chrome: title File, transport, History, no Undo / banner / top toggle", async ({ page }) => {
+test("idle studio chrome: song title, transport, History, no Undo / banner / top toggle", async ({ page }) => {
   await bootV3Page(page);
   await expect(page.getByTestId("v3-shell")).toHaveAttribute("data-colorway", "lime");
-  await expect(page.getByTestId("v3-file-trigger")).toBeVisible();
+  await expect(page.getByTestId("v3-song-title")).toBeVisible();
+  await expect(page.getByTestId("v3-file-trigger")).toHaveCount(0);        // File lives in the native menu bar
   await expect(page.getByTestId("v3-record")).toBeVisible();
   await expect(page.getByTestId("v3-play")).toBeVisible();
   await expect(page.getByTestId("v3-stop")).toBeVisible();
@@ -31,8 +32,7 @@ test("History flyout opens from the text control", async ({ page }) => {
 
 test("Settings colorway writes data-colorway", async ({ page }) => {
   await bootV3Page(page);
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-open-settings").click();
+  await nativeMenu(page, "open_settings");   // Mosh › Settings… ⌘, (the native menu bar)
   await expect(page.getByTestId("v3-settings")).toBeVisible();
   await page.locator('[data-testid="v3-colorway"][data-colorway="violet"]').click();
   await expect(page.getByTestId("v3-shell")).toHaveAttribute("data-colorway", "violet");
@@ -57,8 +57,7 @@ test("the colorway reaches the accents: a selected clip's border follows violet,
   await expect.poll(async () => { const [r, g] = await border(); return g > r; }).toBe(true);   // lime: green leads
   const lime = await border();
   expect(Array.isArray(lime)).toBe(true);                                  // anti-vacuity: a real colour
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-open-settings").click();
+  await nativeMenu(page, "open_settings");   // Mosh › Settings… ⌘, (the native menu bar)
   await page.locator('[data-testid="v3-colorway"][data-colorway="violet"]').click();
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("v3-shell")).toHaveAttribute("data-colorway", "violet");
@@ -66,15 +65,10 @@ test("the colorway reaches the accents: a selected clip's border follows violet,
   expect(JSON.stringify(await border())).not.toBe(JSON.stringify(lime));
 });
 
-test("the File menu has no way into the Booth; the view itself shows no top toggle or RECORDING banner", async ({ page }) => {
+// The native File menu's Templates offer Full Studio and Mix Focus (soon), never the Booth
+// (src/app/MenuModel.h; tests/test_menu_model.cpp pins its items).
+test("the Booth view itself shows no top toggle or RECORDING banner", async ({ page }) => {
   await bootV3Page(page);
-  await page.getByTestId("v3-file-trigger").click();
-  await expect(page.getByTestId("v3-file-menu")).toBeVisible();
-  await page.getByTestId("v3-templates").hover();
-  await expect(page.getByTestId("v3-template-studio")).toBeVisible();
-  await expect(page.getByTestId("v3-template-booth")).toHaveCount(0);
-  await expect(page.getByTestId("v3-file-menu")).not.toContainText("Booth");
-  await page.keyboard.press("Escape");
   await enterBooth(page);
   await expect(page.getByTestId("v3-arrangement")).toHaveCount(0);
   await expect(page.getByText("RECORDING", { exact: true })).toHaveCount(0);

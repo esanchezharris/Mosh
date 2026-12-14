@@ -46,7 +46,7 @@ LockManager::Scope LockManager::classify (const juce::String& command)
         "audition_note", "all_notes_off",
         // "Hear the scale": a sound through this Mac's device only, no Edit state.
         "preview_scale",
-        "stop_audition", "export_audio", "export_stems", "export_clip_consolidated", "save", "reload", "save_as", "new_project",
+        "stop_audition", "export_audio", "export_stems", "export_clip_consolidated", "save", "reload", "save_as", "rename_project", "new_project",
         // CAP-001 — local file recovery: reads/renames under the project dir, never a track edit.
         "list_recording_residue", "adopt_recording_residue", "quarantine_recording_residue",
         "open_project", "set_transport", "stop_recording", "undo", "redo",

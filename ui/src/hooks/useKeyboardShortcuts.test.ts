@@ -99,10 +99,11 @@ describe("useKeyboardShortcuts", () => {
     );
   });
 
-  it.each(["mosh", "protools", "ableton"])("opens V3 Settings with Mod+, when the keymap is %s", (keymap) => {
-    // Given: V3 is active with a selected keymap and the native menu present.
+  it.each(["mosh", "protools", "ableton"])("opens V3 Settings with Mod+, when the keymap is %s (no native menu: the browser dev lane)", (keymap) => {
+    // Given: V3 is active with a selected keymap and no native menu (with one, the
+    // application menu's Settings… ⌘, owns the chord: see the next test).
     useSettings.setState({ values: { keymap } });
-    vi.mocked(nativeMenuPresent).mockReturnValue(true);
+    vi.mocked(nativeMenuPresent).mockReturnValue(false);
     act(() => root.render(React.createElement(Harness)));
 
     // When: the advertised Settings shortcut is pressed.
@@ -112,6 +113,27 @@ describe("useKeyboardShortcuts", () => {
     expect(useV3.getState().settingsOpen).toBe(true);
     expect(useLive.getState().settingsOpen).toBe(false);
   });
+
+  it("yields Mod+, to the native menu when one is present, so Settings opens exactly once", () => {
+    // The application menu's Settings… ⌘, is a real key-equivalent (MenuModel.h): the
+    // menu fires open_settings and this keydown must not ALSO toggle (open, then close).
+    vi.mocked(nativeMenuPresent).mockReturnValue(true);
+    act(() => root.render(React.createElement(Harness)));
+    const ev = new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true });
+    act(() => { window.dispatchEvent(ev); });
+    expect(useV3.getState().settingsOpen).toBe(false);
+    expect(ev.defaultPrevented).toBe(false);
+    vi.mocked(nativeMenuPresent).mockReturnValue(false);
+  });
+
+  it.each(["new_vocal_song", "template_studio", "open_checklist", "open_settings"])(
+    "leaves the shell intent %s to the V3 shell (no runAction, no command)", async (action) => {
+      act(() => root.render(React.createElement(Harness)));
+      act(() => { bridgeMock.eventHandlers.get("mosh_menu")?.({ action }); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(execCalls).toEqual([]);
+      expect(useV3.getState().settingsOpen).toBe(false);   // useV3NativeMenu (not mounted here) opens it
+    });
 
   it("closes V3 Settings when its shortcut is pressed again", () => {
     // Given: V3 Settings is already open.

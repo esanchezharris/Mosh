@@ -1,5 +1,5 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
-import { applyTrackPreset, bootV3, expectDispatched, openPresetMenu, presetRow } from "./helpers";
+import { applyTrackPreset, bootV3, expectDispatched, openPresetMenu, presetRow, nativeMenu } from "./helpers";
 
 // The inspector's Preset menu (TrackPresetMenu.tsx): save the selected track's effects as
 // your own preset under a name typed in the menu, apply it elsewhere, make it this Mac's
@@ -37,8 +37,7 @@ async function saveChainAs(page: Page, name: string): Promise<Locator> {
 }
 
 const newRecordingSong = async (page: Page) => {
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-new-vocal").click();
+  await nativeMenu(page, "new_vocal_song");   // File › New Vocal Song (the native menu bar)
 };
 
 test("the name field needs no dialog: save the track's chain, then apply it on another track as one undo step", async ({ page }) => {
@@ -143,8 +142,7 @@ test("a preset set as the Lead vocal default is what New Recording Song puts on 
   expect(presetIds(s, "Ad-libs")).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);          // its own role, untouched
 
   // The first-run checklist reads it as the voice's sound, with the tuner's key controls.
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-open-checklist").click();
+  await nativeMenu(page, "open_checklist");   // Help › Getting Started Checklist (the native menu bar)
   await page.getByTestId("v3-check-item-voice").click();
   await expect(page.getByTestId("v3-check-custom")).toHaveAttribute("aria-checked", "true");
   await expect(page.getByTestId("v3-check-custom")).toContainText("Your default: My Vox");

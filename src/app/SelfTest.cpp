@@ -11978,6 +11978,100 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         npFile.deleteFile(); npFile2.deleteFile(); saFile.deleteFile();
     }
 
+    // ─── rename_project: the V3 song title (friends round 2, 2026-12-14) ───
+    // The song saved as a sibling under the new name (same extension), the old file to the
+    // Trash, the editFile and Recent list re-pointed, the undo history untouched, the dirty
+    // flag cleared. Everything stays in the session dir: the Trash is swapped for a mover
+    // into <session>/selftest-trash, because JUCE ignores $HOME and the real Trash is the
+    // owner's.
+    section ("RENAME-PROJECT: the song title renames the file, old one to the Trash, undo untouched");
+    {
+        const auto sessionEdit = eng.editFile();
+        const auto dir = eng.sessionDir().getChildFile ("selftest-rename");
+        dir.deleteRecursively();
+        dir.createDirectory();
+        const auto trash = eng.sessionDir().getChildFile ("selftest-trash");
+        trash.deleteRecursively();
+        trash.createDirectory();
+        juce::StringArray trashed;
+        ops.setRenameTrashForSelfTest ([&] (const File& f)
+        {
+            trashed.add (f.getFullPathName());
+            return f.moveFileTo (trash.getChildFile (f.getFileName()));
+        });
+        auto& um = eng.edit().getUndoManager();
+        auto recentPaths = [&]
+        {
+            juce::StringArray out;
+            auto rp = eng.recentProjects();
+            if (auto* arr = rp.getArray())
+                for (auto& e : *arr) out.add (e.getProperty ("path", var()).toString());
+            return out;
+        };
+        const auto first = dir.getChildFile ("Rename me.mosh");
+        check (ok (cmd (ops, "save_as", args1 ("file", first.getFullPathName()))) && eng.editFile() == first,
+               "RENAME-PROJECT: fixture saved as Rename me.mosh");
+        check (ok (cmd (ops, "create_track", args1 ("name", "Rename probe"))), "RENAME-PROJECT: an undoable edit first");
+        const int nTracks = tracks (ops);
+        const auto undoBefore = um.getUndoDescriptions();
+
+        const auto r = cmd (ops, "rename_project", args1 ("name", "  Night drive "));
+        const auto renamed = dir.getChildFile ("Night drive.mosh");
+        check (ok (r), "RENAME-PROJECT: rename_project ok");
+        check (r["data"].getProperty ("file", var()).toString() == renamed.getFullPathName()
+                   && r["data"].getProperty ("name", var()).toString() == "Night drive",
+               "RENAME-PROJECT: result names the new sibling file and its name (trimmed)");
+        check (eng.editFile() == renamed && renamed.existsAsFile(), "RENAME-PROJECT: the new file exists and is the song's file");
+        check (! first.exists() && trashed.contains (first.getFullPathName())
+                   && trash.getChildFile (first.getFileName()).existsAsFile(),
+               "RENAME-PROJECT: the old file went to the Trash (the selftest's stand-in)");
+        check (ops.snapshot()["session"].getProperty ("editFile", var()).toString() == renamed.getFullPathName(),
+               "RENAME-PROJECT: snapshot.session.editFile is the new file");
+        check (recentPaths().contains (renamed.getFullPathName()) && ! recentPaths().contains (first.getFullPathName()),
+               "RENAME-PROJECT: Recent lists the new file and not the old one");
+        check (um.getUndoDescriptions() == undoBefore, "RENAME-PROJECT: the undo history is untouched (no step added or lost)");
+        check (! (bool) ops.snapshot()["session"].getProperty ("dirty", true), "RENAME-PROJECT: the song is saved (not dirty)");
+        check (tracks (ops) == nTracks, "RENAME-PROJECT: the song's tracks are all there");
+        check (ok (cmd (ops, "undo")) && tracks (ops) == nTracks - 1, "RENAME-PROJECT: undo still takes back the edit before the rename");
+        check (eng.editFile() == renamed, "RENAME-PROJECT: ...and does not move the file back");
+
+        // Same name: ok, nothing changes. Empty: refused. A name another file has: refused,
+        // nothing written.
+        trashed.clear();
+        check (ok (cmd (ops, "rename_project", args1 ("name", "Night drive"))) && eng.editFile() == renamed && trashed.isEmpty(),
+               "RENAME-PROJECT: the same name is ok and does nothing");
+        const auto empty = cmd (ops, "rename_project", args1 ("name", "   "));
+        check (! ok (empty) && eng.editFile() == renamed, "RENAME-PROJECT: an empty name is refused");
+        const auto other = dir.getChildFile ("Taken.mosh");
+        other.replaceWithText ("not a song");
+        const auto filesBefore = dir.findChildFiles (File::findFiles, false).size();
+        const auto clash = cmd (ops, "rename_project", args1 ("name", "Taken"));
+        check (! ok (clash) && clash.getProperty ("error", var()).toString() == "a song called \"Taken\" is already there",
+               "RENAME-PROJECT: a name another file has is refused (got: " + clash.getProperty ("error", var()).toString() + ")");
+        check (other.loadFileAsString() == "not a song" && eng.editFile() == renamed
+                   && dir.findChildFiles (File::findFiles, false).size() == filesBefore && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // A legacy .tracktionedit keeps its extension.
+        const auto legacy = dir.getChildFile ("Old song.tracktionedit");
+        check (ok (cmd (ops, "save_as", args1 ("file", legacy.getFullPathName()))) && eng.editFile() == legacy,
+               "RENAME-PROJECT: legacy fixture saved as .tracktionedit");
+        const auto lr = cmd (ops, "rename_project", args1 ("name", "Older song"));
+        check (ok (lr) && eng.editFile() == dir.getChildFile ("Older song.tracktionedit") && ! legacy.exists(),
+               "RENAME-PROJECT: a .tracktionedit stays a .tracktionedit");
+
+        // Logged undoable:false.
+        bool logged = false;
+        for (auto& ln : juce::StringArray::fromLines (eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString()))
+            if (ln.contains ("\"command\": \"rename_project\"") && ln.contains ("\"undoable\": false")) logged = true;
+        check (logged, "RENAME-PROJECT: logged undoable:false");
+
+        ops.setRenameTrashForSelfTest ({});
+        check (ok (cmd (ops, "open_project", args1 ("file", sessionEdit.getFullPathName()))), "RENAME-PROJECT: restored the session edit");
+        dir.deleteRecursively();
+        trash.deleteRecursively();
+    }
+
     // ─── Project safety: auto-save / dirty flag (DATA-LOSS gap 1) ───
     // Closing the window with unsaved changes used to lose work (no save-on-quit, no
     // auto-save). The fix is a dirty flag every mutation sets, cleared on save; the GUI

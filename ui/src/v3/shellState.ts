@@ -38,7 +38,6 @@ interface V3ShellState {
   pane: V3Pane;
   posture: V3Posture;
   browserTab: V3BrowserTab;
-  fileOpen: boolean;
   historyOpen: boolean;
   settingsOpen: boolean;
   mpOpen: boolean;
@@ -58,7 +57,6 @@ interface V3ShellState {
   togglePane: (pane: Exclude<V3Pane, "none">) => void;
   setPosture: (posture: V3Posture) => void;
   setBrowserTab: (tab: V3BrowserTab) => void;
-  setFileOpen: (open: boolean) => void;
   setHistoryOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setMpOpen: (open: boolean) => void;
@@ -73,7 +71,6 @@ export const useV3 = create<V3ShellState>((set, get) => ({
   pane: "none",
   posture: "studio",
   browserTab: "files",
-  fileOpen: false,
   historyOpen: false,
   settingsOpen: false,
   mpOpen: false,
@@ -91,17 +88,16 @@ export const useV3 = create<V3ShellState>((set, get) => ({
   },
   setPane: (pane) => set({ pane }),
   togglePane: (pane) => set({ pane: get().pane === pane ? "none" : pane }),
-  setPosture: (posture) => set({ posture, fileOpen: false }),
+  setPosture: (posture) => set({ posture }),
   setBrowserTab: (browserTab) => set({ browserTab }),
-  setFileOpen: (fileOpen) => set({ fileOpen, historyOpen: false, settingsOpen: false, mpOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
-  setHistoryOpen: (historyOpen) => set({ historyOpen, fileOpen: false, settingsOpen: false, mpOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
-  setSettingsOpen: (settingsOpen) => set({ settingsOpen, fileOpen: false, historyOpen: false, mpOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
-  setMpOpen: (mpOpen) => set({ mpOpen, fileOpen: false, historyOpen: false, settingsOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
-  setPhoneOpen: (phoneOpen) => set({ phoneOpen, fileOpen: false, historyOpen: false, settingsOpen: false, mpOpen: false, trainingOpen: false, context: null }),
-  setTrainingOpen: (trainingOpen) => set({ trainingOpen, fileOpen: false, historyOpen: false, settingsOpen: false, mpOpen: false, phoneOpen: false, context: null }),
-  setAiToolsOpen: (aiToolsOpen) => set({ aiToolsOpen, fileOpen: false, historyOpen: false, settingsOpen: false, mpOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
+  setHistoryOpen: (historyOpen) => set({ historyOpen, settingsOpen: false, mpOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen, historyOpen: false, mpOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
+  setMpOpen: (mpOpen) => set({ mpOpen, historyOpen: false, settingsOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
+  setPhoneOpen: (phoneOpen) => set({ phoneOpen, historyOpen: false, settingsOpen: false, mpOpen: false, trainingOpen: false, context: null }),
+  setTrainingOpen: (trainingOpen) => set({ trainingOpen, historyOpen: false, settingsOpen: false, mpOpen: false, phoneOpen: false, context: null }),
+  setAiToolsOpen: (aiToolsOpen) => set({ aiToolsOpen, historyOpen: false, settingsOpen: false, mpOpen: false, phoneOpen: false, trainingOpen: false, context: null }),
   setQuickRecordOpen: (quickRecordOpen) => set({ quickRecordOpen }),
-  setContext: (context) => set({ context, fileOpen: false, historyOpen: false }),
+  setContext: (context) => set({ context, historyOpen: false }),
 }));
 
 // Dev/e2e handle, like store.ts's __moshStore: the Booth view has no menu entry while its

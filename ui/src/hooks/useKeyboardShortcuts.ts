@@ -9,6 +9,7 @@ import { unshiftForQwerty } from "../interaction/qwertyMidi";
 import { qwertyState } from "./useQwertyMidi";
 import { useLive } from "../liveState";
 import { useV3 } from "../v3/shellState";
+import { SHELL_MENU_ACTIONS } from "../v3/nativeMenu";
 import { editorKeyFocused } from "./editorFocus";
 import { isTextEntryElement, keyRebindRecording, textEntryFocused } from "../interaction/textEntry";
 
@@ -19,7 +20,10 @@ const ctx = (): ActionCtx => ({ store: useStore.getState(), pickFiles, pickSaveF
 // is deliberately NOT in this set: the transport menu item carries NO Space
 // key-equivalent (a modifier-less equivalent would hijack the key from the DOM), so
 // Space must be handled right here — see MenuController.cpp's transportPlayPause.
-const NATIVE_MENU_ACTIONS = new Set<string>([EA.UNDO, EA.REDO, EA.CUT, EA.COPY, EA.PASTE, EA.SAVE]);
+//
+// SETTINGS (⌘,) joined on 2026-12-14 when the application menu gained Settings… ⌘,: the
+// menu's key-equivalent and this keydown both fired, so ⌘, opened and at once closed it.
+const NATIVE_MENU_ACTIONS = new Set<string>([EA.UNDO, EA.REDO, EA.CUT, EA.COPY, EA.PASTE, EA.SAVE, EA.SETTINGS]);
 
 // An EMPTY Moshi prompt passes Space to the transport (nothing to type yet). The classic/v2
 // composer is `.agent-composer`; the V3 dock field is `v3-moshi-field`.
@@ -340,6 +344,9 @@ export function useKeyboardShortcuts() {
     return onEvent("mosh_menu", (raw) => {
       const p = (raw ?? {}) as { action?: ActionId; file?: string };
       if (!p.action) return;
+      // The shell's own intents (New Vocal Song, Full Studio, the checklist, Settings) are
+      // handled by useV3NativeMenu (v3/nativeMenu.ts); they are not runAction ids.
+      if (SHELL_MENU_ACTIONS.has(p.action)) return;
       if (forwardNativeEditAction(p.action)) return;
       if (TEXT_EDIT_MENU_ACTIONS.has(p.action) && editKeysOwnedByField()) {
         textFieldEdit(p.action);

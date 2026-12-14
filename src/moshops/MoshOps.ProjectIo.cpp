@@ -2252,4 +2252,65 @@ juce::var MoshOps::cmdSaveAs (const juce::var& args)
     return okResult ("save_as", var (data));
 }
 
+// Friends round 2 (2026-12-14): the V3 song title is a rename field. rename_project { name }
+// renames the song's file on disk, next to where it is, keeping its extension (a legacy
+// .tracktionedit stays one): the song is saved under the new name by the save_as path (which
+// carries the render artifacts, the consolidated audio and the agent-memory sidecar), then
+// the old file goes to the Trash. Not an undo step (a file operation, like save_as); the
+// undo history is untouched. Refused: an empty name, a name another file already has, and
+// during a shared (multiplayer) session, where the song's path is the stem base both sides use.
+juce::var MoshOps::cmdRenameProject (const juce::var& args)
+{
+    const auto raw = args.getProperty ("name", var()).toString().trim();
+    auto fail = [&] (const String& why)
+    {
+        logLine ("rename_project", args, false, why, false);
+        return errResult ("rename_project", why);
+    };
+    if (raw.isEmpty()) return fail ("give the song a name");
+    if (lockManager_.isActive()) return fail ("leave the shared session before renaming the song");
+
+    const auto oldFile = eng.editFile();
+    const auto legal = File::createLegalFileName (raw).trim();
+    if (legal.isEmpty() || legal == "." || legal == "..") return fail ("that name cannot be a file name");
+    const auto extension = oldFile.getFileExtension().isNotEmpty() ? oldFile.getFileExtension()
+                                                                   : String (projectname::kProjectExtension);
+    const auto target = oldFile.getParentDirectory().getChildFile (legal + extension);
+
+    auto data = [&] (const File& file)
+    {
+        auto* o = new DynamicObject();
+        o->setProperty ("file", file.getFullPathName());
+        o->setProperty ("name", file.getFileNameWithoutExtension());
+        return var (o);
+    };
+    if (target == oldFile)
+    {
+        logLine ("rename_project", args, true, {}, false);
+        return okResult ("rename_project", data (oldFile));   // same name: nothing to do
+    }
+    // A different file already there is never overwritten. (A case-only change on a
+    // case-insensitive disk names the song's own file: that one is allowed.)
+    if (target.exists() && ! target.getFullPathName().equalsIgnoreCase (oldFile.getFullPathName()))
+        return fail ("a song called \"" + legal + "\" is already there");
+
+    const bool caseOnly = target.getFullPathName().equalsIgnoreCase (oldFile.getFullPathName());
+    auto saveArgs = new DynamicObject();
+    saveArgs->setProperty ("file", target.getFullPathName());
+    const auto saved = cmdSaveAs (var (saveArgs));
+    if (! (bool) saved.getProperty ("ok", false))
+        return fail ("could not save the song under the new name: " + saved.getProperty ("error", var()).toString());
+
+    // The old file goes to the Trash (recoverable), never deleted. A case-only rename on a
+    // case-insensitive disk wrote over the same file: nothing to trash.
+    if (! caseOnly && oldFile.existsAsFile() && oldFile != eng.editFile())
+        if (! (renameTrash_ ? renameTrash_ (oldFile) : oldFile.moveToTrash()))
+            logLine ("rename_project", args, true, "the old file could not be moved to the Trash: " + oldFile.getFullPathName(), false);
+
+    refreshMpStemDir();
+    emitSnapshotInvalidated();
+    logLine ("rename_project", args, true, {}, false);
+    return okResult ("rename_project", data (eng.editFile()));
+}
+
 } // namespace mosh

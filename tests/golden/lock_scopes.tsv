@@ -188,6 +188,7 @@ remove_time_sig_change	SessionGlobal
 remove_track	Track
 rename_bus	SessionGlobal
 rename_clip	Clip
+rename_project	Unguarded
 rename_section	SessionGlobal
 rename_track	Track
 render_ahead_arm	Clip

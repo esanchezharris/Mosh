@@ -144,14 +144,14 @@ describe("v3 Phone launcher", () => {
   });
 
   it("is mutually exclusive with the multiplayer and history overlays", () => {
-    useV3.setState({ phoneOpen: false, mpOpen: true, historyOpen: true, fileOpen: true, settingsOpen: true });
+    useV3.setState({ phoneOpen: false, mpOpen: true, historyOpen: true, settingsOpen: true });
     act(() => useV3.getState().setPhoneOpen(true));
-    expect(useV3.getState()).toMatchObject({ phoneOpen: true, mpOpen: false, historyOpen: false, fileOpen: false, settingsOpen: false });
+    expect(useV3.getState()).toMatchObject({ phoneOpen: true, mpOpen: false, historyOpen: false, settingsOpen: false });
     act(() => useV3.getState().setMpOpen(true));
     expect(useV3.getState()).toMatchObject({ phoneOpen: false, mpOpen: true });
     act(() => useV3.getState().setPhoneOpen(true));
     act(() => useV3.getState().setHistoryOpen(true));
     expect(useV3.getState()).toMatchObject({ phoneOpen: false, historyOpen: true });
-    act(() => useV3.setState({ mpOpen: false, historyOpen: false, fileOpen: false, settingsOpen: false }));
+    act(() => useV3.setState({ mpOpen: false, historyOpen: false, settingsOpen: false }));
   });
 });

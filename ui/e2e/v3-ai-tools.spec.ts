@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { bootV3, commandTrace } from "./helpers";
+import { bootV3, commandTrace, nativeMenu } from "./helpers";
 
 // Optional AI tools (docs/AI-TOOLS-OPTIONAL-BRIEF-2026-11-02.md). A friend's Mac has no
 // Python, no Beatbox venv and no Stable Audio 3 (?mockAiTools=off): nothing generative is
@@ -65,8 +65,7 @@ test("the dock's 'That needs AI tools' reply opens the setup; Settings then offe
   await expect(browser.getByTestId("sample-sketch-beatbox").first()).toBeVisible();
 
   // Settings → AI tools: On, with Remove; removing hides Beatbox → beat again.
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-open-settings").click();
+  await nativeMenu(page, "open_settings");   // Mosh › Settings… ⌘, (the native menu bar)
   const row = page.getByTestId("v3-ai-tools-settings");
   await expect(page.getByTestId("v3-ai-tools-state")).toHaveText("On");
   await row.getByTestId("v3-ai-tools-remove").click();

@@ -26,6 +26,12 @@
   padding: 2px; border: none; background: transparent; color: inherit; cursor: pointer;
 }
 .v3-shell .sess-trig b { font-size: 13px; font-weight: 600; }
+.v3-shell .sess-title-input {
+  font: inherit; font-size: 13px; font-weight: 600; color: inherit;
+  padding: 1px 4px; min-width: 120px; border-radius: 5px;
+  border: 1px solid var(--fog-line); background: var(--surface2);
+}
+.v3-shell .sess-title-input:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 1px; }
 .v3-shell .sess-trig .caret {
   width: 0; height: 0;
   border-left: 3.5px solid transparent; border-right: 3.5px solid transparent;

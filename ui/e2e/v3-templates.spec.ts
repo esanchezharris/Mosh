@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3 } from "./helpers";
+import { bootV3, enterBooth, nativeMenu } from "./helpers";
 
 // Ported from templates.spec.ts. The old spec drove the classic shell's Settings → template
 // picker (skin + theme + accent per template, per-DAW clip gestures, dock restructure) — all
@@ -54,16 +54,17 @@ test("the stored template choice survives a reload (V3 never clobbers it)", asyn
   await expect(page.locator("html")).toHaveAttribute("data-skin", "mosh");
 });
 
-test("File → Templates → Full Studio puts the workspace back and shows it checked", async ({ page }) => {
+// File › Templates › Full Studio is a native menu item now (no checkmark: it would need a
+// menu-bar rebuild per posture change, see MenuController.cpp).
+test("File → Templates → Full Studio puts the workspace back, from the Booth and from the Mixer", async ({ page }) => {
   await bootV3(page);
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-templates").hover();
-  const full = page.getByTestId("v3-template-studio");
-  await expect(full).toBeVisible();
-  await full.click();
+  await enterBooth(page);
+  await expect(page.getByTestId("v3-arrangement")).toHaveCount(0);           // anti-vacuity: the Booth hides it
+  await nativeMenu(page, "template_studio");
   await expect(page.getByTestId("v3-arrangement")).toBeVisible();
 
-  await page.getByTestId("v3-file-trigger").click();
-  await page.getByTestId("v3-templates").hover();
-  await expect(page.getByTestId("v3-template-studio").locator(".check")).toBeVisible();
+  await page.getByTestId("v3-rail-mixer").click();
+  await expect(page.getByTestId("v3-arrangement")).toHaveCount(0);
+  await nativeMenu(page, "template_studio");
+  await expect(page.getByTestId("v3-arrangement")).toBeVisible();
 });

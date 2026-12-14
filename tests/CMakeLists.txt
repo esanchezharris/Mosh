@@ -12,6 +12,8 @@ target_sources(MoshTests PRIVATE
     test_utf8_literals.cpp
     # N1 — the macOS menu bar rebuilds only when File > Open Recent changed.
     test_recent_menu_signature.cpp
+    # The menu bar's model: menus, order, key equivalents, intents (src/app/MenuModel.h).
+    test_menu_model.cpp
     test_session_paths.cpp
     test_audio_device_startup.cpp
     test_webview_camera_permission.cpp
