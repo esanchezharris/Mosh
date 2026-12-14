@@ -43,7 +43,7 @@ test("pauses polling on a visibility event and refreshes before enabling control
     expect(fixture.polls).toBe(before);
     fixture.state = { ...fixture.state, recording: true, phase: "recording" };
     await page.evaluate(() => { Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" }); document.dispatchEvent(new Event("visibilitychange")); });
-    await expect(page.locator("#again")).toHaveAccessibleName("Redo current recording");
+    await expect(page.locator("#again")).toHaveAccessibleName("Delete & redo current recording");
     expect(fixture.polls).toBeGreaterThan(before);
   });
 });

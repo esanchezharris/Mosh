@@ -21,7 +21,7 @@ import { RecordingSetup, __resetLaunchForTests } from "./RecordingSetup";
 import { PROGRESS_KEY, __resetStartMemoryForTests, useStartMemory } from "./startMemory";
 import { __resetBeatSuggestForTests, __setBeatListenForTests, notifyAudioImported, offerToBeatStep } from "./beatSuggestStore";
 import { __resetScalePreviewForTests } from "./scalePreview";
-import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests } from "./speakerGuard";
+import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests, hearOverSpeakersNote } from "./speakerGuard";
 import { toggleHearTrack } from "./Arrangement";
 
 // The first-run checklist against an in-test FAKE ENGINE: a plain object whose exec mutates it and
@@ -1083,7 +1083,9 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     const opts: EngineOpts = { output: "MacBook Pro Speakers" };
     await boot(opts);
     await click("v3-check-item-voice");
-    await click("v3-check-monitor");                 // on, over speakers: their call
+    await click("v3-check-monitor");                 // over speakers: the first click only warns
+    expect(takes().monitor).toBe("off");
+    await click("v3-check-monitor");                 // the second turns it on: their call
     expect(takes().monitor).toBe("automatic");
     await click("v3-check-monitor");                 // and off again
     expect(takes().monitor).toBe("off");
@@ -1116,9 +1118,16 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     expect(takes().monitor).toBe("off");
   });
 
-  it("the HEAR switch turned on over speakers stands the guard down, and the next unplug re-arms it", async () => {
+  it("the HEAR switch turned on over speakers (two clicks) stands the guard down, and the next unplug re-arms it", async () => {
     const opts: EngineOpts = { output: "MacBook Pro Speakers" };
     await boot(opts);
+    const from = engine.calls.length;
+    await act(async () => { await toggleHearTrack({ id: takes().id, monitor: "off" }); });
+    await settle();
+    // Friends round 2: the first click over speakers sends nothing and says why.
+    expect(argsOf("set_input_monitor", from)).toEqual([]);
+    expect(takes().monitor).toBe("off");
+    expect(useStore.getState().lastError).toBe(hearOverSpeakersNote("MacBook Pro Speakers"));
     await act(async () => { await toggleHearTrack({ id: takes().id, monitor: "off" }); });
     await settle();
     expect(takes().monitor).toBe("automatic");       // left on: the singer chose it

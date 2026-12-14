@@ -730,6 +730,10 @@ export type Transport = {
   looping: boolean;
   loopStart: number;
   loopEnd: number;
+  /** Friends round 2 (additive): where play starts / where Stop returns, in seconds. The
+   *  engine's insert marker while playing or recording, the playhead when stopped. Absent
+   *  from an older backend: read it as `startMarker ?? position`. */
+  startMarker?: number;
 };
 
 // Current audio-device selection summary (snapshot.audio) — the settings edit form.

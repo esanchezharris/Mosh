@@ -31,7 +31,10 @@
       - After the fallback `getAudioDeviceSetup().outputDeviceName` -- and so
         `snapshot.audio.outputDevice` -- names the fallback device. Nothing told the UI.
       - When the lost device comes back, the open device is still listed, so JUCE does
-        nothing: Mosh stays on the speakers until the user picks the headphones again.
+        nothing on its own. Mosh puts the intended output back (planOutputRestore). Until
+        2026-12-14 the intention existed only after a hand pick in Settings, so a friend who
+        never picked stayed on the speakers after a replug; now the output JUCE lost is
+        ADOPTED as the intention when there is none (lostOutputToAdopt).
       - audio-device.xml is not rewritten by the fallback itself, but the next
         activateAudioInput / set_buffer_size writes the manager's state with the fallback
         as the chosen output, so the next launch opens the speakers even with the
@@ -207,6 +210,40 @@ enum class OutputRestore
     apply      // re-open the intended output now
 };
 
+/** What MoshOps knows when the open output may have just been lost (friends round 2,
+    2026-12-14). Gathered on the relay path, before the route is re-published. */
+struct LostOutputFacts
+{
+    juce::String previousOutput;     // the output the last audio_route published
+    juce::String currentOutput;      // what is open now
+    juce::String intendedOutput;     // the intention on file; empty = none
+    bool previousListed = true;      // the previous output is still in the type's device list
+    bool commandRunning = false;     // inside execute(): a command is switching devices
+    bool restoring = false;          // planOutputRestore's own re-open is in progress
+    bool pinnedByEnvironment = false;// MOSH_AUDIO_OUTPUT_DEVICE chose this run's device
+};
+
+/** The output to remember as the user's intention, or empty. An output that was open only
+    because launch opened it (audio-device.xml, the system default) was never an intention,
+    so on a replug planOutputRestore had nothing to put back (the owner, 2026-12-13: "replug
+    did not restore"). When JUCE LOSES the open output -- it moved to another and the old one
+    is no longer listed, which is the fallback and not a switch -- and nothing is on file, the
+    lost one becomes the intention. An explicit pick still replaces it, so this never acts
+    against a choice. Never under a command (a set_audio_device or a buffer change can swap
+    devices for its own reasons), never during the restore itself, never when the
+    environment pinned the device. On an unplug the first notification still sees the
+    headphones open (previous == current): nothing; the one after JUCE's fallback adopts. */
+[[nodiscard]] inline juce::String lostOutputToAdopt (const LostOutputFacts& f)
+{
+    if (f.previousOutput.isEmpty() || f.previousOutput == f.currentOutput)
+        return {};
+    if (f.previousListed || f.intendedOutput.isNotEmpty())
+        return {};
+    if (f.commandRunning || f.restoring || f.pinnedByEnvironment)
+        return {};
+    return f.previousOutput;
+}
+
 /** The intended output is put back whenever it is available and is not what is open --
     at launch (audio-device.xml may carry a fallback) and when a lost device returns.
     An explicit set_audio_device REPLACES the intention, so this can never undo a choice:
@@ -229,5 +266,34 @@ enum class OutputRestore
     if (f.recording || f.commandRunning)
         return OutputRestore::wait;
     return OutputRestore::apply;
+}
+
+/** A restore ASKED FOR by a click (set_audio_device {restoreIntended:true}, sent by a HEAR
+    click over the speakers; friends round 2 review, 2026-12-14). The click is not a choice
+    of device, so it goes by the same rules as the automatic restore: never during a take
+    (re-opening the device would end it), never a device whose bounded open stalled or
+    failed since it reappeared, never one that is not plugged in. Returns why not, in the
+    singer's words, or empty when it may go ahead (the caller still probes the open first).
+    `commandRunning` is ignored: the asking command is the one running. */
+[[nodiscard]] inline juce::String restoreOnRequestRefusal (OutputRestoreFacts f)
+{
+    f.commandRunning = false;
+    if (f.intendedOutput.isEmpty())
+        return "No output was chosen to switch back to";
+    if (f.intendedOutput == f.currentOutput && (f.intendedType.isEmpty() || f.intendedType == f.currentType))
+        return {};                                   // already open: nothing to refuse
+    if (f.recording)
+        return "A take is recording: Mosh switches back to " + f.intendedOutput + " when it ends";
+    if (! f.intendedListed)
+        return f.intendedOutput + " is not plugged in";
+    if (f.openTimedOut || f.failedSinceListed)
+        return f.intendedOutput + " did not open last time; pick it in Settings to try again";
+    switch (planOutputRestore (f))
+    {
+        case OutputRestore::apply:   return {};
+        case OutputRestore::wait:    return "Mosh switches back to " + f.intendedOutput + " in a moment";
+        case OutputRestore::nothing: break;
+    }
+    return "Mosh cannot switch back to " + f.intendedOutput + " now; pick it in Settings";
 }
 } // namespace mosh::audio

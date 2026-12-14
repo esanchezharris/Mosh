@@ -136,10 +136,10 @@ test("a preset set as the Lead vocal default is what New Recording Song puts on 
   await page.keyboard.press("Escape");
 
   await newRecordingSong(page);
-  await expect.poll(async () => (await snap(page)).tracks.map((t) => t.name)).toEqual(["Beat", "Lead vocal", "Lead vocal · Takes", "Ad-libs"]);
+  await expect.poll(async () => (await snap(page)).tracks.map((t) => t.name)).toEqual(["Recording", "Lead vocal", "Ad-libs", "Beat"]);
   let s = await snap(page);
   expect(presetIds(s, "Lead vocal")).toEqual(["user.my-vox", "user.my-vox", "user.my-vox"]);
-  expect(presetIds(s, "Lead vocal · Takes")).toEqual(["user.my-vox", "user.my-vox", "user.my-vox"]);
+  expect(presetIds(s, "Recording")).toEqual(["user.my-vox", "user.my-vox", "user.my-vox"]);
   expect(presetIds(s, "Ad-libs")).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);          // its own role, untouched
 
   // The first-run checklist reads it as the voice's sound, with the tuner's key controls.
@@ -169,7 +169,7 @@ test("a preset set as the Lead vocal default is what New Recording Song puts on 
   await newRecordingSong(page);
   await expect.poll(async () => presetIds(await snap(page), "Lead vocal")).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
   s = await snap(page);
-  expect(presetIds(s, "Lead vocal · Takes")).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
+  expect(presetIds(s, "Recording")).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
 });
 
 test("a chain holding a third-party plugin is not saved: the menu says why, and the engine refuses it too", async ({ page }) => {

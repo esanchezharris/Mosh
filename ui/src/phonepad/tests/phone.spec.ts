@@ -34,9 +34,9 @@ test("reconstructs the current recording target despite an earlier selection", a
   await test.step("Given an explicitly selected earlier part", async () => {
     await page.goto(`${server.url}#token=${testToken}`);
     await page.locator("#takes").selectOption("part-2");
-    await expect(page.locator("#again")).toHaveAccessibleName("Redo Part 2");
+    await expect(page.locator("#again")).toHaveAccessibleName("Delete & redo Part 2");
     fixture.state = { ...fixture.state, recording: true, playing: true, phase: "recording" };
-    await expect(page.locator("#again")).toHaveAccessibleName("Redo current recording");
+    await expect(page.locator("#again")).toHaveAccessibleName("Delete & redo current recording");
   });
   await test.step("When Again is pressed while capture runs", async () => { await page.locator("#again").click(); });
   await test.step("Then only the current capture is targeted", async () => {

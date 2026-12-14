@@ -318,3 +318,150 @@ TEST_CASE ("output restore: a timed-out open bars only THAT output", "[output-ro
     timedOut.timedOut ({});
     CHECK_FALSE (timedOut.contains ("External Headphones"));
 }
+
+// ── The lost output becomes the intention (friends round 2, 2026-12-14) ────────────────
+// The owner launched on the headphones without ever picking them in Settings, unplugged
+// them, plugged them back in, and Mosh stayed on the speakers: nothing was on file to put
+// back. These cases are the two notifications an Apple Silicon unplug produces, then the
+// replug through planOutputRestore.
+namespace
+{
+LostOutputFacts afterFallback()
+{
+    LostOutputFacts f;
+    f.previousOutput = "External Headphones";   // what the last audio_route published
+    f.currentOutput  = "MacBook Pro Speakers";  // JUCE's fallback to the system default
+    f.previousListed = false;                   // the jack's device is gone
+    return f;
+}
+}
+
+TEST_CASE ("lost output: the fallback adopts the lost headphones as the intention", "[output-route][output-restore][lost-output]")
+{
+    SECTION ("(a) unplug, first notification: the headphones are still what is open")
+    {
+        auto f = afterFallback();
+        f.currentOutput = "External Headphones";
+        CHECK (lostOutputToAdopt (f).isEmpty());
+    }
+    SECTION ("(b) after JUCE fell back, with nothing on file: adopt the headphones")
+    {
+        CHECK (lostOutputToAdopt (afterFallback()) == "External Headphones");
+    }
+    SECTION ("(c) an intention already exists: a hand pick is never replaced")
+    {
+        auto f = afterFallback();
+        f.intendedOutput = "MacBook Pro Speakers";
+        CHECK (lostOutputToAdopt (f).isEmpty());
+        f.intendedOutput = "External Headphones";
+        CHECK (lostOutputToAdopt (f).isEmpty());
+    }
+    SECTION ("(d) the previous output is still listed: a switch, not a loss")
+    {
+        auto f = afterFallback();
+        f.previousListed = true;
+        CHECK (lostOutputToAdopt (f).isEmpty());
+    }
+    SECTION ("(e) under a command, during the restore, or pinned by the environment")
+    {
+        auto f = afterFallback();
+        f.commandRunning = true;
+        CHECK (lostOutputToAdopt (f).isEmpty());
+        f = afterFallback();
+        f.restoring = true;
+        CHECK (lostOutputToAdopt (f).isEmpty());
+        f = afterFallback();
+        f.pinnedByEnvironment = true;
+        CHECK (lostOutputToAdopt (f).isEmpty());
+    }
+    SECTION ("(f) launch: nothing was published yet")
+    {
+        auto f = afterFallback();
+        f.previousOutput.clear();
+        CHECK (lostOutputToAdopt (f).isEmpty());
+    }
+}
+
+TEST_CASE ("lost output: the adopted intention puts the headphones back on replug, never mid-take", "[output-route][output-restore][lost-output]")
+{
+    // Unplug: the relay call after the fallback adopts the headphones.
+    const auto adopted = lostOutputToAdopt (afterFallback());
+    REQUIRE (adopted == "External Headphones");
+
+    // Still unplugged: nothing to restore yet.
+    OutputRestoreFacts f;
+    f.intendedType = "CoreAudio";
+    f.intendedOutput = adopted;
+    f.currentType = "CoreAudio";
+    f.currentOutput = "MacBook Pro Speakers";
+    f.audioWanted = true;
+    f.intendedListed = false;
+    CHECK (planOutputRestore (f) == OutputRestore::nothing);
+
+    // Replug: the headphones are listed again and the speakers are open -> re-open them.
+    f.intendedListed = true;
+    CHECK (planOutputRestore (f) == OutputRestore::apply);
+
+    // ...but during a take it waits for the next idle tick.
+    f.recording = true;
+    CHECK (planOutputRestore (f) == OutputRestore::wait);
+
+    // And the next unplug (headphones open again, then lost) adopts nothing new: the
+    // intention is on file, and it already names them.
+    auto again = afterFallback();
+    again.intendedOutput = adopted;
+    CHECK (lostOutputToAdopt (again).isEmpty());
+}
+
+TEST_CASE ("a HEAR click's restore request goes by the automatic restore's rules", "[output-route][output-restore][restore-request]")
+{
+    // The owner's case after the replug: the headphones are listed again, the speakers are
+    // open, and the singer clicks HEAR. The click asks for the headphones back
+    // (set_audio_device {restoreIntended:true}); native decides, not the click.
+    OutputRestoreFacts f;
+    f.intendedType = "CoreAudio";
+    f.intendedOutput = "External Headphones";
+    f.currentType = "CoreAudio";
+    f.currentOutput = "MacBook Pro Speakers";
+    f.audioWanted = true;
+    f.intendedListed = true;
+    f.commandRunning = true;              // the asking command is the one running
+    CHECK (restoreOnRequestRefusal (f).isEmpty());
+
+    SECTION ("never during a take: re-opening the device would end it")
+    {
+        f.recording = true;
+        const auto why = restoreOnRequestRefusal (f);
+        CHECK (why.startsWith ("A take is recording"));
+        CHECK (why.contains ("External Headphones"));
+    }
+    SECTION ("never a device whose bounded open stalled (AUD-017) or failed since it reappeared")
+    {
+        f.openTimedOut = true;
+        CHECK (restoreOnRequestRefusal (f).contains ("did not open last time"));
+        f.openTimedOut = false;
+        f.failedSinceListed = true;
+        CHECK (restoreOnRequestRefusal (f).contains ("did not open last time"));
+    }
+    SECTION ("not plugged in, no intention, the environment's pin, another device type: refused")
+    {
+        auto unplugged = f;
+        unplugged.intendedListed = false;
+        CHECK (restoreOnRequestRefusal (unplugged) == "External Headphones is not plugged in");
+        auto none = f;
+        none.intendedOutput = {};
+        CHECK (restoreOnRequestRefusal (none).isNotEmpty());
+        auto pinned = f;
+        pinned.pinnedByEnvironment = true;
+        CHECK (restoreOnRequestRefusal (pinned).isNotEmpty());
+        auto otherType = f;
+        otherType.intendedType = "Aggregate";
+        CHECK (restoreOnRequestRefusal (otherType).isNotEmpty());
+    }
+    SECTION ("already open: nothing to refuse")
+    {
+        f.currentOutput = f.intendedOutput;
+        f.recording = true;
+        CHECK (restoreOnRequestRefusal (f).isEmpty());
+    }
+}

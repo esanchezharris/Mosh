@@ -348,12 +348,18 @@ TEST_CASE ("loop: count-in, and the sentences Keep / Again answer with", "[recor
     REQUIRE_FALSE (loopInCountIn (false, 1.5, 2.0));   // not recording: never a count-in
 
     REQUIRE (loopLandingError ({}) == "Nothing was captured");
-    REQUIRE (loopLandingError ("Lead vocal") == "The take landed on \"Lead vocal\", not the Takes lane");
+    REQUIRE (loopLandingError ("Lead vocal") == "The take landed on \"Lead vocal\", not the recording lane");
+    // Named by the lane's own track name: a friends-build song has no "Takes lane" (round 2
+    // renamed it "Recording"), and an older song's is "<Lead> · Takes".
+    REQUIRE (loopLandingError ("Lead vocal", "Recording") == "The take landed on \"Lead vocal\", not \"Recording\"");
 
     REQUIRE (loopCountInRefusal().startsWith ("Still counting in"));
     REQUIRE (loopCountInRefusal().endsWith ("wait for the downbeat"));
-    REQUIRE (loopNoInputReason().startsWith ("The Takes lane has no usable input"));
-    REQUIRE (loopStartFailedReason() == "Recording did not start on the Takes lane");
+    REQUIRE (loopNoInputReason ("Recording").startsWith ("\"Recording\" has no usable input"));
+    REQUIRE (loopNoInputReason ({}).startsWith ("The recording lane has no usable input"));
+    REQUIRE_FALSE (loopNoInputReason ("Recording").contains ("Takes lane"));
+    REQUIRE (loopStartFailedReason ("Recording") == "Recording did not start on \"Recording\"");
+    REQUIRE (loopStartFailedReason ({}) == "Recording did not start on the recording lane");
 }
 
 TEST_CASE ("track input: an unpaired track takes its input literally", "[recording][input-pair]")
@@ -572,4 +578,45 @@ TEST_CASE ("the monitor mode a track reports: its input, else what is queued, el
     // Its own input always wins: that is the device it is heard through.
     REQUIRE (reportedMonitorMode<Mode> (Mode::on, Mode::off, Mode::off, Mode::automatic) == Mode::on);
     REQUIRE (reportedMonitorMode<Mode> (Mode::automatic, none, Mode::off, Mode::off) == Mode::automatic);
+}
+
+// ── Friends round 2: Again deletes the pass; Record starts where the producer seeked ──
+TEST_CASE ("again: an id naming a pass that is not in the song reads as no target", "[recording][loop-again]")
+{
+    using mosh::recording::LoopPassRef;
+    using mosh::recording::loopLiveId;
+    const std::vector<LoopPassRef> passes { { "p1", 1 }, { "p3", 3 }, { "p2", 2 } };
+
+    SECTION ("a pass in the song is reported as it is")
+    {
+        CHECK (loopLiveId ("p3", passes) == "p3");
+        CHECK (loopLiveId ("p1", passes) == "p1");
+    }
+    SECTION ("a deleted pass is reported as none, never as another pass (a keeper must not become the target)")
+    {
+        CHECK (loopLiveId ("p4", passes).isEmpty());
+    }
+    SECTION ("nothing in the song: none")
+    {
+        CHECK (loopLiveId ("p1", {}).isEmpty());
+    }
+    SECTION ("an unset id stays unset")
+    {
+        CHECK (loopLiveId ({}, passes).isEmpty());
+    }
+    SECTION ("the Undo case: the same id reads live again once its pass is back")
+    {
+        auto restored = passes;
+        restored.push_back ({ "p4", 4 });
+        CHECK (loopLiveId ("p4", restored) == "p4");
+    }
+}
+
+TEST_CASE ("record from the playhead: a marker-moving seek moves the loop cursor, only when it may", "[recording][loop-seek]")
+{
+    using mosh::recording::loopCursorFollowsSeek;
+    CHECK (loopCursorFollowsSeek (/*recording=*/ false, /*engaged=*/ true,  /*markerMoved=*/ true));
+    CHECK_FALSE (loopCursorFollowsSeek (true,  true,  true));    // a pass in flight owns the cursor
+    CHECK_FALSE (loopCursorFollowsSeek (false, false, true));    // no loop pair, no cursor
+    CHECK_FALSE (loopCursorFollowsSeek (false, true,  false));   // keepMarker playhead drag
 }

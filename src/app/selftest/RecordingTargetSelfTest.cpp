@@ -194,16 +194,20 @@ void runKeepOwner (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallb
         const auto again = command (ops, "loop_again", object ({ { "targetId", passIds[1] } }));
         const auto againData = dataOf (again);
         check (ok (again) && (bool) againData.getProperty ("applied", false),
-               "loop_again commits the reject (applied:true) with no device" + why (again));
+               "loop_again commits the delete (applied:true) with no device" + why (again));
         check (againData.hasProperty ("restarted") && ! (bool) againData.getProperty ("restarted", true)
                    && againData.getProperty ("reason", var()).toString().isNotEmpty(),
                "loop_again says recording did not restart, and why ("
                    + againData.getProperty ("reason", var()).toString() + ")");
         check (againData.getProperty ("currentId", var()).toString().isEmpty() && ! againData.hasProperty ("recordTarget"),
                "loop_again names no pass and no record target when nothing rolled");
-        check (partNamed (ops, passIds[1]).getProperty ("trackId", var()).toString() == takes
-                   && (bool) partNamed (ops, passIds[1]).getProperty ("rejected", false),
-               "the redone take stays on Takes, rejected");
+        // Friends round 2: Again deletes the pass from the song (its WAV stays on disk).
+        check (partNamed (ops, passIds[1]).isVoid()
+                   && againData.getProperty ("deletedId", var()).toString() == passIds[1]
+                   && againData.getProperty ("rejectedId", var()).toString() == passIds[1],
+               "the redone take is deleted from the song, and the result names it (deletedId, rejectedId)");
+        check (partNamed (ops, passIds[0]).getProperty ("trackId", var()).toString() == lead,
+               "the kept take is untouched on the Lead vocal");
         check (revisionOf (ops) == revisionBeforeAgain + 1, "loop_again is exactly one undo transaction");
         check (! (bool) ops.snapshot().getProperty ("transport", var()).getProperty ("recording", true),
                "nothing is recording at the end");
@@ -515,6 +519,41 @@ void runAudioRoute (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCall
     check (after.getProperty ("outputRoute", var()).toString() == "unknown" && ! after.hasProperty ("intendedOutputDevice"),
            "the snapshot is unchanged: still unknown, still no intended output");
     check (! ops.outputRouteWatcherActiveForTest(), "still no watcher after the refused pick");
+
+    // Friends round 2 (START-speakers): the output JUCE LOSES becomes the intention when none
+    // is on file, so a replug puts it back. Driven through the same decision the relay path
+    // runs (MoshOps::adoptLostOutputIfDue), with the facts handed in: no CoreAudio here, and
+    // the re-open itself is Catch2's (test_output_route.cpp) and the live smoke's.
+    section ("AUD-ROUTE: the lost output becomes the intention (headless decision seam)");
+    {
+        const int rev = revisionOf (ops);
+        const auto logBefore = eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString();
+        check (ops.adoptLostOutputForTest ("External Headphones", "External Headphones", {}).isEmpty(),
+               "unplug, first notification (the headphones still open): nothing adopted");
+        check (! intent.existsAsFile(), "...and nothing written");
+        check (ops.adoptLostOutputForTest ("External Headphones", "MacBook Pro Speakers", { "MacBook Pro Speakers" }).isEmpty() == false,
+               "after the fallback to the speakers, with the headphones gone and nothing on file: adopted");
+        check (intent.existsAsFile(), "audio-output-intent.json was written in this session's own directory");
+        const auto parsed = juce::JSON::parse (intent);
+        check (parsed.getProperty ("outputDevice", var()).toString() == "External Headphones"
+                   && (bool) parsed.getProperty ("implicit", false),
+               "it names the headphones and says the choice was implicit (" + intent.loadFileAsString().trim() + ")");
+        check (ops.snapshot().getProperty ("audio", var()).getProperty ("intendedOutputDevice", var()).toString() == "External Headphones",
+               "snapshot.audio.intendedOutputDevice names the lost headphones");
+        check (ops.adoptLostOutputForTest ("USB Interface", "MacBook Pro Speakers", { "MacBook Pro Speakers" }).isEmpty(),
+               "a later loss adopts nothing new: the intention on file wins (as a hand pick would)");
+        check (ops.adoptLostOutputForTest ("MacBook Pro Speakers", "External Headphones",
+                                           { "MacBook Pro Speakers", "External Headphones" }).isEmpty(),
+               "a switch between two listed outputs is not a loss");
+        check (revisionOf (ops) == rev, "no undo transaction");
+        const auto logAfter = eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString();
+        check (logAfter.substring (logBefore.length()).contains ("restoredIntended") == false,
+               "headless, no restore was attempted (no watcher, no device)");
+        ops.forgetIntendedOutputForTest();
+        check (! intent.existsAsFile()
+                   && ! ops.snapshot().getProperty ("audio", var()).hasProperty ("intendedOutputDevice"),
+               "cleanup: the intention is forgotten again for the sections after this one");
+    }
 }
 } // namespace
 

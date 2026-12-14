@@ -71,8 +71,8 @@ export async function askForMic(known: MicState = "unknown"): Promise<{ status: 
   return { status, proceed: status !== "not-determined" };
 }
 
-/** A new song from the recording template: Beat, Lead vocal with its Takes lane (armed,
- *  heard live through Tuned Lead) and Ad-libs. Returns true when the song is in place. One at a time. */
+/** A new song from the recording template, top to bottom: Recording (the Lead vocal's armed
+ *  takes lane, heard live through Tuned Lead), Lead vocal, Ad-libs and Beat. Returns true when the song is in place. One at a time. */
 export async function createRecordingSong(): Promise<boolean> {
   const memory = useStartMemory.getState();
   if (memory.settingUp) return false;

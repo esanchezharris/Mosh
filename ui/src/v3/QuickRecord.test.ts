@@ -64,7 +64,7 @@ describe("quick record — pure rules", () => {
   });
 
   it("the status line: a pad's answer first, then the block reason, the count-in, the take count", () => {
-    expect(quickStatusText(undefined, null)).toContain("no Takes lane");
+    expect(quickStatusText(undefined, null)).toContain("no recording lane");
     expect(quickStatusText(loopState(), null)).toBe("No takes yet");
     expect(quickStatusText(loopState({ contributions: [part("p1", "Part 1", { keeper: true })] }), null)).toBe("Take 1 · 1 kept");
     expect(quickStatusText(rolling({ phase: "count_in" }), null)).toBe("Counting in");
@@ -205,7 +205,7 @@ describe("quick record — the strip", () => {
       expect(calls, "Record must not set up or create anything").toEqual([]);
       const setup = el("v3-quick-setup")!;
       expect(setup.textContent).toBe("Set up takes on Lead vocal");
-      expect(status().textContent).toContain("no Takes lane");
+      expect(status().textContent).toContain("no recording lane");
       await act(async () => { setup.click(); });
       expect(calls[0]).toEqual({ command: "loop_setup", args: { trackId: "11" } });
       expect(calls.some((c) => c.command === "loop_record" || c.command === "create_track")).toBe(false);
@@ -260,13 +260,13 @@ describe("quick record — the strip", () => {
 
     it("a start that did not roll (ok:true, applied:false) is an error, not a success", async () => {
       answer = (command) => ({ ok: true, command, data: {
-        applied: false, currentId: null, reason: "Recording did not start on the Takes lane",
-        detail: "Not recording: Recording did not start on the Takes lane",
+        applied: false, currentId: null, reason: "Recording did not start on \"Recording\"",
+        detail: "Not recording: Recording did not start on \"Recording\"",
       } });
       render(snapshot(loopState()));
       await act(async () => { pad("record").click(); });
-      expect(status().textContent).toBe("Not recording: Recording did not start on the Takes lane");
-      expect(useStore.getState().lastError).toBe("Not recording: Recording did not start on the Takes lane");
+      expect(status().textContent).toBe("Not recording: Recording did not start on \"Recording\"");
+      expect(useStore.getState().lastError).toBe("Not recording: Recording did not start on \"Recording\"");
     });
 
     it("a Keep that kept but could not roll again says so in both places", async () => {

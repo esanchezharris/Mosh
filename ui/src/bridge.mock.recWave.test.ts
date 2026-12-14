@@ -94,7 +94,10 @@ describe("bridge mock: the rec_wave rail", () => {
     expect(afterAgain.length).toBeGreaterThan(0);
     expect(afterAgain[0].from).toBe(0);
     expect(ended()).toBe(0);
-    expect((await clipsOn(takesId)).map((c) => c.sourceFile)).toEqual([fileB]);  // redone: stays on Takes
+    // Again deleted the redone pass from the song; its file is named in the result (kept
+    // on disk for Undo) and an Undo would bring the clip back with it.
+    expect((await clipsOn(takesId)).map((c) => c.sourceFile)).toEqual([]);
+    expect(data(again).file).toBe(fileB);
 
     await exec("loop_stop");
     expect(ended()).toBe(1);

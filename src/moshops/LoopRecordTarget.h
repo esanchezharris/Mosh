@@ -150,11 +150,19 @@ inline LoopClaimPlan planLoopClaim (const LoopClaimRequest& request)
     return plan;
 }
 
-/** The claim found no wave input for Takes. */
-inline juce::String loopNoInputReason()
+/** The recording lane, as the singer sees it: its own track name ("Recording" in a
+    friends-build song, "<Lead> · Takes" in an older one), never a "Takes lane" they cannot
+    find (friends round 2 renamed the template's lane). */
+inline juce::String loopLaneLabel (const juce::String& takesName)
 {
-    return juce::String (juce::CharPointer_UTF8 (
-        "The Takes lane has no usable input \xe2\x80\x94 pick one in the track's In menu"));
+    return takesName.isNotEmpty() ? "\"" + takesName + "\"" : juce::String ("The recording lane");
+}
+
+/** The claim found no wave input for Takes. */
+inline juce::String loopNoInputReason (const juce::String& takesName)
+{
+    return loopLaneLabel (takesName) + juce::String (juce::CharPointer_UTF8 (
+        " has no usable input \xe2\x80\x94 pick one in the track's In menu"));
 }
 
 /** The tracks a claim writes to, in the order it writes: every track it disarms, then the
@@ -172,9 +180,10 @@ inline std::vector<juce::String> loopClaimTouchedTracks (const LoopClaimPlan& pl
 }
 
 /** startRecord() returned but the transport, or the Takes input, is not recording. */
-inline juce::String loopStartFailedReason()
+inline juce::String loopStartFailedReason (const juce::String& takesName)
 {
-    return "Recording did not start on the Takes lane";
+    return takesName.isNotEmpty() ? "Recording did not start on \"" + takesName + "\""
+                                  : juce::String ("Recording did not start on the recording lane");
 }
 
 /** Keep / Again pressed inside the count-in: there is no take yet to keep or redo. */
@@ -202,11 +211,12 @@ inline bool loopCountInJustEnded (bool wasCountingIn, bool countingInNow)
 
 /** Why Keep / Again found no pass after the stop. With the claim in place a take cannot
     land off Takes; if it ever does, say where it went instead of "Nothing was captured". */
-inline juce::String loopLandingError (const juce::String& landedOnTrackName)
+inline juce::String loopLandingError (const juce::String& landedOnTrackName, const juce::String& takesName = {})
 {
     if (landedOnTrackName.isEmpty())
         return "Nothing was captured";
-    return "The take landed on \"" + landedOnTrackName + "\", not the Takes lane";
+    return "The take landed on \"" + landedOnTrackName + "\", not "
+         + (takesName.isNotEmpty() ? "\"" + takesName + "\"" : juce::String ("the recording lane"));
 }
 
 // ── set_track_input on a Lead / Takes pair ──────────────────────────────────────────────

@@ -4,7 +4,7 @@ import { bootV3Start } from "./helpers";
 // The first-beat pop-up (ui/src/v3/BeatSuggestModal.tsx + beatSuggestStore.ts): the first
 // beat that comes into a song is listened to, and a dialog proposes its tempo and key.
 // Against the in-memory mock on a fresh-install session (?mockSeed=fresh: the recording
-// template Beat / Lead vocal / Lead vocal · Takes / Ad-libs, no audio yet), with the
+// template Recording / Lead vocal / Ad-libs / Beat, no audio yet), with the
 // first-run checklist CLOSED unless a test says otherwise: while its Beat step is open the
 // checklist takes the drop for itself and shows the same form inline.
 //
@@ -46,8 +46,8 @@ const modal = (page: Page) => page.getByTestId("v3-beat-suggest");
 const line = (page: Page) => page.getByTestId("v3-beat-suggest-line");
 const accept = (page: Page) => page.getByTestId("v3-beat-suggest-accept");
 const keep = (page: Page) => page.getByTestId("v3-beat-suggest-keep");
-const errbar = (page: Page) => page.locator(".v2-errbar");
-/** A row by its exact track name ("Lead vocal" is also the start of "Lead vocal · Takes"). */
+const errbar = (page: Page) => page.getByTestId("v3-notice").locator(".v3-notice-text");
+/** A row by its exact track name. */
 async function row(page: Page, name: string) {
   return page.locator(`[data-testid="v3-track"][data-track-id="${named(await snap(page), name).id}"]`);
 }
@@ -58,7 +58,7 @@ async function bootClosed(page: Page, opts: { fault?: string } = {}): Promise<Sn
   await page.getByTestId("v3-check-dismiss").click();
   await expect(page.getByTestId("v3-checklist")).toHaveCount(0);
   const s = await snap(page);
-  expect(s.tracks.map((t) => t.name)).toEqual(["Beat", "Lead vocal", "Lead vocal · Takes", "Ad-libs"]);
+  expect(s.tracks.map((t) => t.name)).toEqual(["Recording", "Lead vocal", "Ad-libs", "Beat"]);
   expect(s.tracks.every((t) => t.clips.length === 0)).toBe(true);
   return s;
 }
@@ -106,12 +106,12 @@ test("the first beat dropped on the Beat lane asks once: Suggested 88 BPM, F min
   await expect(keep(page)).toHaveText("Keep current");
   await expect(keep(page)).toBeFocused();                 // the choice that changes nothing
   // The lanes whose tuning will follow are named; the beat is on Beat, which is not tuned.
-  await expect(page.getByTestId("v3-beat-suggest-tuner")).toHaveText("The tuning on Lead vocal and Lead vocal · Takes follows this key.");
+  await expect(page.getByTestId("v3-beat-suggest-tuner")).toHaveText("The tuning on the Lead vocal and Recording tracks follows this key.");
   await expect(page.getByTestId("v3-beat-suggest-tuned")).toHaveCount(0);
 
   // It landed on Beat, where it was dropped, and listening changed nothing else.
   let s = await snap(page);
-  expect(clipCounts(s)).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 0 });
+  expect(clipCounts(s)).toEqual({ Beat: 1, "Lead vocal": 0, Recording: 0, "Ad-libs": 0 });
   expect(s.session).toMatchObject({ tempo: before.session.tempo, key: { explicit: false } });
   expect(tunerKey(named(s, "Lead vocal"))).toEqual(tunerKey(named(before, "Lead vocal")));
 
@@ -140,7 +140,7 @@ test("Accept sets the tempo, the song's key and the tuner on Lead and Takes; one
   expect(s.session.tempo).toBe(88);
   expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
   expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: F, scale: MINOR });
+  expect(tunerKey(named(s, "Recording"))).toEqual({ key: F, scale: MINOR });
   // No loop change from the pop-up.
   expect(s.transport).toMatchObject({ looping: before.transport.looping, loopStart: before.transport.loopStart, loopEnd: before.transport.loopEnd });
   await expect(errbar(page)).toHaveCount(0);
@@ -154,7 +154,7 @@ test("Accept sets the tempo, the song's key and the tuner on Lead and Takes; one
   s = await snap(page);
   expect(s.session.tempo).toBe(before.session.tempo);
   expect(tunerKey(named(s, "Lead vocal"))).toEqual(tunerBefore);
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual(tunerBefore);
+  expect(tunerKey(named(s, "Recording"))).toEqual(tunerBefore);
   expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });   // a preference: it stays
   expect(named(s, "Beat").clips).toHaveLength(1);
   await expect(page.getByTestId("v3-check-item-beat")).toHaveAttribute("data-state", "todo");
@@ -209,7 +209,7 @@ test("÷2 and an edited key are what Accept applies", async ({ page }) => {
   expect(s.session.tempo).toBe(44);
   expect(s.session.key).toEqual({ tonic: "G", mode: "major", explicit: true });
   expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: G, scale: MAJOR });
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: G, scale: MAJOR });
+  expect(tunerKey(named(s, "Recording"))).toEqual({ key: G, scale: MAJOR });
 });
 
 test("a key heard by a hair (?mockFault=key-unsure): the line asks, the menus still fill, and Accept writes that key everywhere; both menus stay editable", async ({ page }) => {
@@ -224,7 +224,7 @@ test("a key heard by a hair (?mockFault=key-unsure): the line asks, the menus st
   const s = await snap(page);
   expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
   expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
-  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: F, scale: MINOR });
+  expect(tunerKey(named(s, "Recording"))).toEqual({ key: F, scale: MINOR });
   // The checklist's Beat step now reads the accepted key, and both menus are live.
   await page.getByTestId("v3-file-trigger").click();
   await page.getByTestId("v3-open-checklist").click();
@@ -453,7 +453,7 @@ test("with the checklist's Beat step open a drop on a lane lands where it is dro
   await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, F minor");
   await expect(modal(page)).toHaveCount(0);
   await expect(page.locator(".scrim")).toHaveCount(0);
-  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 1 });
+  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, Recording: 0, "Ad-libs": 1 });
 });
 
 test("with the Beat step open the sample browser's Import is the checklist's beat too: on the Beat track, its inline card, no pop-up", async ({ page }) => {
@@ -466,7 +466,7 @@ test("with the Beat step open the sample browser's Import is the checklist's bea
   await browser.getByTestId("sample-row").filter({ hasText: "kick.wav" }).getByRole("button", { name: "Import" }).click();
   await expect(page.getByTestId("v3-check-tempo-line")).toHaveText("Suggested: 120 BPM, F minor.");
   await expect(modal(page)).toHaveCount(0);
-  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 0 });
+  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, Recording: 0, "Ad-libs": 0 });
   // The step's own Use settles it: the checklist does not keep asking for a beat.
   await page.getByTestId("v3-check-bpm-confirm").click();
   await expect(page.getByTestId("v3-check-item-beat")).toHaveAttribute("data-state", "done");
@@ -491,7 +491,7 @@ test("with the Beat step open a row dragged out of the sample browser is the che
   await sampleRow.dispatchEvent("dragend");
   await expect(page.getByTestId("v3-check-tempo-line")).toHaveText("Suggested: 120 BPM, F minor.");
   await expect(modal(page)).toHaveCount(0);
-  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 0 });
+  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, Recording: 0, "Ad-libs": 0 });
 });
 
 test("a first beat dropped on a track header asks too", async ({ page }) => {
@@ -522,8 +522,8 @@ test("a song is asked once: after the first beat (on a track of its own), a loop
 test("a take already on the Takes lane does not silence the first beat dropped on a track of its own", async ({ page }) => {
   const before = await bootClosed(page);
   // A scratch take, as recording leaves it: a wave clip on the Takes lane.
-  expect(await run(page, "import_clip", { file: "/Users/you/take 1.wav", trackId: named(before, "Lead vocal · Takes").id, startSeconds: 0 })).toBe(true);
-  expect(named(await snap(page), "Lead vocal · Takes").clips).toHaveLength(1);
+  expect(await run(page, "import_clip", { file: "/Users/you/take 1.wav", trackId: named(before, "Recording").id, startSeconds: 0 })).toBe(true);
+  expect(named(await snap(page), "Recording").clips).toHaveLength(1);
   const at = await lanePoint(page, "Beat");
   const last = (await page.getByTestId("v3-track").last().boundingBox())!;
   await dropAt(page, at.x, last.y + last.height + 30, ["night 88bpm.wav"]);

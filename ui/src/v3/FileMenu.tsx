@@ -50,7 +50,7 @@ export function FileMenu({ title }: { title: string }) {
         <button type="button" className="mi" role="menuitem" onClick={() => run("new_project")}>
           <span>New Session</span><kbd>⌘N</kbd>
         </button>
-        {/* TPL-001: Beat, an armed Lead vocal (Tuned Lead) and Ad-libs, a one-bar count-in,
+        {/* TPL-001: Recording (the armed takes lane), Lead vocal (Tuned Lead), Ad-libs and Beat, a one-bar count-in,
             overdub takes and a loop. The same function the launch setup runs, so the mic is
             asked for first and Hear myself stays off on laptop speakers. */}
         <button type="button" className="mi" role="menuitem" data-testid="v3-new-vocal"

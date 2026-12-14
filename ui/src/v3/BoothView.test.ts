@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BoothView } from "./BoothView";
 import { useV3 } from "./shellState";
 import { useStore } from "../store";
-import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests } from "./speakerGuard";
+import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests, hearOverSpeakersNote } from "./speakerGuard";
 import { useSpeakerGuard } from "./useSpeakerGuard";
 import type { CommandResult, LoopContribution, LoopState, Snapshot, Track } from "../types";
 
@@ -501,10 +501,15 @@ describe("v3 Booth — the desktop recording pad", () => {
       expect(calls).toEqual([]);
     });
 
-    it("stands down when the producer turns it back on over speakers", async () => {
+    it("over speakers the first click only warns; a second click turns it on and stands the guard down", async () => {
       setUp(withAudio(live("off"), "MacBook Pro Speakers"));
       await act(async () => {});
       expect(calls).toEqual([]);
+      // Friends round 2: one click over speakers sends nothing, it says why.
+      await act(async () => { pad("v3-booth-monitor")!.click(); });
+      expect(calls).toEqual([]);
+      expect(pad("v3-booth-note")?.textContent).toBe(hearOverSpeakersNote("MacBook Pro Speakers"));
+      // The second click is the singer's deliberate call: on, and the guard stands down.
       await act(async () => { pad("v3-booth-monitor")!.click(); });
       await show(withAudio(live("automatic"), "MacBook Pro Speakers"));
       expect(calls).toEqual([{ command: "set_input_monitor", args: { trackId: "12", mode: "automatic" } }]);

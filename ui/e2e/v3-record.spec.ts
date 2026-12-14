@@ -2,9 +2,9 @@ import { test, expect } from "@playwright/test";
 import { bootV3, useHeadphones, enterBooth, expectDispatched, commandTrace } from "./helpers";
 
 // V3 parity brief row 4, rewritten for the Moshi recording loop (the Booth is now the
-// desktop twin of the phone pad): pick a Lead, Put Me In, and every pass is PRESERVED —
-// Keep promotes one to the Lead track and rolls straight into the next, Again marks one
-// as a redo without deleting it, and one undo reverses that. Audibility, latency and a
+// desktop twin of the phone pad): pick a Lead, Put Me In — Keep promotes a pass to the
+// Lead track and rolls straight into the next, Again DELETES the pass (friends round 2;
+// its file stays on disk) and records it again, and one undo brings the pass back. Audibility, latency and a
 // real input device stay owner rows in docs/VERIFICATION.md.
 
 type MoshWindow = Window & { __moshStore?: { getState: () => { snapshot?: { session: { countInBars?: number } } } } };
@@ -20,7 +20,7 @@ test("count-in writes the engine setting and reads back through the snapshot", a
   await expect(select).toHaveValue("0");
 });
 
-test("set up a Lead, keep one pass and redo another — every pass is preserved, and undo reverses the redo", async ({ page }) => {
+test("set up a Lead, keep one pass and delete-and-redo another; one undo (on the mock) brings the deleted pass back", async ({ page }) => {
   await bootV3(page);
   await page.getByLabel("Count-in").selectOption("0");
 
@@ -73,14 +73,15 @@ test("set up a Lead, keep one pass and redo another — every pass is preserved,
   await parts.first().click();                                             // select Part 1
   await expect(page.getByTestId("v3-booth")).toContainText("Target · Part 1 · preserved");
   await page.getByTestId("v3-loop-again").click();
-  await expect(parts.first()).toHaveClass(/rejected/);
-  await expect(parts.first()).toContainText("Part 1 · preserved redo");
-  await expect(transportRec).toHaveClass(/on/);                            // Again rolls back and rolls again
+  await expect(parts).toHaveCount(2);                                      // Again deleted Part 1 (of three)
+  await expect(parts.first()).toHaveClass(/kept/);                         // the list renumbers: the kept one leads
+  await expect(transportRec).toHaveClass(/on/);                            // and rolls back and rolls again
   await stop.click();
   await expect(transportRec).not.toHaveClass(/on/);
+  await expect(parts).toHaveCount(3);                                      // plus the pass Again recorded
 
-  // ONE undo reverses the Again and nothing else: Part 1 stops being a redo, Part 2 stays
-  // kept, and the three passes captured before it are all still there.
+  // ONE undo reverses the Again and nothing else: Part 1 is back, Part 2 stays kept, and
+  // the passes captured before it are all still there.
   //
   // WHAT THIS PINS IS THE MOCK. The dev/e2e backend's undo is a whole-snapshot stack
   // (pushUndo() in ui/src/bridge.mock.ts), and its `loop_stop` does not push a step — so
@@ -96,7 +97,6 @@ test("set up a Lead, keep one pass and redo another — every pass is preserved,
   // about the backend it actually drives.
   await page.keyboard.press("ControlOrMeta+z");
   await expect(parts).toHaveCount(3);
-  await expect(parts.first()).not.toHaveClass(/rejected/);
   await expect(parts.first()).toContainText("Part 1 · preserved");
   await expect(parts.nth(1)).toHaveClass(/kept/);
 
@@ -321,7 +321,7 @@ test("Keep and Again each land the take and keep showing a live one", async ({ p
   const loop = (command: string, args: Record<string, unknown> = {}) => page.evaluate(async ([c, a]) => {
     const store = (window as unknown as LiveWindow).__moshStore.getState();
     const r = await store.exec(c as string, a as Record<string, unknown>);
-    return { ok: r.ok, currentId: String(r.data?.currentId ?? ""), restarted: r.data?.restarted === true };
+    return { ok: r.ok, currentId: String(r.data?.currentId ?? ""), restarted: r.data?.restarted === true, file: String(r.data?.file ?? "") };
   }, [command, args] as const);
   const leadClips = await row(leadId).getByTestId("v3-clip").count();
   const takesClips = await row(takesId).getByTestId("v3-clip").count();
@@ -346,34 +346,35 @@ test("Keep and Again each land the take and keep showing a live one", async ({ p
   await expect(pill).toBeVisible();
   await expect(page.getByTestId("v3-live-take")).toHaveCount(1);            // one live take, not two
 
-  // Again: that take stays on Takes as a redo, and a third one is growing.
+  // Again: that take is DELETED from the song (friends round 2), and a third one is growing.
   const again = await loop("loop_again", { targetId: kept.currentId });
   expect(again).toMatchObject({ ok: true, restarted: true });
-  await expect(row(takesId).getByTestId("v3-clip")).toHaveCount(takesClips + 1);
+  await expect(row(takesId).getByTestId("v3-clip")).toHaveCount(takesClips);
   await expect(row(leadId).getByTestId("v3-clip")).toHaveCount(leadClips + 1);
   await expect(take).toHaveCount(1);
   await expect(take).not.toHaveAttribute("data-key", keyB!);
   await expect(take).not.toHaveAttribute("data-key", keyA!);
   await expect.poll(async () => Number(await take.getAttribute("data-bins"))).toBeGreaterThan(5);
   await expect(page.getByTestId("v3-record")).toHaveClass(/on/);
-  // The armed, recording Takes lane now holds a LANDED clip (the redo) beside the growing
-  // take. The old bug coloured every wave clip on the armed lane as live: only the growing
-  // take is, and the landed clip keeps its own colour.
-  expect(await row(takesId).getByTestId("v3-clip").count()).toBeGreaterThanOrEqual(1);
+  // The old bug coloured every wave clip on the armed lane as live: only the growing take
+  // is, and any landed clip keeps its own colour.
   await expect(row(takesId).locator('[data-testid="v3-clip"] [data-live]')).toHaveCount(0);
   await expect(take.getByTestId("v3-silhouette")).toHaveAttribute("data-live", "true");
 
-  // Each finished take was handed to its clip: nothing is left waiting for one.
-  await expect.poll(() => page.evaluate(() => (window as unknown as LiveWindow).__moshStore.getState().recWaveDone.length)).toBe(0);
+  // Each finished take was handed to its clip. The one Again deleted has no clip to go to:
+  // its picture waits (bounded) for the clip an Undo would bring back, and nothing else does.
+  expect(again.file).not.toBe("");
+  await expect.poll(() => page.evaluate(() => (window as unknown as LiveWindow).__moshStore.getState().recWaveDone.map((t) => t.file)))
+    .toEqual([again.file]);
 
   await loop("loop_stop");
   await expect(take).toHaveCount(0);
   await expect(pill).toHaveCount(0);
-  await expect(row(takesId).getByTestId("v3-clip")).toHaveCount(takesClips + 2);
+  await expect(row(takesId).getByTestId("v3-clip")).toHaveCount(takesClips + 1);   // the third pass; the redo was deleted
   await expect.poll(() => page.evaluate(() => {
     const s = (window as unknown as LiveWindow).__moshStore.getState();
-    return { live: Object.keys(s.recWave).length, waiting: s.recWaveDone.length };
-  })).toEqual({ live: 0, waiting: 0 });
+    return { live: Object.keys(s.recWave).length, waiting: s.recWaveDone.map((t) => t.file) };
+  })).toEqual({ live: 0, waiting: [again.file] });
 });
 
 test("the REC dot holds still under reduced motion", async ({ page }) => {

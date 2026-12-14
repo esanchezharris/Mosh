@@ -418,7 +418,8 @@ rec_wave  { takes: [{ trackId, key, file, startSec, punchInSec, secPerBin: 0.04,
   stopped and there is no `ended` between them: the key is the only signal.
 - `file` is the full path of the recording file, so the UI can hand the live picture to
   the clip that lands (`ui/src/store/events.ts` `adoptLiveTakes`), on whichever track it
-  lands.
+  lands. `loop_again` deletes the clip it lands (friends round 2): that take's picture then
+  waits in `recWaveDone` (capped) for the clip an Undo brings back.
 - The first frame of a take is sent even with no bins (it announces `key`, `startSec` and
   `punchInSec`; during a count-in that is how the UI knows to say COUNT IN).
 - One `{takes: [], ended: true}` on the tick after the transport leaves record.
@@ -557,6 +558,19 @@ logs one `set_audio_device` line with `args.restoredIntended: true`, `origin: "n
 
 There is no intention until the first hand-made `set_audio_device {outputDevice}` after this
 change: an existing install keeps today's behaviour until then.
+
+**A restore asked for by a click** (friends round 2 review, 2026-12-14). A HEAR click over the
+speakers (`ui/src/v3/speakerGuard.ts requestHearOn`) sends `set_audio_device {outputDevice,
+restoreIntended: true}` to put back the output the singer chose. The click is not a choice of
+device, so `cmdSetAudioDevice` decides it by the automatic restore's rules
+(`audio::restoreOnRequestRefusal` over the same `OutputRestoreFacts`): refused with a reason
+while a take rolls or a loop pass is in flight (re-opening the device would end the take),
+for an output that is not listed, whose bounded open timed out in this run, or that failed
+since it reappeared, and for an `outputDevice` that is not the intended one; otherwise the
+AUD-017 probe runs first (a failed probe is refused and marks it failed), then the ordinary
+`set_audio_device` path opens it. Already open: answered ok with nothing re-opened. The UI
+does not even ask while a take records: it says Mosh switches back when the take ends.
+Additive arg; a refusal is logged `ok:false` like any failed `set_audio_device`.
 
 **Tests.** `tests/test_output_route.cpp` (`[output-route]`: the classifier matrix, the
 restore planner, and one read-only watcher case; `[.output-route-live]`, hidden, prints this

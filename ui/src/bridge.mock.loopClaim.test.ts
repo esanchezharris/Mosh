@@ -58,9 +58,9 @@ describe("bridge mock: a loop start claims the Takes lane", () => {
     expect(data(again).restarted).toBe(true);
     snap = await mockSnapshot<Snapshot>();
     expect(snap.transport.recording).toBe(true);
-    const rejected = snap.loop!.contributions.find((part) => part.id === second)!;
-    expect(rejected.rejected).toBe(true);
-    expect(rejected.trackId).toBe(takesId);
+    // Friends round 2: Again DELETES the pass it names; its clip is gone from Takes.
+    expect(data(again).deletedId).toBe(second);
+    expect(snap.loop!.contributions.some((part) => part.id === second)).toBe(false);
     expect(await armedIds()).toEqual([takesId]);
   });
 
