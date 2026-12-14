@@ -104,9 +104,10 @@ TEST_CASE ("playhead_stuck: callbacks run, position frozen for 1.5 s", "[audiost
         in.nowMs = t;
         if (d.update (in) == Step::fired) { ++fired; firedAt = t; }
     }
+    // The window is 1.5 s by design (a literal here, so a changed constant is seen).
     REQUIRE (fired == 1);
-    REQUIRE (firedAt - 2250.0 >= PlayheadStuckDetector::kWindowMs);
-    REQUIRE (firedAt - 2250.0 < PlayheadStuckDetector::kWindowMs + 260.0);
+    REQUIRE (firedAt - 2250.0 >= 1500.0);
+    REQUIRE (firedAt - 2250.0 < 1500.0 + 260.0);
 
     in.nowMs = 6250.0;
     in.positionSeconds += 0.25;
