@@ -648,8 +648,10 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
     // key estimate is right on real beats (VERIFICATION.md START-key is the owner's).
     section ("BEAT-KEY: detect_clip_analysis hears tempo and key and mutates nothing; accepting is one undo step");
     {
-        auto& um = eng.edit().getUndoManager();
-        auto depth = [&um] { return um.getUndoDescriptions().size(); };
+        // Read the live Edit's history on every call: new_project below REPLACES the Edit,
+        // so an UndoManager reference taken here would point into the freed old Edit and
+        // count garbage (the 2026-12-14 BEAT-KEY flake: "0 added", "0 vs 0").
+        auto depth = [&eng] { return eng.edit().getUndoManager().getUndoDescriptions().size(); };
         auto logTotal = [&ops] { return (int) dataOf (command (ops, "get_command_log", object ({ { "limit", 1 } }))).getProperty ("total", -1); };
         auto session = [&ops] { return ops.snapshot().getProperty ("session", var()); };
         auto sessionKey = [&] { return session().getProperty ("key", var()); };
