@@ -292,6 +292,7 @@ if (MOSH_BUILD_APP)
         src/app/selftest/MoshOttSelfTest.cpp
         src/app/selftest/RecordingTargetSelfTest.cpp
         src/app/selftest/PluginPanelsSelfTest.cpp
+        src/app/selftest/PluginSandboxSelfTest.cpp
         src/multiplayer/AudioRefValidation.cpp
         src/webview/WebBridge.cpp
         # AL-012 — UI resource-provider path-traversal guard (see WebBridge.cpp's
@@ -361,6 +362,10 @@ if (MOSH_BUILD_APP)
         # Stage 3 — VST3 hosting (04 PART 1)
         src/plugins/hosting/PluginHost.cpp
         src/plugins/hosting/Vst3ScanWorker.cpp
+        # Out-of-process hosting, slice S1 (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md)
+        src/plugins/hosting/sandbox/Sandbox.cpp
+        src/plugins/hosting/sandbox/SandboxHelper.cpp
+        src/plugins/hosting/sandbox/SandboxProtocol.cpp
         # Moshi reactivity — master-output spectral tap (pure measure)
         src/plugins/spectral/MasterSpectralTapPlugin.cpp
         # CAP-AUT-006 — the per-track mute gate (hidden mixer element, one automatable param)
