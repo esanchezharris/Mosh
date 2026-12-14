@@ -3619,7 +3619,6 @@ void MoshOps::ensureDefaultInstrument (te::AudioTrack& track, bool drum)
     }
 }
 
-} // namespace mosh
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Out-of-process hosting (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md, slice S1).
@@ -3717,3 +3716,4 @@ void MoshOps::onSandboxStateChanged (juce::AudioPluginInstance& inst)
         if (auto* ext = dynamic_cast<te::ExternalPlugin*> (master[i].get()); ext != nullptr && ext->getAudioPluginInstance() == &inst)
             return describeSlot (*ext, {}, i);
 }
+} // namespace mosh

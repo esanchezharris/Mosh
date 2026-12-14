@@ -1,6 +1,14 @@
 # Out-of-process plug-in hosting: design and first slice (2026-12-13)
 
-> Status: **design + measured prototype, nothing in Mosh changed.** Written after the
+> Status, 2026-12-14: **S1 implemented** on this branch (VST3 effects in a helper process,
+> behind the `pluginHosting` setting, default `inProcess`); the S1 row of §11 lists what it
+> covers and what stays the owner's (SANDBOX-1, SANDBOX-2). S1 deviations from this text:
+> the selftest fixture is an in-binary `SandboxFixtureInstance` served by the helper (the
+> `MoshTestTonePlugin` bundle has no parameters and is not built by the gate);
+> `set_plugin_hosting {mode}` is the machine-wide setting (S2's per-plug-in override can
+> extend it with `trackId`/`index`); the root snapshot also carries `pluginHosting`.
+>
+> Original status: **design + measured prototype, nothing in Mosh changed.** Written after the
 > 2026-12-13 God Particle stall. It supersedes the IPC sketch in the two FIT-008 specs
 > (`docs/superpowers/specs/2026-07-10-fit-008-…` and `2026-07-17-fit-008-…`) and keeps
 > their findings about the teardown crash class and the reload path. No merge without the
