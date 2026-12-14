@@ -13,7 +13,7 @@ import { useStore } from "../store";
 // seam is preserved: bytes go in via a MoshOps command, not native DnD.
 //
 // Mounted once from App. Returns whether a file drag is currently over the
-// window so App can paint a "drop to import" affordance.
+// window, and whether App should paint its full-window "drop to import" veil.
 //
 // This hook only receives the drop. WHERE it lands is the registered router's decision
 // (V3: v3/fileDrop.ts), or an intercept's. With neither registered the drop is refused
@@ -21,18 +21,36 @@ import { useStore } from "../store";
 
 const AUDIO_EXTENSIONS = [".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg"];
 
-// A screen that wants dropped files for itself (the V3 Start page's Beat step: the beat
-// must land on the Backing track at bar 1, never on the selected track at the playhead)
+// A screen that wants dropped files for itself (the V3 checklist's Beat step: the beat
+// must land on the Beat track at bar 1, never on the selected track at the playhead)
 // registers an intercept. While one is set, a drop goes to it INSTEAD of the default
 // import, non-audio files included, so the screen can say "that isn't an audio file".
+// With a `zone` only drops whose target is in the zone go to it; a drop elsewhere is the
+// router's, as if no intercept were set (2026-12-14: only the checklist takes the beat, a
+// drop on the arrangement lands where it is dropped). `hidesVeil` keeps the window-wide
+// drop veil away while the intercept is set: the screen lights its own drop target.
 export type FileDropIntercept = (files: File[]) => void;
-let dropIntercept: FileDropIntercept | null = null;
+export interface FileDropInterceptOptions {
+  /** Takes the drop when this answers true for the element under the pointer. Omit: everywhere. */
+  zone?: (target: Element | null) => boolean;
+  /** The app's full-window veil stays hidden while this intercept is set. */
+  hidesVeil?: boolean;
+}
+interface Intercept { handler: FileDropIntercept; opts: FileDropInterceptOptions }
+let dropIntercept: Intercept | null = null;
 
 /** Set (or clear with null) the drop intercept. Returns a cleanup that clears it only if
  *  it is still the one set, so two screens never clear each other's. */
-export function setFileDropIntercept(handler: FileDropIntercept | null): () => void {
-  dropIntercept = handler;
-  return () => { if (dropIntercept === handler) dropIntercept = null; };
+export function setFileDropIntercept(handler: FileDropIntercept | null, opts: FileDropInterceptOptions = {}): () => void {
+  const mine = handler ? { handler, opts } : null;
+  dropIntercept = mine;
+  return () => { if (dropIntercept === mine) dropIntercept = null; };
+}
+
+/** The intercept, when it takes a drop on `target`. */
+function interceptFor(target: Element | null): Intercept | null {
+  if (!dropIntercept) return null;
+  return !dropIntercept.opts.zone || dropIntercept.opts.zone(target) ? dropIntercept : null;
 }
 
 // A shell that places a drop by WHERE it was dropped (V3: the lane or header under the
@@ -61,7 +79,7 @@ export function setFileDropRouter(handler: FileDropRouter | null): () => void {
 }
 
 // Hover feedback for the router's owner: where a file drag is right now (each dragover),
-// and null when it leaves the window, is dropped, or an intercept owns the drop.
+// and null when it leaves the window, is dropped, or an intercept owns the drop there.
 export type FileDragHover = (point: FileDropPoint | null) => void;
 let dragHover: FileDragHover | null = null;
 
@@ -112,8 +130,19 @@ function dragHasFiles(e: DragEvent): boolean {
   return Array.prototype.indexOf.call(types, "Files") !== -1;
 }
 
-export function useFileDrop(): boolean {
-  const [dragging, setDragging] = useState(false);
+export interface FileDragState {
+  /** A file drag is over the window. */
+  dragging: boolean;
+  /** …and the app's full-window veil should show (no intercept that hides it). */
+  veil: boolean;
+}
+
+export function useFileDrop(): FileDragState {
+  const [state, setState] = useState<FileDragState>({ dragging: false, veil: false });
+  const setDragging = (on: boolean) => {
+    const next = on ? { dragging: true, veil: !dropIntercept?.opts.hidesVeil } : { dragging: false, veil: false };
+    setState((prev) => (prev.dragging === next.dragging && prev.veil === next.veil ? prev : next));
+  };
 
   useEffect(() => {
     // Depth counter so nested dragenter/dragleave over children don't flicker
@@ -126,7 +155,8 @@ export function useFileDrop(): boolean {
       // URL, and is what enables the subsequent 'drop' event to fire.
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-      reportHover(dropIntercept ? null : dropPointOf(e));
+      const point = dropPointOf(e);
+      reportHover(interceptFor(point.target) ? null : point);
     };
 
     const onDragEnter = (e: DragEvent) => {
@@ -156,13 +186,15 @@ export function useFileDrop(): boolean {
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
 
-      if (dropIntercept) {
-        dropIntercept(Array.from(files));
+      const point = dropPointOf(e);
+      const intercept = interceptFor(point.target);
+      if (intercept) {
+        intercept.handler(Array.from(files));
         return;
       }
 
       if (dropRouter) {
-        dropRouter(Array.from(files), dropPointOf(e));
+        dropRouter(Array.from(files), point);
         return;
       }
 
@@ -182,5 +214,5 @@ export function useFileDrop(): boolean {
     };
   }, []);
 
-  return dragging;
+  return state;
 }

@@ -10,9 +10,9 @@ import { bootV3, bootV3Start } from "./helpers";
 type Snap = {
   session: { tempo: number; key: { tonic: string; mode: string; explicit?: boolean } };
   tracks: { id: string; name: string; armed?: boolean; monitor?: string;
-    clips: { id: string; type: string; start: number; length: number }[];
+    clips: { id: string; type: string; start: number; length: number; name?: string }[];
     plugins?: { index: number; type: string; preset?: { id: string }; params: { index: number; value: number }[] }[] }[];
-  transport: { loopStart: number; loopEnd: number; looping: boolean };
+  transport: { loopStart: number; loopEnd: number; looping: boolean; playing?: boolean };
   loop?: { engaged: boolean; leadTrackId?: string; takesTrackId?: string; phoneConnected?: boolean };
 };
 const snap = (page: Page): Promise<Snap> =>
@@ -27,6 +27,12 @@ const undo = (page: Page) => page.evaluate(async () => {
   const r = await store.exec("undo", {});
   await store.refresh();
   return r.ok;
+});
+/** Where the undo timeline is (get_command_log's currentTxn): a transient command leaves it. */
+const undoPoint = (page: Page) => page.evaluate(async () => {
+  const store = (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a: object) => Promise<{ data?: { currentTxn?: string; total?: number } }> } } }).__moshStore.getState();
+  const r = await store.exec("get_command_log", { limit: 500 });
+  return { txn: r.data?.currentTxn ?? null, total: r.data?.total ?? 0 };
 });
 /** The AutoTune's Key and Scale on a track, as menu positions (Key 0..11, Scale 0 Chromatic, 1 Major, 2 Minor). */
 const tunerKey = (t: Snap["tracks"][number] | undefined) => {
@@ -145,7 +151,7 @@ test("beat: No key writes the tempo alone and leaves the song's key and the tune
   await page.getByTestId("v3-check-choose").click();
   await expect(page.getByTestId("v3-check-beat-key")).toHaveValue("F");
   await page.getByTestId("v3-check-beat-scale").selectOption("none");
-  await expect(page.getByTestId("v3-check-beat-key")).toBeDisabled();
+  await expect(page.getByTestId("v3-check-beat-key")).toBeEnabled();   // the key is never locked by the scale
   await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM");
   await page.getByTestId("v3-check-bpm-confirm").click();
   await expect(item(page, "beat")).toHaveAttribute("data-state", "done");
@@ -170,23 +176,35 @@ test("beat: a second beat replaces the first, and ÷2 and ×2 nudge the proposed
   expect(named(await snap(page), "Beat")!.clips).toHaveLength(1);
 });
 
-test("beat: a file dropped anywhere on the workspace lands on the Beat track; a non-audio file is refused in plain words", async ({ page }) => {
-  await bootV3Start(page, { seed: "fresh" });
-  await page.evaluate(() => {
+/** A desktop file drag dispatched at a point, as WKWebView delivers it: dragenter, dragover
+ *  and drop on whatever element is under (x, y). `phase` stops after the hover for checks. */
+async function dragFileAt(page: Page, point: { x: number; y: number }, file: { name: string; type: string; bytes: number[] }, phase: "hover" | "drop" = "drop") {
+  await page.evaluate(({ point, file, phase }) => {
+    const target = document.elementFromPoint(point.x, point.y) ?? document.body;
     const dt = new DataTransfer();
-    dt.items.add(new File(["hello"], "lyrics.txt", { type: "text/plain" }));
-    window.dispatchEvent(new DragEvent("dragenter", { dataTransfer: dt, bubbles: true, cancelable: true }));
-    window.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
-  });
+    dt.items.add(new File([new Uint8Array(file.bytes)], file.name, { type: file.type }));
+    const init = { dataTransfer: dt, bubbles: true, cancelable: true, clientX: point.x, clientY: point.y };
+    target.dispatchEvent(new DragEvent("dragenter", init));
+    target.dispatchEvent(new DragEvent("dragover", init));
+    if (phase === "drop") target.dispatchEvent(new DragEvent("drop", init));
+  }, { point, file, phase });
+}
+const WAV = { name: "my beat.wav", type: "audio/wav", bytes: [82, 73, 70, 70, 0, 0, 0, 0] };
+
+test("beat: a file dropped on the checklist lands on the Beat track at bar 1, with the card lit and no window veil; a non-audio file is refused in plain words", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  await expect(page.getByTestId("v3-check-drop")).toContainText("Drop your beat here");
+  const box = (await list(page).boundingBox())!;
+  const onCard = { x: box.x + box.width / 2, y: box.y + Math.min(box.height / 2, 120) };
+
+  await dragFileAt(page, onCard, { name: "lyrics.txt", type: "text/plain", bytes: [104, 105] });
   await expect(page.getByTestId("v3-check-note")).toContainText("isn't an audio file");
   expect(named(await snap(page), "Beat")!.clips).toHaveLength(0);
 
-  await page.evaluate(() => {
-    const dt = new DataTransfer();
-    dt.items.add(new File([new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0])], "my beat.wav", { type: "audio/wav" }));
-    window.dispatchEvent(new DragEvent("dragenter", { dataTransfer: dt, bubbles: true, cancelable: true }));
-    window.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
-  });
+  await dragFileAt(page, onCard, WAV, "hover");
+  await expect(page.getByTestId("v3-check-drop")).toHaveAttribute("data-armed", "true");
+  await expect(page.getByTestId("v3-drop-veil")).toHaveCount(0);
+  await dragFileAt(page, onCard, WAV);
   // The suggestion is the Beat step's own card. With the step open the checklist owns the
   // drop, so the workspace's first-beat pop-up never opens over it.
   await expect(page.getByTestId("v3-check-tempo")).toBeVisible();
@@ -198,6 +216,23 @@ test("beat: a file dropped anywhere on the workspace lands on the Beat track; a 
   expect(named(s, "Beat")!.clips).toHaveLength(1);
   expect(named(s, "Beat")!.clips[0].start).toBe(0);
   expect(named(s, "Lead vocal")!.clips).toHaveLength(0);
+});
+
+test("beat: with the step open, a file dropped outside the checklist is the workspace's, not the step's bar-1 beat; no window veil either way", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  const box = (await list(page).boundingBox())!;
+  const viewport = page.viewportSize()!;
+  // Left of the checklist panel, in the arrangement.
+  const outside = { x: Math.max(40, box.x - 200), y: Math.min(viewport.height - 40, box.y + 200) };
+  expect(outside.x).toBeLessThan(box.x);
+  await dragFileAt(page, outside, WAV, "hover");
+  // The step's card is the drop target it lights; the full-window veil stays away while
+  // the step is open (hidesVeil), so it never covers the card it points at.
+  await expect(page.getByTestId("v3-drop-veil")).toHaveCount(0);
+  await dragFileAt(page, outside, WAV);
+  const beat = named(await snap(page), "Beat")!;
+  expect(beat.clips.filter((c) => c.start === 0 && c.name === "my beat.wav")).toHaveLength(0);
+  await expect(page.getByTestId("v3-check-tempo")).toHaveCount(0);
 });
 
 test("beat: the drum-beat fallback needs no file", async ({ page }) => {
@@ -220,10 +255,9 @@ test("voice: tuned by default on headphones, Sounds right marks it done; Clean a
   expect(presetIds(lead)).toEqual(["mosh.clean-lead", "mosh.clean-lead"]);
 
   await page.getByTestId("v3-check-tuned").click();
-  await page.getByTestId("v3-check-key-root").selectOption("A");
-  await page.getByTestId("v3-check-key-scale").selectOption("Minor");
-  await page.getByTestId("v3-check-tuned-apply").click();
   await expect(page.getByTestId("v3-check-tuned")).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("v3-check-key-root")).toHaveCount(0);   // no key picker here: the key is the Beat step's
+  await expect(page.getByTestId("v3-check-voice-key")).toContainText("No key yet, so the tuning stays loose. Set it under Beat.");
   lead = named(await snap(page), "Lead vocal");
   expect(presetIds(lead)).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
   expect((lead?.plugins ?? []).filter((p) => p.type === "moshAutoTune")).toHaveLength(1);
@@ -233,31 +267,45 @@ test("voice: tuned by default on headphones, Sounds right marks it done; Clean a
   await noBooth(page);
 });
 
-test("voice: the Tuned card starts from the key the beat gave the song, and from nothing before that", async ({ page }) => {
+test("voice: Tuned Lead takes the key the beat gave the song, read-only, and the button goes back to Beat", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
-  // Clean Lead first: no tuner on the voice, so nothing but the song's key can seed the card.
   await item(page, "voice").click();
-  await page.getByTestId("v3-check-clean").click();
-  await expect(page.getByTestId("v3-check-clean")).toHaveAttribute("aria-checked", "true");
-  await page.getByTestId("v3-check-tuned").click();
-  // A minor is only the engine's default: not a choice, so the card stays loose.
-  await expect(page.getByTestId("v3-check-key-root")).toHaveValue("loose");
-
-  await item(page, "beat").click();
+  await page.getByTestId("v3-check-voice-key-beat").click();
+  await expect(list(page)).toHaveAttribute("data-current", "beat");
   await page.getByTestId("v3-check-choose").click();
   await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, F minor");
   await page.getByTestId("v3-check-bpm-confirm").click();
   await expect(list(page)).toHaveAttribute("data-current", "voice");
   expect((await snap(page)).session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
+  await expect(page.getByTestId("v3-check-voice-key")).toHaveText("Tuned to F minor, from your beat.");
 
+  // Clean, then Tuned again: the song's key comes back onto both tuners, with no picker.
+  await page.getByTestId("v3-check-clean").click();
+  await expect(page.getByTestId("v3-check-clean")).toHaveAttribute("aria-checked", "true");
   await page.getByTestId("v3-check-tuned").click();
-  await expect(page.getByTestId("v3-check-key-root")).toHaveValue("F");
-  await expect(page.getByTestId("v3-check-key-scale")).toHaveValue("Minor");
-  await page.getByTestId("v3-check-tuned-apply").click();
   await expect(page.getByTestId("v3-check-tuned")).toHaveAttribute("aria-checked", "true");
   const s = await snap(page);
   expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
   expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: F, scale: MINOR });
+  await expect(page.getByTestId("v3-check-voice-key")).toHaveText("Tuned to F minor, from your beat.");
+});
+
+test("beat: Hear the scale is off on No key; it plays the beat and the scale, leaving Beat stops both, and the undo history is unchanged", async ({ page }) => {
+  await bootV3Start(page, { seed: "fresh" });
+  await page.getByTestId("v3-check-choose").click();
+  const hear = page.getByTestId("v3-check-beat-hear");
+  await expect(hear).toHaveText("▶ Hear the scale");
+  await page.getByTestId("v3-check-beat-scale").selectOption("none");
+  await expect(hear).toBeDisabled();
+  await page.getByTestId("v3-check-beat-scale").selectOption("Minor");
+  const before = await undoPoint(page);
+  await hear.click();
+  await expect(hear).toHaveText("■ Stop");
+  await expect.poll(async () => (await snap(page)).transport.playing).toBe(true);
+  await item(page, "voice").click();
+  await expect.poll(async () => (await snap(page)).transport.playing).toBe(false);
+  // set_transport writes log lines (machine state); the undo point stays where it was.
+  expect((await undoPoint(page)).txn).toBe(before.txn);
 });
 
 test("phone: the code sets the remote up on the Lead vocal with its tuned chain on the Takes track, and stays in the workspace", async ({ page }) => {

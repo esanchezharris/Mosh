@@ -93,12 +93,22 @@ export function __setBeatListenForTests(fn: Exec | null): void {
 
 /** Takes a file by path as the song's beat (the checklist's addBeat). */
 export type BeatIntake = (file: string, fileName: string) => void | Promise<void>;
+/** Takes a clip that already landed on the Beat track as the song's beat: the step listens
+ *  to it and proposes its tempo and key inline (a desktop file dropped on the Beat lane
+ *  while the step is open, rather than on the checklist's card). */
+export type BeatAdopt = (clipId: string, fileName: string) => void | Promise<void>;
 let beatIntake: BeatIntake | null = null;
+let beatAdopt: BeatAdopt | null = null;
 
 /** Called by the checklist while its Beat step is open; returns the undo. */
-export function setBeatIntake(intake: BeatIntake): () => void {
+export function setBeatIntake(intake: BeatIntake, adopt?: BeatAdopt): () => void {
   beatIntake = intake;
-  return () => { if (beatIntake === intake) beatIntake = null; };
+  beatAdopt = adopt ?? null;
+  return () => {
+    if (beatIntake !== intake) return;
+    beatIntake = null;
+    beatAdopt = null;
+  };
 }
 
 /** The sample browser's Import and a dragged browser row ask here first. With the Beat
@@ -181,10 +191,19 @@ export function beatAmongLanded<T extends { clipId: string; trackId: string | nu
 /** An import landed. Raises the suggestion when it is the song's first beat (isFirstBeat),
  *  listens to it, and fills the form with what was heard. Never throws. */
 export async function notifyAudioImported(imported: AudioImported): Promise<void> {
-  // The checklist's open Beat step owns the first beat (it has its own inline form).
-  if (hosts === 0 || !imported.clipId || beatIntake !== null) return;
+  if (!imported.clipId) return;
   const store = useStore.getState();
   const ids = resolveIds(imported.before as Snapshot | null | undefined, useStartMemory.getState().ids);
+  // The checklist's open Beat step owns the first beat (it has its own inline form). A file
+  // dropped on the Beat lane itself is the beat too: the step listens to it there.
+  if (beatIntake !== null) {
+    const adopt = beatAdopt;
+    if (adopt && ids.backingTrackId && imported.trackId === ids.backingTrackId) {
+      try { await adopt(imported.clipId, imported.fileName); } catch { /* the Beat step says what went wrong */ }
+    }
+    return;
+  }
+  if (hosts === 0) return;
   // Singing lanes: the Lead, its Takes lane, and the template's Ad-libs (known by name).
   const adlibIds = (imported.before?.tracks ?? []).filter((t) => isAdlibTrackName(t.name)).map((t) => t.id);
   const landedClip = store.snapshot?.tracks.flatMap((t) => t.clips).find((c) => c.id === imported.clipId);
@@ -302,6 +321,7 @@ export function __resetBeatSuggestForTests(): void {
   nextToken = 1;
   askedFor = null;
   beatIntake = null;
+  beatAdopt = null;
   listen = overBridge;
   useBeatSuggest.setState({ prompt: null });
 }

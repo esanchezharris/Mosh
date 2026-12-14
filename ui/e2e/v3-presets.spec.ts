@@ -149,7 +149,8 @@ test("a preset set as the Lead vocal default is what New Recording Song puts on 
   await expect(page.getByTestId("v3-check-custom")).toHaveAttribute("aria-checked", "true");
   await expect(page.getByTestId("v3-check-custom")).toContainText("Your default: My Vox");
   await expect(page.getByTestId("v3-check-tuned")).toHaveAttribute("aria-checked", "false");
-  await expect(page.getByTestId("v3-check-key")).toHaveAttribute("data-mode", "own");
+  // Its own AutoTune, read-only (saved at C Chromatic: loose until the Beat step sets a key).
+  await expect(page.getByTestId("v3-check-voice-key")).toContainText("the tuning stays loose");
   await expect(page.getByTestId("v3-check-fix-chain")).toHaveCount(0);
   await page.getByTestId("v3-check-dismiss").click();
 

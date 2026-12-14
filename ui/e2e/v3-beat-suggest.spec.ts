@@ -212,6 +212,53 @@ test("÷2 and an edited key are what Accept applies", async ({ page }) => {
   expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: G, scale: MAJOR });
 });
 
+test("a key heard by a hair (?mockFault=key-unsure): the line asks, the menus still fill, and Accept writes that key everywhere; both menus stay editable", async ({ page }) => {
+  await bootClosed(page, { fault: "key-unsure" });
+  await dropOnLane(page, "Beat", ["night 88bpm.wav"]);
+  await expect(line(page)).toHaveText("Suggested: 88 BPM. Not sure about the key. Sounds like F minor?");
+  await expect(page.getByTestId("v3-beat-suggest-key")).toHaveValue("F");
+  await expect(page.getByTestId("v3-beat-suggest-scale")).toHaveValue("Minor");
+  await expect(accept(page)).toHaveText("Use 88 BPM, F minor");
+  await accept(page).click();
+  await expect(modal(page)).toHaveCount(0);
+  const s = await snap(page);
+  expect(s.session.key).toEqual({ tonic: "F", mode: "minor", explicit: true });
+  expect(tunerKey(named(s, "Lead vocal"))).toEqual({ key: F, scale: MINOR });
+  expect(tunerKey(named(s, "Lead vocal · Takes"))).toEqual({ key: F, scale: MINOR });
+  // The checklist's Beat step now reads the accepted key, and both menus are live.
+  await page.getByTestId("v3-file-trigger").click();
+  await page.getByTestId("v3-open-checklist").click();
+  await page.getByTestId("v3-check-item-beat").click();
+  await expect(page.getByTestId("v3-check-beat-key")).toHaveValue("F");
+  await expect(page.getByTestId("v3-check-beat-scale")).toHaveValue("Minor");
+  await expect(page.getByTestId("v3-check-beat-key")).toBeEnabled();
+  await expect(page.getByTestId("v3-check-beat-scale")).toBeEnabled();
+});
+
+test("Hear the scale: off on No key; plays the beat and the scale over it; Keep current stops both; the undo history is unchanged", async ({ page }) => {
+  await bootClosed(page);
+  await dropOnLane(page, "Beat", ["night 88bpm.wav"]);
+  const hear = page.getByTestId("v3-beat-suggest-hear");
+  await expect(hear).toHaveText("▶ Hear the scale");
+  await page.getByTestId("v3-beat-suggest-scale").selectOption("none");
+  await expect(hear).toBeDisabled();
+  await page.getByTestId("v3-beat-suggest-scale").selectOption("Minor");
+  const undoPoint = () => page.evaluate(async () => {
+    const store = (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a: object) => Promise<{ data?: { currentTxn?: string } }> } } }).__moshStore.getState();
+    return (await store.exec("get_command_log", { limit: 500 })).data?.currentTxn ?? null;
+  });
+  const before = await undoPoint();
+  const playing = () => page.evaluate(() => !!(window as unknown as { __moshStore: { getState: () => { snapshot: { transport: { playing?: boolean } } } } }).__moshStore.getState().snapshot.transport.playing);
+  await hear.click();
+  await expect(hear).toHaveText("■ Stop");
+  await expect.poll(playing).toBe(true);
+  await keep(page).click();
+  await expect(modal(page)).toHaveCount(0);
+  await expect.poll(playing).toBe(false);
+  expect(await undoPoint()).toBe(before);
+  expect((await snap(page)).session.tempo).toBe(120);      // nothing was accepted
+});
+
 test("a file name with no tempo in it: what was heard drives the suggestion, not the name and not the session", async ({ page }) => {
   await bootClosed(page);
   expect(await run(page, "set_tempo", { bpm: 100 })).toBe(true);
@@ -230,7 +277,7 @@ test("no key heard (?mockFault=key-fail): tempo only, and the tuner and the song
   await dropOnLane(page, "Beat", ["night 88bpm.wav"]);
   await expect(line(page)).toHaveText("Suggested: 88 BPM. Couldn't hear a key.");
   await expect(page.getByTestId("v3-beat-suggest-scale")).toHaveValue("none");
-  await expect(page.getByTestId("v3-beat-suggest-key")).toBeDisabled();
+  await expect(page.getByTestId("v3-beat-suggest-key")).toBeEnabled();   // the key is never locked by the scale
   await expect(accept(page)).toHaveText("Use 88 BPM");
   await expect(page.getByTestId("v3-beat-suggest-tuner")).toHaveCount(0);
   await accept(page).click();
@@ -383,16 +430,21 @@ test("a row dragged out of the sample browser onto the Beat lane asks as a dropp
   await expect(line(page)).toHaveText("Suggested: 120 BPM, F minor.");
 });
 
-test("with the checklist's Beat step open the drop is the checklist's: its inline card, no pop-up", async ({ page }) => {
+test("with the checklist's Beat step open a drop on a lane lands where it is dropped; on the Beat lane the step reads it inline, never a pop-up", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
   await expect(page.getByTestId("v3-checklist")).toHaveAttribute("data-current", "beat");
-  const at = await lanePoint(page, "Ad-libs", 200);       // wherever it is dropped, it is the beat
-  await dropAt(page, at.x, at.y, ["night 88bpm.wav"]);
+  // On Ad-libs: the workspace's drop, on that lane. Not the beat, and no pop-up either (the
+  // open step owns the first beat).
+  await dropOnLane(page, "Ad-libs", ["chop.wav"]);
+  await expect(page.getByTestId("v3-check-tempo")).toHaveCount(0);
+  await expect(modal(page)).toHaveCount(0);
+  // On the Beat lane: where it was dropped, and the step listens to it as the beat.
+  await dropOnLane(page, "Beat", ["night 88bpm.wav"]);
   await expect(page.getByTestId("v3-check-tempo-line")).toHaveText("Suggested: 88 BPM, F minor.");
   await expect(page.getByTestId("v3-check-bpm-confirm")).toHaveText("Use 88 BPM, F minor");
   await expect(modal(page)).toHaveCount(0);
   await expect(page.locator(".scrim")).toHaveCount(0);
-  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 0 });
+  expect(clipCounts(await snap(page))).toEqual({ Beat: 1, "Lead vocal": 0, "Lead vocal · Takes": 0, "Ad-libs": 1 });
 });
 
 test("with the Beat step open the sample browser's Import is the checklist's beat too: on the Beat track, its inline card, no pop-up", async ({ page }) => {
