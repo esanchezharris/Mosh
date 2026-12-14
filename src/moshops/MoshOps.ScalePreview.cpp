@@ -22,6 +22,12 @@
 // tempo there). Anything else follows the Edit's tempo sequence. The scale starts on the first
 // bar line at least 120 ms ahead, so the first note is never clipped.
 //
+// FROM STOPPED. The UI presses play (set_transport: play, then seek to the clip start) and then
+// sends this. Tracktion applies a posted play and seek at the next audio block, so until then
+// the context still has the old position and an offset that is about to move. The grid is laid
+// from the posted seek, and the offset is latched by the 30 Hz timer once neither is pending
+// (sp::canLatch); latching early read as a jump a block later and silently stopped the scale.
+//
 // HOW IT ENDS. The 30 Hz timer clears it when the transport stops, jumps (the offset moved),
 // the project is replaced, or the last note has finished. A new start replaces the schedule.
 // Headless (--selftest, no device) or with the transport stopped it plays nothing and says
@@ -32,6 +38,7 @@
 #include "audio/ScalePreview.h"
 
 #include <atomic>
+#include <optional>
 #include <cmath>
 
 namespace mosh
@@ -88,6 +95,7 @@ struct MoshOps::ScalePreviewPlayer final : public juce::AudioIODeviceCallback
 
     te::DeviceManager& dm;
     juce::SpinLock lock;
+    std::vector<sp::Note> waiting;    // message thread only: edit time (looped), not yet latched
     std::vector<sp::Note> notes;      // edit time, unlooped
     double offsetSeconds = 0.0;
     int latencySamples = 0;
@@ -159,8 +167,10 @@ juce::var MoshOps::cmdPreviewScale (const juce::var& args)
     auto& transport = edit.getTransport();
     auto* ctx = transport.getCurrentPlaybackContext();
     const bool playing = transport.isPlaying();
-    const double position = (playing && ctx != nullptr) ? ctx->getPosition().inSeconds()
-                                                        : transport.getPosition().inSeconds();
+    const auto pendingSeek = ctx != nullptr ? ctx->getPendingPositionChange() : std::optional<tracktion::TimePosition> {};
+    const double position = sp::basisPosition (pendingSeek.has_value(), pendingSeek ? pendingSeek->inSeconds() : 0.0, playing,
+                                               ctx != nullptr, ctx != nullptr ? ctx->getPosition().inSeconds() : 0.0,
+                                               transport.getPosition().inSeconds());
 
     // The grid: an unwarped clip keeps its own bars; anything else is the Edit's.
     std::vector<sp::Note> notes;
@@ -210,31 +220,45 @@ juce::var MoshOps::cmdPreviewScale (const juce::var& args)
     if (adm().getCurrentAudioDevice() == nullptr) return inaudible ("no audio device");
     if (! playing || ctx == nullptr) return inaudible ("the transport is stopped; start playback first");
 
-    // Edit time (unlooped) = stream time + offset while the transport plays without jumping.
-    const double streamNow = eng.engine().getDeviceManager().getCurrentStreamTime();
-    const double offset = ctx->globalStreamTimeToEditTimeUnlooped (streamNow).inSeconds() - streamNow;
-    const double unloopedShift = ctx->getUnloopedPosition().inSeconds() - position;
-    std::vector<sp::Note> unlooped = notes;
-    for (auto& n : unlooped) n.time += unloopedShift;
-
     if (scalePreview_ == nullptr)
         scalePreview_.reset (new ScalePreviewPlayer (eng.engine().getDeviceManager()));
     if (auto* device = adm().getCurrentAudioDevice())
         scalePreview_->sampleRate.store (device->getCurrentSampleRate(), std::memory_order_relaxed);
-    scalePreview_->set (std::move (unlooped), offset, ctx->getLatencySamples());
     if (! scalePreviewWired_) { adm().addAudioCallback (scalePreview_.get()); scalePreviewWired_ = true; }
+    scalePreview_->clear();               // a new start replaces whatever was playing
+    scalePreview_->waiting = std::move (notes);
     scalePreviewActive_ = true;
-    scalePreviewOffset_ = offset;
-    scalePreviewEndUnlooped_ = sp::endOf (notes) + unloopedShift;
+    scalePreviewArmed_ = false;
+    // Already rolling with nothing posted: latch now. Else the timer latches once the posted
+    // play/seek has landed (see FROM STOPPED above).
+    if (sp::canLatch (ctx->isPlayPending(), pendingSeek.has_value())) armScalePreview();
 
     data->setProperty ("audible", true);
     return okResult (kCmd, var (data));
 }
 
+void MoshOps::armScalePreview()
+{
+    auto* ctx = eng.edit().getTransport().getCurrentPlaybackContext();
+    if (scalePreview_ == nullptr || ctx == nullptr) return;
+    // Edit time (unlooped) = stream time + offset while the transport plays without jumping.
+    const double streamNow = eng.engine().getDeviceManager().getCurrentStreamTime();
+    const double offset = ctx->globalStreamTimeToEditTimeUnlooped (streamNow).inSeconds() - streamNow;
+    const double unloopedShift = ctx->getUnloopedPosition().inSeconds() - ctx->getPosition().inSeconds();
+    std::vector<sp::Note> unlooped;
+    unlooped.swap (scalePreview_->waiting);
+    for (auto& n : unlooped) n.time += unloopedShift;
+    scalePreviewEndUnlooped_ = sp::endOf (unlooped);
+    scalePreview_->set (std::move (unlooped), offset, ctx->getLatencySamples());
+    scalePreviewOffset_ = offset;
+    scalePreviewArmed_ = true;
+}
+
 void MoshOps::stopScalePreview()
 {
-    if (scalePreview_ != nullptr) scalePreview_->clear();
+    if (scalePreview_ != nullptr) { scalePreview_->clear(); scalePreview_->waiting.clear(); }
     scalePreviewActive_ = false;
+    scalePreviewArmed_ = false;
 }
 
 void MoshOps::tickScalePreview()
@@ -243,6 +267,11 @@ void MoshOps::tickScalePreview()
     auto& transport = eng.edit().getTransport();
     auto* ctx = transport.getCurrentPlaybackContext();
     if (! transport.isPlaying() || ctx == nullptr) { stopScalePreview(); return; }
+    if (! scalePreviewArmed_)
+    {
+        if (sp::canLatch (ctx->isPlayPending(), ctx->getPendingPositionChange().has_value())) armScalePreview();
+        return;
+    }
     const double streamNow = eng.engine().getDeviceManager().getCurrentStreamTime();
     const double offset = ctx->globalStreamTimeToEditTimeUnlooped (streamNow).inSeconds() - streamNow;
     // A locate moves the offset; ordinary playback holds it to within a sample or two.

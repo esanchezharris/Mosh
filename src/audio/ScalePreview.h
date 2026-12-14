@@ -88,6 +88,21 @@ inline double endOf (const std::vector<Note>& notes)
     return end;
 }
 
+/** Where the playhead will be when the scale's grid is laid: a posted, not yet applied seek
+    (set_transport play from stopped posts one) wins; else the playing context's position;
+    else the transport's stored position. */
+inline double basisPosition (bool hasPendingSeek, double pendingSeek, bool playing, bool hasContext,
+                             double contextPosition, double transportPosition)
+{
+    if (hasPendingSeek) return pendingSeek;
+    return playing && hasContext ? contextPosition : transportPosition;
+}
+
+/** Whether the device-time offset can be latched now. A play or a seek that Tracktion has
+    posted but not applied (it applies them at the next audio block) would move the offset a
+    block later, and a moved offset reads as a jump and stops the scale: wait instead. */
+inline bool canLatch (bool playPending, bool seekPending) { return ! playPending && ! seekPending; }
+
 inline double hzOf (int pitch) { return 440.0 * std::pow (2.0, ((double) pitch - 69.0) / 12.0); }
 
 /** Adds the notes into an output block. Frame 0 of the block is `blockStart` on the notes'

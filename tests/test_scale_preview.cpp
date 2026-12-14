@@ -59,6 +59,27 @@ TEST_CASE ("scale preview: the first bar line ahead of the playhead", "[scalepre
     CHECK (std::abs (sp::nextBarStart (0.0, 3.0, bar, 0.0) - (3.0 - bar)) < 1e-12); // the grid runs back before the anchor too
 }
 
+TEST_CASE ("scale preview: from stopped, the grid follows the posted seek and the offset waits for it", "[scalepreview]")
+{
+    // The owner's case: transport stopped at 30 s, "Hear the scale" plays from the beat's start
+    // (set_transport play, then a seek to 2.0 s that Tracktion applies at the next block).
+    // Until that block the context still says 30 s: the grid must start from 2.0 s, ...
+    CHECK (sp::basisPosition (true, 2.0, true, true, 30.0, 30.0) == 2.0);
+    // ... and the offset must not be latched while the play or the seek is still posted.
+    CHECK_FALSE (sp::canLatch (true, false));
+    CHECK_FALSE (sp::canLatch (false, true));
+    CHECK_FALSE (sp::canLatch (true, true));
+    CHECK (sp::canLatch (false, false));
+    // Already rolling, nothing posted: the live position; stopped: the stored one.
+    CHECK (sp::basisPosition (false, 0.0, true, true, 12.5, 12.0) == 12.5);
+    CHECK (sp::basisPosition (false, 0.0, false, true, 12.5, 12.0) == 12.0);
+    CHECK (sp::basisPosition (false, 0.0, true, false, 12.5, 12.0) == 12.0);
+    // The bar grid laid from the posted seek starts at the beat's second bar (88 BPM, 4/4).
+    const double bar = 4.0 * 60.0 / 88.0;
+    CHECK (std::abs (sp::nextBarStart (sp::basisPosition (true, 2.0, true, true, 30.0, 30.0), 2.0, bar, sp::kLookaheadSeconds)
+                     - (2.0 + bar)) < 1e-12);
+}
+
 TEST_CASE ("scale preview: eight notes, one per beat, rising", "[scalepreview]")
 {
     const auto notes = sp::schedule (7, false, 10.0, 0.5, 1);

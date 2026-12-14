@@ -1449,11 +1449,13 @@ private:
     std::unique_ptr<ScalePreviewPlayer, ScalePreviewPlayerDeleter> scalePreview_;
     bool   scalePreviewWired_ = false;
     bool   scalePreviewActive_ = false;
+    bool   scalePreviewArmed_ = false;  // false: waiting for a posted play/seek to land
     double scalePreviewOffset_ = 0.0;   // edit time (unlooped) minus Tracktion's stream time
     double scalePreviewEndUnlooped_ = 0.0;
     juce::var cmdPreviewScale (const juce::var& args);
     void stopScalePreview();
-    void tickScalePreview();             // timer: transport stopped / jumped / finished
+    void armScalePreview();              // latch the offset and hand the waiting notes to the device
+    void tickScalePreview();             // timer: arm once a posted play/seek lands; stop on stop / jump / end
     void unwireScalePreview();           // destructor: off the device before anything goes
 
     // ── Live note audition (MoshOps.Live.cpp): play a pitch through a track's REAL
