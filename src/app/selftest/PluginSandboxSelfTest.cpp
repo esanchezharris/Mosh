@@ -319,7 +319,8 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
                                                     && (int) sandboxVar (index).getProperty ("restarts", 0) == 2; }, 10000);
         check (replaced && pidOf (index) != pid2, "the supervisor replaced the hung helper (restarts 2; now "
                                                    + juce::JSON::toString (sandboxVar (index), true) + ")");
-        check (! alive (pid2), "the hung process was killed");
+        // SIGKILL is immediate, but until it is reaped the pid still answers signal 0.
+        check (waitFor ([&] { return ! alive (pid2); }, 2000), "the hung process was killed (and reaped)");
         const auto afterHang = render (error);
         check (error.isEmpty() && maxDiff (halved, afterHang) == 0.0f, "the next export is whole again" + (error.isEmpty() ? String() : " -- " + error));
     }

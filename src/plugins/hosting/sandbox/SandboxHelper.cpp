@@ -95,9 +95,15 @@ public:
         if (! writeInfo())
             return fail ("unsupported: the plug-in's description is too large");
 
-        audioThread = std::thread ([this] { audioLoop(); });
+        // The baselines are read HERE, before "ready": once the host sees ready it may post
+        // a block or a call at once, and a loop that read its baseline after that would
+        // take the request as already served (the call times out, the helper is restarted).
+        const uint32_t hostSeq0 = sh->hostSeq.load (std::memory_order_acquire);
+        const uint32_t wake0 = sh->wakeSeq.load (std::memory_order_acquire);
+        const uint32_t ctrl0 = sh->ctrlSeq.load (std::memory_order_acquire);
+        audioThread = std::thread ([this, hostSeq0] { audioLoop (hostSeq0); });
         audioThread.detach();
-        controlThread = std::thread ([this] { controlLoop(); });
+        controlThread = std::thread ([this, wake0, ctrl0] { controlLoop (wake0, ctrl0); });
         controlThread.detach();
 
         sh->status.store (statusReady, std::memory_order_release);
@@ -276,14 +282,13 @@ private:
     }
 
     // ── the audio thread ─────────────────────────────────────────────────────
-    void audioLoop()
+    void audioLoop (uint32_t seen)
     {
         makeThreadRealtime (1.0e9 * sh->maxBlock / juce::jmax (1.0, sh->sampleRate));
         juce::MidiBuffer midi;
         float* chans[kMaxChannels];
         for (int c = 0; c < kMaxChannels; ++c)
             chans[c] = sh->audio + c * kMaxBlock;
-        uint32_t seen = sh->hostSeq.load (std::memory_order_acquire);
         for (;;)
         {
             waitChange (sh->hostSeq, seen, 0);
@@ -323,11 +328,9 @@ private:
         done.wait (-1);
     }
 
-    void controlLoop()
+    void controlLoop (uint32_t wakeSeen, uint32_t ctrlSeen)
     {
-        uint32_t wakeSeen = sh->wakeSeq.load();
         uint32_t prepSeen = 0, resetSeen = 0, releaseSeen = 0, nrtSeen = 0, quitSeen = 0;
-        uint32_t ctrlSeen = sh->ctrlSeq.load();
         for (;;)
         {
             waitChange (sh->wakeSeq, wakeSeen, nowNs() + 20'000'000ull);
