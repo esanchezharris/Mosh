@@ -1251,6 +1251,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     // supposed to leave alone shows through and fails the comparison.
                     sess->removeProperty ("click");
                 }
+                // The loop block carries its own copy of the transport (playing, recording,
+                // positionSec): the same machine state masked above, under a second name.
+                // set_transport stop returns the playhead to the start marker, so without
+                // this the jump is compared on where the playhead happens to be.
+                auto loopVar = o->getProperty ("loop");
+                if (auto* loop = loopVar.getDynamicObject())
+                    loop->removeProperty ("transport");
             }
             return juce::JSON::toString (s, true);
         };
@@ -1369,7 +1376,14 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 if (auto* ao = a.getDynamicObject())
                     for (auto& p : ao->getProperties())
                         if (juce::JSON::toString (p.value, true) != juce::JSON::toString (b.getProperty (p.name, var()), true))
+                        {
                             differing << " " << p.name.toString();
+                            if (auto* inner = p.value.getDynamicObject())   // one level down
+                                for (auto& q : inner->getProperties())
+                                    if (juce::JSON::toString (q.value, true)
+                                        != juce::JSON::toString (b.getProperty (p.name, var()).getProperty (q.name, var()), true))
+                                        differing << "." << q.name.toString();
+                        }
             }
             check (jumpedState == markState,
                    "the snapshot after the jump EQUALS the snapshot captured at the marked point"
