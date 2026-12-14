@@ -275,3 +275,6 @@ ungroup_track	SessionGlobal
 update_issue	Unguarded
 write_automation_curve	Track
 write_clip_gain_curve	Clip
+restart_master_plugin	Unguarded
+restart_plugin	Unguarded
+set_plugin_hosting	Unguarded

@@ -2,6 +2,7 @@
 
 #include <tracktion_engine/tracktion_engine.h>
 #include "RenderWatchdog.h"
+#include "plugins/hosting/sandbox/Sandbox.h"
 
 namespace mosh
 {
@@ -28,6 +29,9 @@ namespace mosh
             }
         } samples;
 
+        // A sandboxed plug-in that crashes, hangs or falls behind passes blocks dry; the
+        // render must then fail rather than keep a file with a gap (sandbox design §4).
+        const sandbox::RenderCheck dryCheck;
         tracktion::engine::Renderer::RenderTask task (taskName, params, nullptr, &samples);
         RenderWatchdog watchdog (juce::Time::getMillisecondCounter(),
                                  RenderWatchdog::preRollCallAllowance (params.sampleRateForAudio,
@@ -50,6 +54,8 @@ namespace mosh
             break;
         }
 
+        if (task.errorMessage.isEmpty())
+            task.errorMessage = dryCheck.failure();
         return task.errorMessage;
     }
 }

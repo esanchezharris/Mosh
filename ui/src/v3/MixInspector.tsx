@@ -200,6 +200,19 @@ function PluginRow({ plugin, chain, track, sampleRate, scope, prevIndex, nextInd
           plugin keeps the plain list of controls. */}
       {Panel ? <Panel {...panelProps} /> : native && <GenericParams plugin={plugin} setParam={setParam} all={plain} />}
       {hint && <div className="set-hint" data-testid="v3-plugin-hint">{hint}</div>}
+      {/* Out-of-process hosting: a helper that crashed or hung four times in a minute stays
+          stopped (the slot passes audio through dry) until the producer restarts it. */}
+      {plugin.sandbox && plugin.sandbox.state !== "running" && (
+        <div className="set-hint" data-testid="v3-plugin-sandbox" data-state={plugin.sandbox.state}>
+          {plugin.sandbox.state === "stopped"
+            ? "Stopped after crashing; passing audio through."
+            : plugin.sandbox.state === "restarting" ? "Restarting…" : "Falling behind."}
+          {plugin.sandbox.state === "stopped" && (
+            <button type="button" className="btn sm" data-testid="v3-plugin-restart"
+              onClick={() => void send(cmds.restart(plugin.index))}>Restart</button>
+          )}
+        </div>
+      )}
       {!native && (
         <button type="button" className="btn pri" data-testid="v3-open-editor"
           onClick={() => void send(cmds.openEditor(plugin.index))}>
