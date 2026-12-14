@@ -791,6 +791,13 @@ const listeners = new Map<string, Set<Listener>>();
 
 // Mock command log (drives the CommandLog panel). Read-only commands don't log.
 const cmdLog: { command: string; ok: boolean; undoable: boolean; ts: number; txn: string }[] = [];
+/** The last preview_scale start the UI sent, cleared by its stop. preview_scale is READONLY,
+ *  so it is not in window.__moshCmdTrace; e2e reads this (dev-only, like that trace) to pin
+ *  what "Hear the scale" asked for. The mock has no audio: this is what was asked, not heard. */
+type MockScaleAsked = { tonic: string; mode: string; bpm: number; clipId?: string } | null;
+function setMockScaleAsked(asked: MockScaleAsked): void {
+  if (typeof window !== "undefined") (window as unknown as { __moshScalePreview?: MockScaleAsked }).__moshScalePreview = asked;
+}
 const READONLY = new Set(["get_snapshot", "get_clip_peaks", "file_peaks", "audition_file", "stop_audition", "preview_scale", "get_command_log", "list_plugins", "list_builtins", "list_colors", "list_loras", "list_rave_models", "list_audio_devices", "list_wave_inputs", "list_midi_inputs", "list_track_outputs", "list_takes", "list_training_sources", "training_job_status",
   "detect_clip_analysis",  // native writes no log line for it: the first-beat dialog's read must not look like an edit
   "agent_memory_read"]);   // AGT-MEM — reads are never logged, same posture as get_lyric_corpus_stats/get_rhymes
@@ -5077,7 +5084,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // "Hear the scale" (MoshOps.ScalePreview.cpp): validates as the engine does and answers
       // with the schedule it would play. The mock has no device, so audible is always false.
       const action = str(args.action);
-      if (action === "stop") return ok(command, { stopped: false });
+      if (action === "stop") { setMockScaleAsked(null); return ok(command, { stopped: false }); }
       if (action !== "start") return err(command, 'action must be "start" or "stop"');
       const tonic = str(args.tonic);
       const pc = Object.prototype.hasOwnProperty.call(MOCK_TONIC_PC, tonic) ? MOCK_TONIC_PC[tonic] : undefined;
@@ -5112,6 +5119,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const step = beat * beatsPerNote;
       const notes = steps.map((s, i) => ({ pitch: tonicMidi + s, time: startsAt + i * step, length: step * 0.85 }));
       const endsAt = notes[7].time + notes[7].length + 0.06;
+      setMockScaleAsked({ tonic, mode, bpm, ...("clipId" in args ? { clipId: str(args.clipId) } : {}) });
       return ok(command, { tonic, mode, grid, audible: false, reason: "no audio device in the mock", startsAt, endsAt, notes });
     }
     case "all_notes_off":
@@ -7292,6 +7300,7 @@ export function mockSnapshot<T = unknown>(): Promise<T> {
 // This module is dev-mock only — a production `vite build` strips it entirely.
 export function __resetMockForTests(): void {
   stopPlayback();
+  setMockScaleAsked(null);
   resetMockAiTools();
   resetMockMeters();
   resetImportedPaths();

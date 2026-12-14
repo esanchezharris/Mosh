@@ -43,12 +43,10 @@ export const storeScaleIO: ScaleIO = {
       return null;
     }
   },
-  // The live transport (telemetry), except that a play this just asked for counts as soon as
-  // the refreshed snapshot says so, before the next telemetry frame.
-  transport: () => {
-    const { transport: live, snapshot } = useStore.getState();
-    return { ...live, playing: live.playing || !!snapshot?.transport?.playing };
-  },
+  // The live transport only (the "transport" events and telemetry; refresh() seeds it too).
+  // The snapshot's transport changes only on a refresh, so a stop from the TopBar or Space
+  // leaves it saying "playing": OR-ing it in skipped the play and the scale stayed silent.
+  transport: () => useStore.getState().transport,
 };
 
 interface Hearing {
@@ -82,10 +80,12 @@ export async function hearScale(io: ScaleIO, owner: ScaleOwner, req: ScaleReques
   clearTimer();
   pendingOwner = owner;
   const done = () => { if (mine === generation) pendingOwner = null; };
+  let startedAt: number | null = null;
   if (!io.transport()?.playing) {
     const played = await io.run("set_transport", { action: "play", position: req.clipStart });
     if (!played?.ok) { done(); return played?.error ?? "The beat couldn't be played."; }
     transportOwner = owner;
+    startedAt = req.clipStart;
   }
   // A stop (or a newer start) came while the beat was starting: the scale is not wanted. A
   // stop that left no newer start behind could not see this beat yet, so stop it here.
@@ -114,7 +114,9 @@ export async function hearScale(io: ScaleIO, owner: ScaleOwner, req: ScaleReques
   // Flip the button back once the last note has rung out (endsAt is Edit time; the
   // transport is moving at one second per second from where it is now).
   const endsAt = typeof data.endsAt === "number" ? data.endsAt : 0;
-  const position = io.transport()?.position ?? req.clipStart;
+  // From where this started the beat if it did (the live position may not have caught up
+  // with that seek yet), else where the transport is.
+  const position = startedAt ?? io.transport()?.position ?? req.clipStart;
   const waitMs = Math.max(250, Math.min(60_000, (endsAt - position) * 1000 + 200));
   endTimer = setTimeout(() => { endTimer = null; if (mine === generation) void stopScale(io, owner); }, waitMs);
   return data.audible === false && typeof data.reason === "string" ? data.reason : null;

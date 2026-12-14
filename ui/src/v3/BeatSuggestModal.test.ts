@@ -29,7 +29,13 @@ let viaStoreExec: string[];
 const commands = () => calls.map((c) => c.command);
 const mutations = () => commands().filter((c) => c !== "detect_clip_analysis");
 
-const sync = async () => { useStore.setState({ snapshot: await mockSnapshot<Snapshot>() }); };
+// As the store's refresh: the snapshot, and the live transport seeded from it (all but
+// `recording`, which the tests set by hand: the mock cannot record).
+const sync = async () => {
+  const snapshot = await mockSnapshot<Snapshot>();
+  const recording = useStore.getState().transport.recording;
+  useStore.setState({ snapshot, ...(snapshot.transport ? { transport: { ...snapshot.transport, recording } } : {}) });
+};
 const snap = () => useStore.getState().snapshot!;
 const named = (name: string) => snap().tracks.find((t) => t.name === name)!;
 const prompt = () => useBeatSuggest.getState().prompt;
@@ -692,6 +698,24 @@ describe("BeatSuggestModal", () => {
     expect(q("v3-beat-suggest")).toBeNull();
     expect(commands().filter((c) => c !== "get_snapshot")).toEqual(["preview_scale", "set_transport"]);
     expect(calls[0].args).toEqual({ action: "stop" });
+  });
+
+  it("Hear the scale: a stop from elsewhere (the live transport, no refresh) flips the button back, and Hear plays the beat again", async () => {
+    await settle(async () => { await (await importFile("/mock/beats/night-drive.wav", { trackId: named("Beat").id })).done; });
+    const hear = () => q<HTMLButtonElement>("v3-beat-suggest-hear")!;
+    await settle(async () => { hear().click(); await new Promise((r) => setTimeout(r, 0)); });
+    expect(hear().textContent).toBe("■ Stop");
+    expect(snap().transport?.playing).toBe(true);
+    // The TopBar's ■ or Space: set_transport stop, seen only as a "transport" event. The
+    // snapshot is not refreshed and still says playing.
+    await mockExecute({ command: "set_transport", args: { action: "stop" } });
+    await settle(async () => { useStore.setState((s) => ({ transport: { ...s.transport, playing: false } })); });
+    expect(snap().transport?.playing).toBe(true);
+    expect(hear().textContent).toBe("▶ Hear the scale");
+    calls = [];
+    await settle(async () => { hear().click(); await new Promise((r) => setTimeout(r, 0)); });
+    expect(commands().filter((c) => c !== "get_snapshot")).toEqual(["set_transport", "preview_scale"]);
+    expect(calls[0].args).toMatchObject({ action: "play" });
   });
 
   it.each([

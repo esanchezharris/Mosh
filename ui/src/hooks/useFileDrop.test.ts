@@ -204,6 +204,28 @@ describe("useFileDrop: intercept, then router, else refused", () => {
     await act(async () => { window.dispatchEvent(dragEvent("drop", [])); });
   });
 
+  it("a zoned intercept hides the veil only while the drag is over its zone", async () => {
+    const card = document.createElement("aside");
+    card.dataset.zone = "checklist";
+    const inside = document.createElement("div");
+    card.appendChild(inside);
+    const lane = document.createElement("div");
+    host.append(card, lane);
+    cleanups.push(setFileDropRouter(vi.fn()),
+      setFileDropIntercept(vi.fn(), { zone: (t) => !!t?.closest('[data-zone="checklist"]'), hidesVeil: true }));
+    // in over the arrangement: the router places the file, so its veil names where
+    await act(async () => { lane.dispatchEvent(dragEvent("dragenter", [], { x: 300, y: 80 })); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, true]);
+    // over the checklist: the card lights instead, no veil
+    await act(async () => { inside.dispatchEvent(dragEvent("dragover", [], { x: 5, y: 5 })); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, false]);
+    // and back out over a lane: the veil again
+    await act(async () => { lane.dispatchEvent(dragEvent("dragover", [], { x: 300, y: 80 })); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([true, true]);
+    await act(async () => { lane.dispatchEvent(dragEvent("drop", [], { x: 300, y: 80 })); });
+    expect([dragging.at(-1), veils.at(-1)]).toEqual([false, false]);
+  });
+
   it("still says a file drag is over the window", async () => {
     await act(async () => { window.dispatchEvent(dragEvent("dragenter", [])); });
     expect(dragging.at(-1)).toBe(true);

@@ -303,7 +303,8 @@ function makeEngine(opts: EngineOpts = {}) {
     if (refused) return err(command, refused);
     return handle(command, args);
   });
-  const refresh = vi.fn(async () => { useStore.setState({ snapshot: snapshot() }); });
+  // As the store's refresh: the snapshot, and the live transport seeded from it.
+  const refresh = vi.fn(async () => { const snap = snapshot(); useStore.setState({ snapshot: snap, transport: { ...snap.transport! } }); });
   const byName = (name: string) => state.tracks.find((t) => t.name === name);
   return { state, calls, exec, refresh, snapshot, byName };
 }
@@ -629,6 +630,24 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     expect(commands()).not.toContain("batch_begin");                 // nothing was written to the song
   });
 
+  it("Beat: a stop from elsewhere (the live transport, no refresh) flips Hear back, and Hear plays the beat again", async () => {
+    await boot();
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    await click("v3-check-beat-hear");
+    expect(must("v3-check-beat-hear").textContent).toBe("■ Stop");
+    // The TopBar's ■ or Space: only the "transport" event; the snapshot still says playing.
+    engine.state.transport.playing = false;
+    await act(async () => { useStore.setState((s) => ({ transport: { ...s.transport, playing: false } })); });
+    await settle();
+    expect(useStore.getState().snapshot?.transport?.playing).toBe(true);
+    expect(must("v3-check-beat-hear").textContent).toBe("▶ Hear the scale");
+    const from = engine.calls.length;
+    await click("v3-check-beat-hear");
+    expect(commands(from)).toEqual(["set_transport", "preview_scale"]);
+    expect(argsOf("set_transport", from)[0]).toMatchObject({ action: "play" });
+  });
+
   it("Beat: with the click already looping the beat, Hear the scale sends only preview_scale, and Use stops the scale", async () => {
     await boot();
     vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
@@ -726,6 +745,13 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     // Outside the checklist: the workspace's (this harness mounts no router, so it is refused).
     const outside = document.createElement("div");
     host.appendChild(outside);
+    // The card lights only while the drag is over the checklist, where it takes the drop.
+    await act(async () => { outside.dispatchEvent(drag("dragenter", [])); outside.dispatchEvent(drag("dragover", [])); });
+    expect(must("v3-check-drop").getAttribute("data-armed")).toBeNull();
+    await act(async () => { must("v3-checklist").dispatchEvent(drag("dragover", [])); });
+    expect(must("v3-check-drop").getAttribute("data-armed")).toBe("true");
+    await act(async () => { outside.dispatchEvent(drag("dragover", [])); });
+    expect(must("v3-check-drop").getAttribute("data-armed")).toBeNull();
     let from = engine.calls.length;
     await act(async () => { outside.dispatchEvent(drag("drop", [wav()])); });
     await settle();
@@ -868,7 +894,8 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
   it("Voice: with no key yet Tuned Lead stays loose, and the line sends the singer to the Beat step", async () => {
     await boot();
     await click("v3-check-item-voice");
-    expect(must("v3-check-voice-key").textContent).toBe("No key yet, so the tuning stays loose. Set it under Beat.Set the key");
+    // No beat yet: the Beat item has no key menus without one, so the line asks for the beat.
+    expect(must("v3-check-voice-key").textContent).toBe("No key yet, so the tuning stays loose. Add a beat to set it.Add your beat");
     await click("v3-check-clean");
     const from = engine.calls.length;
     await click("v3-check-tuned");
@@ -876,6 +903,20 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     expect(commands(from)).not.toContain("set_key");
     await click("v3-check-voice-key-beat");
     expect(currentItem()).toBe("beat");
+    expect(el("v3-check-choose")).not.toBeNull();                    // what the Beat item offers with no beat
+    expect(el("v3-check-beat-key")).toBeNull();
+  });
+
+  it("Voice: with a beat but no key (a drums-only beat), the line sends the singer to the Beat item's key menus", async () => {
+    await boot();
+    vi.mocked(pickFiles).mockResolvedValue({ ok: true, files: ["/music/beat.wav"] });
+    await click("v3-check-choose");
+    await choose("v3-check-beat-scale", "none");
+    await click("v3-check-item-voice");
+    expect(must("v3-check-voice-key").textContent).toBe("No key yet, so the tuning stays loose. Set it under Beat.Set the key");
+    await click("v3-check-voice-key-beat");
+    expect(currentItem()).toBe("beat");
+    expect(el("v3-check-beat-key")).not.toBeNull();
   });
 
   // ── the singer's own preset on the voice ────────────────────────────────────────────
@@ -928,7 +969,7 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     await wearOwnPreset();
     await click("v3-check-item-voice");
     expect(el("v3-check-key-root")).toBeNull();
-    expect(must("v3-check-voice-key").textContent).toBe("Tuned to G#/Ab minor.Set the key");
+    expect(must("v3-check-voice-key").textContent).toBe("Tuned to G#/Ab minor.Add your beat");   // no beat yet
     const from = engine.calls.length;
     await click("v3-check-voice-key-beat");
     expect(currentItem()).toBe("beat");

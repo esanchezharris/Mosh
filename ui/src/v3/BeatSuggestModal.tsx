@@ -45,7 +45,9 @@ export function BeatSuggestModal({ snapshot }: { snapshot: Snapshot }) {
   }, [open]);
   useEffect(() => () => { void stopScale(storeScaleIO, "popup"); }, []);
   // The transport stopped some other way: the engine already ended the scale.
-  const playing = !!snapshot.transport?.playing;
+  // The live transport: the snapshot's only changes on a refresh, so a TopBar or Space stop
+  // would never reach it.
+  const playing = useStore((s) => s.transport.playing);
   useEffect(() => { if (!playing && hearing) scaleTransportStopped(); }, [playing]);   // eslint-disable-line react-hooks/exhaustive-deps
   // A key or scale change while hearing plays the new scale; No key stops it.
   const keySig = formKey?.key ? `${formKey.key.tonic}/${formKey.key.mode}` : "";

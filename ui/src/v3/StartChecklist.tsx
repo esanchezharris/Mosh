@@ -247,16 +247,24 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
       ? () => setNote("Stop the take first.")
       : (file, fileName) => addBeatRef.current({ kind: "path", file }, fileName),
     recording ? undefined : (clipId, fileName) => adoptBeatRef.current(clipId, fileName));
-    const enter = (e: DragEvent) => { if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) setDragging(true); };
+    // The card lights while a file drag is over the checklist, where it takes the drop; over
+    // the arrangement the drop is the workspace's and its veil names the lane instead.
+    const overChecklist = (e: DragEvent) => {
+      const files = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+      const target = e.target instanceof Element ? e.target : null;
+      setDragging(files && !!target?.closest('[data-testid="v3-checklist"]'));
+    };
     const leave = (e: DragEvent) => { if (!e.relatedTarget) setDragging(false); };
-    window.addEventListener("dragenter", enter);
+    window.addEventListener("dragenter", overChecklist);
+    window.addEventListener("dragover", overChecklist);
     window.addEventListener("dragleave", leave);
     window.addEventListener("drop", leave);
     return () => {
       clear();
       clearIntake();
       setDragging(false);
-      window.removeEventListener("dragenter", enter);
+      window.removeEventListener("dragenter", overChecklist);
+      window.removeEventListener("dragover", overChecklist);
       window.removeEventListener("dragleave", leave);
       window.removeEventListener("drop", leave);
     };
@@ -301,7 +309,8 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
     if (!chosenKey) { void stopScale(storeScaleIO, "checklist"); return; }
     if (!sameScaleKey(hearingScale.key, chosenKey)) startScale();
   }, [chosenKeySig]);   // eslint-disable-line react-hooks/exhaustive-deps
-  const transportPlaying = !!snapshot.transport?.playing;
+  // The live transport (see BeatSuggestModal): the snapshot's misses a TopBar or Space stop.
+  const transportPlaying = useStore((s) => s.transport.playing);
   useEffect(() => { if (!transportPlaying && hearingScale) scaleTransportStopped(); }, [transportPlaying]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const stopPreview = async () => {
@@ -718,10 +727,14 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                 <p className="set-hint" data-testid="v3-check-voice-key">
                   {tunerKeyNow
                     ? <>Tuned to <b>{tunerKeyNow.keyLabel} {tunerKeyNow.scale.toLowerCase()}</b>{tunerFromBeat ? ", from your beat" : ""}.</>
-                    : <>No key yet, so the tuning stays loose. Set it under Beat.</>}
+                    : beatClip
+                      ? <>No key yet, so the tuning stays loose. Set it under Beat.</>
+                      : <>No key yet, so the tuning stays loose. Add a beat to set it.</>}
+                  {/* The key menus live on the Beat item's form, which needs a beat: with none,
+                      the button says so rather than promising a key control that isn't there. */}
                   {!tunerFromBeat && (
                     <button type="button" className="btn ghost sm" data-testid="v3-check-voice-key-beat"
-                      onClick={() => setCurrent("beat")}>Set the key</button>
+                      onClick={() => setCurrent("beat")}>{beatClip ? "Set the key" : "Add your beat"}</button>
                   )}
                 </p>
               )}

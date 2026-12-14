@@ -28,12 +28,14 @@ const AUDIO_EXTENSIONS = [".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg"];
 // With a `zone` only drops whose target is in the zone go to it; a drop elsewhere is the
 // router's, as if no intercept were set (2026-12-14: only the checklist takes the beat, a
 // drop on the arrangement lands where it is dropped). `hidesVeil` keeps the window-wide
-// drop veil away while the intercept is set: the screen lights its own drop target.
+// drop veil away while the pointer is where the intercept takes the drop (its zone, or
+// everywhere without one): the screen lights its own drop target there, and over the rest
+// of the window the router's veil still names where the file will land.
 export type FileDropIntercept = (files: File[]) => void;
 export interface FileDropInterceptOptions {
   /** Takes the drop when this answers true for the element under the pointer. Omit: everywhere. */
   zone?: (target: Element | null) => boolean;
-  /** The app's full-window veil stays hidden while this intercept is set. */
+  /** The app's full-window veil stays hidden while the drag is where this intercept takes it. */
   hidesVeil?: boolean;
 }
 interface Intercept { handler: FileDropIntercept; opts: FileDropInterceptOptions }
@@ -137,10 +139,16 @@ export interface FileDragState {
   veil: boolean;
 }
 
+/** Whether the window-wide veil shows with the pointer over `target`: not where an
+ *  intercept that hides it takes the drop. */
+function veilAt(target: Element | null): boolean {
+  return !interceptFor(target)?.opts.hidesVeil;
+}
+
 export function useFileDrop(): FileDragState {
   const [state, setState] = useState<FileDragState>({ dragging: false, veil: false });
-  const setDragging = (on: boolean) => {
-    const next = on ? { dragging: true, veil: !dropIntercept?.opts.hidesVeil } : { dragging: false, veil: false };
+  const setDragging = (on: boolean, target: Element | null = null) => {
+    const next = on ? { dragging: true, veil: veilAt(target) } : { dragging: false, veil: false };
     setState((prev) => (prev.dragging === next.dragging && prev.veil === next.veil ? prev : next));
   };
 
@@ -157,13 +165,14 @@ export function useFileDrop(): FileDragState {
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
       const point = dropPointOf(e);
       reportHover(interceptFor(point.target) ? null : point);
+      setDragging(true, point.target);   // the veil follows the pointer in and out of a zone
     };
 
     const onDragEnter = (e: DragEvent) => {
       if (!dragHasFiles(e)) return;
       e.preventDefault();
       depth += 1;
-      setDragging(true);
+      setDragging(true, dropPointOf(e).target);
     };
 
     const onDragLeave = (e: DragEvent) => {

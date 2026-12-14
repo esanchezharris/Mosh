@@ -35,6 +35,9 @@ const undoPoint = (page: Page) => page.evaluate(async () => {
   return { txn: r.data?.currentTxn ?? null, total: r.data?.total ?? 0 };
 });
 /** The AutoTune's Key and Scale on a track, as menu positions (Key 0..11, Scale 0 Chromatic, 1 Major, 2 Minor). */
+/** The last preview_scale start the UI sent the mock, null after its stop (bridge.mock.ts). */
+const scaleAsked = (page: Page) => page.evaluate(() =>
+  (window as unknown as { __moshScalePreview?: Record<string, unknown> | null }).__moshScalePreview ?? null);
 const tunerKey = (t: Snap["tracks"][number] | undefined) => {
   const tuner = (t?.plugins ?? []).find((p) => p.type === "moshAutoTune");
   const at = (index: number, count: number) => Math.round((tuner?.params.find((p) => p.index === index)?.value ?? -1) * (count - 1));
@@ -218,20 +221,24 @@ test("beat: a file dropped on the checklist lands on the Beat track at bar 1, wi
   expect(named(s, "Lead vocal")!.clips).toHaveLength(0);
 });
 
-test("beat: with the step open, a file dropped outside the checklist is the workspace's, not the step's bar-1 beat; no window veil either way", async ({ page }) => {
+test("beat: with the step open, a file dropped on a lane outside the checklist lands on that lane, with the window veil over the arrangement", async ({ page }) => {
   await bootV3Start(page, { seed: "fresh" });
-  const box = (await list(page).boundingBox())!;
-  const viewport = page.viewportSize()!;
-  // Left of the checklist panel, in the arrangement.
-  const outside = { x: Math.max(40, box.x - 200), y: Math.min(viewport.height - 40, box.y + 200) };
-  expect(outside.x).toBeLessThan(box.x);
-  await dragFileAt(page, outside, WAV, "hover");
-  // The step's card is the drop target it lights; the full-window veil stays away while
-  // the step is open (hidesVeil), so it never covers the card it points at.
-  await expect(page.getByTestId("v3-drop-veil")).toHaveCount(0);
-  await dragFileAt(page, outside, WAV);
-  const beat = named(await snap(page), "Beat")!;
-  expect(beat.clips.filter((c) => c.start === 0 && c.name === "my beat.wav")).toHaveLength(0);
+  // A point on Ad-libs' lane, proven to be on that row (not under the checklist panel).
+  const adlibs = named(await snap(page), "Ad-libs")!;
+  const lane = (await page.locator(`[data-testid="v3-track"][data-track-id="${adlibs.id}"] .lane`).boundingBox())!;
+  const onLane = { x: lane.x + 120, y: lane.y + lane.height / 2 };
+  const onRow = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest("[data-track-id]")?.getAttribute("data-track-id") ?? null, onLane);
+  expect(onRow).toBe(adlibs.id);
+  // Over the arrangement the router places the file, so its veil shows and names where; the
+  // checklist's card does not light (the veil hides only over the checklist panel).
+  await dragFileAt(page, onLane, WAV, "hover");
+  await expect(page.getByTestId("v3-drop-veil")).toHaveCount(1);
+  await expect(page.getByTestId("v3-check-drop")).not.toHaveAttribute("data-armed", "true");
+  await dragFileAt(page, onLane, WAV);
+  await expect.poll(async () => named(await snap(page), "Ad-libs")!.clips.length).toBe(adlibs.clips.length + 1);
+  const s = await snap(page);
+  expect(named(s, "Ad-libs")!.clips.at(-1)!.name).toBe("my beat");               // clips are named without the extension
+  expect(named(s, "Beat")!.clips).toHaveLength(0);                     // not the step's bar-1 beat
   await expect(page.getByTestId("v3-check-tempo")).toHaveCount(0);
 });
 
@@ -257,7 +264,7 @@ test("voice: tuned by default on headphones, Sounds right marks it done; Clean a
   await page.getByTestId("v3-check-tuned").click();
   await expect(page.getByTestId("v3-check-tuned")).toHaveAttribute("aria-checked", "true");
   await expect(page.getByTestId("v3-check-key-root")).toHaveCount(0);   // no key picker here: the key is the Beat step's
-  await expect(page.getByTestId("v3-check-voice-key")).toContainText("No key yet, so the tuning stays loose. Set it under Beat.");
+  await expect(page.getByTestId("v3-check-voice-key")).toContainText("No key yet, so the tuning stays loose. Add a beat to set it.");
   lead = named(await snap(page), "Lead vocal");
   expect(presetIds(lead)).toEqual(["mosh.tuned-lead", "mosh.tuned-lead", "mosh.tuned-lead"]);
   expect((lead?.plugins ?? []).filter((p) => p.type === "moshAutoTune")).toHaveLength(1);
@@ -302,8 +309,15 @@ test("beat: Hear the scale is off on No key; it plays the beat and the scale, le
   await hear.click();
   await expect(hear).toHaveText("■ Stop");
   await expect.poll(async () => (await snap(page)).transport.playing).toBe(true);
+  // What the button asked the engine for ("preview_scale" is read-only, so it is not in the
+  // command trace: the mock keeps the last start, cleared by a stop).
+  const beatClipId = named(await snap(page), "Beat")!.clips[0]!.id;
+  await expect.poll(() => scaleAsked(page)).toMatchObject({ tonic: "F", mode: "minor", bpm: 88, clipId: beatClipId });
+  await page.getByTestId("v3-check-beat-key").selectOption("G");
+  await expect.poll(() => scaleAsked(page)).toMatchObject({ tonic: "G", mode: "minor" });
   await item(page, "voice").click();
   await expect.poll(async () => (await snap(page)).transport.playing).toBe(false);
+  await expect.poll(() => scaleAsked(page)).toBeNull();
   // set_transport writes log lines (machine state); the undo point stays where it was.
   expect((await undoPoint(page)).txn).toBe(before.txn);
 });

@@ -249,12 +249,21 @@ test("Hear the scale: off on No key; plays the beat and the scale over it; Keep 
   });
   const before = await undoPoint();
   const playing = () => page.evaluate(() => !!(window as unknown as { __moshStore: { getState: () => { snapshot: { transport: { playing?: boolean } } } } }).__moshStore.getState().snapshot.transport.playing);
+  // "preview_scale" is read-only, so not in the command trace: the mock keeps the last start
+  // the UI sent, and its stop clears it (bridge.mock.ts).
+  const asked = () => page.evaluate(() =>
+    (window as unknown as { __moshScalePreview?: Record<string, unknown> | null }).__moshScalePreview ?? null);
   await hear.click();
   await expect(hear).toHaveText("■ Stop");
   await expect.poll(playing).toBe(true);
+  const clipId = named(await snap(page), "Beat").clips[0].id;
+  await expect.poll(asked).toMatchObject({ tonic: "F", mode: "minor", bpm: 88, clipId });
+  await page.getByTestId("v3-beat-suggest-scale").selectOption("Major");
+  await expect.poll(asked).toMatchObject({ tonic: "F", mode: "major" });
   await keep(page).click();
   await expect(modal(page)).toHaveCount(0);
   await expect.poll(playing).toBe(false);
+  await expect.poll(asked).toBeNull();
   expect(await undoPoint()).toBe(before);
   expect((await snap(page)).session.tempo).toBe(120);      // nothing was accepted
 });
