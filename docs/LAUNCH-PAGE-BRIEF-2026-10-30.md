@@ -4,8 +4,9 @@
 > lived on its own full-screen page. Both are replaced:
 >
 > - Mosh opens into the regular V3 workspace with a **recording template** already made:
->   **Beat** (empty), **Lead vocal** (Tuned Lead) with its **Lead vocal · Takes** lane under
->   it (armed, heard live through the same chain; owner decision 2026-11-20: the lane is part
+>   **Recording** (the takes lane, first; named "Lead vocal · Takes" and under Lead vocal until
+>   2026-12-14, friends round 2), **Lead vocal** (Tuned Lead), **Ad-libs** and **Beat** (empty). The takes lane is
+>   (armed, heard live through the same chain; owner decision 2026-11-20: the lane is part
 >   of the song from the start, and pairing a phone reuses it) and **Ad-libs** (Clean Lead,
 >   not armed). One `new_project {template:"vocal"}`; its undo history starts empty.
 > - The page's steps are a **first-run checklist** over the workspace

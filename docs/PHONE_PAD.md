@@ -72,9 +72,14 @@ after 60 s without a phone explains same Wi-Fi, VPNs and the local-network promp
 
 Keeping a pass moves it to LEAD, advances the listening start to
 `max(previous listening start, that pass's end − lead-in)`, and restarts capture with
-no count-in. Rejecting a pass ("Again") mutes it, moves it to Takes, and rewinds to
-that pass's own entry point before restarting. Both are one undoable Tracktion
-transaction; navigation and lead-in are non-undoable preferences (Tracktion's
+no count-in. "Again" DELETES the pass from the song (friends round 2, 2026-12-14; a kept
+pass too: the owner's rule is "the take just recorded"), rewinds to that pass's own entry
+point and restarts. Its recording file stays in `<song> Recordings/` (Undo needs it), and
+the result names it (`deletedId`, `clipId`, `file`; `rejectedId` kept for older clients).
+The phone has no Undo: the Mac's one undo step brings the same clip back. Both are one
+undoable Tracktion transaction (Again while recording is two steps on the Mac: the landing,
+then the delete). A Mac seek (ruler or lane click) also moves the listening start, so the
+next Record starts at the playhead. Navigation and lead-in are non-undoable preferences (Tracktion's
 `UndoManager` never sees them, matching the `set_count_in` posture elsewhere in
 MoshOps).
 
@@ -99,7 +104,7 @@ the backend it runs against and is not a claim about the engine.
 | `loop_setup {trackId?}` | one undoable txn for the track insert; the arm/disarm calls each log their own non-undoable line | Resolves or creates the LEAD/Takes pair, arms Takes, disarms LEAD, and — since the review-round fix — disarms a previously-paired Takes track it is re-pointing away from, so two lanes never capture the same input twice. |
 | `loop_record` | lifecycle, no txn | Auto-runs `loop_setup` if needed, then starts capture from the listening start. |
 | `loop_keep {targetId}` | one undoable txn (skipped on RESUME) | Promotes a pass to LEAD, marks it keeper, advances the listening start, restarts capture with no count-in. |
-| `loop_again {targetId}` | one undoable txn (skipped when idempotent) | Marks a pass rejected, mutes it, moves it to Takes, rewinds to its entry point, restarts capture with no count-in. |
+| `loop_again {targetId}` | one undoable txn (the removal); while recording the landing is its own step first | Deletes the pass's clip from the song (its WAV stays on disk), rewinds to its entry point, re-points `lastId` / `reviewId` to the newest surviving pass, restarts capture with no count-in. Result: `deletedId`, `rejectedId` (same id, for older clients), `clipId`, `file`. A part still marked `rejected` comes from a song recorded before 2026-12-14 and shows as "preserved redo". |
 | `loop_hear {targetId}` | lifecycle, no txn | Finalizes an in-flight capture if needed, then plays from the target pass's entry point ("Review"). |
 | `loop_play_all` | lifecycle, no txn | Finalizes if needed, then plays from the listening start — backing, keepers, and the latest stopped unkept pass. |
 | `loop_stop` | lifecycle, stop-subset authority, never errors | Ends whatever is recording, preserving it: a pass the loop started is finalized as a pass; any other take (TopBar Record) lands the way a TopBar stop lands it, unstamped. Otherwise stops playback in place. `data.landed` says whether a take came out of it. |

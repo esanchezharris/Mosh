@@ -418,7 +418,8 @@ rec_wave  { takes: [{ trackId, key, file, startSec, punchInSec, secPerBin: 0.04,
   stopped and there is no `ended` between them: the key is the only signal.
 - `file` is the full path of the recording file, so the UI can hand the live picture to
   the clip that lands (`ui/src/store/events.ts` `adoptLiveTakes`), on whichever track it
-  lands.
+  lands. `loop_again` deletes the clip it lands (friends round 2): that take's picture then
+  waits in `recWaveDone` (capped) for the clip an Undo brings back.
 - The first frame of a take is sent even with no bins (it announces `key`, `startSec` and
   `punchInSec`; during a count-in that is how the UI knows to say COUNT IN).
 - One `{takes: [], ended: true}` on the tick after the transport leaves record.

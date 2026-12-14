@@ -38,7 +38,7 @@ Every command: **validate → begin a Tracktion undo transaction (if undoable) �
 | `remove_track` | `{trackId}` | ✓ | — | `snapshot_invalidated` |
 | `import_clip` | `{file, trackId?, newTrack?, startSeconds?, name?}` | ✓ | `{clipId, trackId, file, createdTrack}` | `snapshot_invalidated` |
 | `add_test_tone_clip` | `{seconds?, freq?, trackId?, name?}` | ✓ | `{clipId, trackId}` | `snapshot_invalidated` |
-| `set_transport` | `{action?: play\|stop\|toggle\|record, position?, loop?, loopStart?, loopEnd?}` | ✗ | `transport` | `transport` |
+| `set_transport` | `{action?: play\|stop\|toggle\|continue\|record\|to_start\|to_end, position?, keepMarker?, marker?, loop?, loopStart?, loopEnd?}` — `position` seeks and moves the start marker (where play started / where Stop returns) unless `keepMarker: true` (a playhead drag while playing); `marker` (seconds, clamped ≥ 0) moves only the start marker, applied after the play/stop handling. A seek that moves the marker (`position` without `keepMarker`, `to_start`, `marker`) also moves the engaged vocal loop's listening start, so loop Record starts at the playhead (never while recording; a preference, logged with the command). | ✗ | `transport` (+ `loop` when the loop's start moved) | `transport` |
 | `undo` / `redo` | `{}` | ✗ (drives the manager) | `bool` | `snapshot_invalidated` |
 | `jump_to_history` | `{txn}` | ✗ (drives the manager) | `{txn, undone, redone, from, depth}` | `snapshot_invalidated` |
 | `save` / `reload` | `{}` | ✗ | — | `reload`→`snapshot_invalidated` |
@@ -456,7 +456,7 @@ sound (absent when every note it covers reaches a narrower one); `durationSec`,
 ## Events (channel `"mosh_event"`, payload `{type, payload?}`)
 
 - `snapshot_invalidated` — structural change; the UI refetches the snapshot. This is the documented "resync" choice (`02 // VERIFY`: snapshot_invalidated vs precise inverse-deltas). Undo/redo and reload use it. Stage 2 may refine hot paths to precise deltas.
-- `transport` — `{playing, recording, position, looping, loopStart, loopEnd}`. Pushed on every `set_transport` AND **decimated to 30 Hz** by a backend timer while playing (telemetry never per-block). Drives the animated playhead without polling.
+- `transport` — `{playing, recording, position, looping, loopStart, loopEnd, startMarker}`. `startMarker` (additive, 2026-12-14) is where play started / where Stop returns while playing or recording, and the playhead when stopped (play starts there); a new or opened project resets it. Pushed on every `set_transport` AND **decimated to 30 Hz** by a backend timer while playing (telemetry never per-block). Drives the animated playhead without polling.
 - `rec_wave` — `{takes: [{trackId, key, file, startSec, punchInSec, secPerBin, from, bins: [[min,max],…]}], ended?}`,
   the take being recorded, as it grows (`MoshOps::recWaveFrame`, public so `--selftest` asserts it
   is silent while nothing records). Volatile telemetry: never in the snapshot or the JSONL log.
