@@ -119,29 +119,23 @@ inline LoopStopRoute loopStopRoute (bool recording, bool passInFlight, bool play
 }
 
 /** AGAIN DELETES THE PASS (friends round 2, 2026-12-14). The loop's last/review ids are
-    preferences that name a pass; once Again has removed one, an id still naming it would
-    keep the Booth's and the phone's Again/Review buttons live against a clip that is gone.
-    Each id that named the deleted pass moves to the NEWEST surviving pass (capture order,
-    which is what "Part N" means), or is cleared (empty) when none survives. An id that named
-    some other pass is left exactly as it was: the producer pointed at that one. */
+    preferences that name a pass, written through a null UndoManager, so an Undo never puts
+    them back. Again therefore leaves them naming the pass it deleted, and loop_state reports
+    an id whose pass is not in the song as null: the Booth's and the phone's Keep / Again /
+    Review find no target while the pass is gone, and the same target again the moment an
+    Undo brings the clip back. (Re-pointing them at an older pass, as the first version did,
+    left that older pass -- often a keeper -- as the target after the Undo, so the next Again
+    deleted a keeper.) `passes` is every pass in the song now. */
 struct LoopPassRef { juce::String id; int order = 0; };
-struct LoopIdsAfterDelete { juce::String lastId, reviewId; };
 
-inline LoopIdsAfterDelete loopIdsAfterDelete (const std::vector<LoopPassRef>& survivors,
-                                              const juce::String& deletedId,
-                                              const juce::String& lastId,
-                                              const juce::String& reviewId)
+inline juce::String loopLiveId (const juce::String& id, const std::vector<LoopPassRef>& passes)
 {
-    juce::String newest;
-    int newestOrder = 0;
-    for (const auto& pass : survivors)
-        if (pass.id.isNotEmpty() && pass.id != deletedId && (newest.isEmpty() || pass.order > newestOrder))
-        {
-            newest = pass.id;
-            newestOrder = pass.order;
-        }
-    auto repoint = [&] (const juce::String& id) { return id == deletedId ? newest : id; };
-    return { repoint (lastId), repoint (reviewId) };
+    if (id.isEmpty())
+        return {};
+    for (const auto& pass : passes)
+        if (pass.id == id)
+            return id;
+    return {};
 }
 
 /** RECORD STARTS WHERE THE PRODUCER PUT THE PLAYHEAD (friends round 2). A Mac seek that

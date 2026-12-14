@@ -1768,6 +1768,32 @@ juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
         return errResult ("set_audio_device", "no audio device in this session");
     }
 
+    // A HEAR click over the speakers asks for the output the singer chose to come back
+    // (ui/src/v3/speakerGuard.ts requestHearOn). The click is not a choice of device, so
+    // native decides by the automatic restore's rules: never during a take (re-opening the
+    // device would end it), never a device whose bounded open stalled or failed, and a
+    // probe before the open (friends round 2 review, 2026-12-14).
+    if ((bool) args.getProperty ("restoreIntended", false))
+    {
+        const auto intended = intendedOutput().output;
+        const auto asked = args.getProperty ("outputDevice", var()).toString();
+        juce::String refusal = asked.isNotEmpty() && asked != intended
+                                 ? "restoreIntended names " + asked + ", but the chosen output is "
+                                       + (intended.isNotEmpty() ? intended : juce::String ("none"))
+                                 : restoreOnRequestRefusal();
+        if (refusal.isNotEmpty())
+        {
+            logLine ("set_audio_device", args, false, refusal, false);
+            return errResult ("set_audio_device", refusal);
+        }
+        if (intended == adm().getAudioDeviceSetup().outputDeviceName)
+        {
+            // Already open: no re-open (never touch a device that is playing for nothing).
+            logLine ("set_audio_device", args, true, {}, false);
+            return okResult ("set_audio_device", currentAudioSelection (intended));
+        }
+    }
+
     const auto err = applyAudioDeviceSetup (args);
     if (err.isNotEmpty())
     {

@@ -194,7 +194,7 @@ void runKeepOwner (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallb
         const auto again = command (ops, "loop_again", object ({ { "targetId", passIds[1] } }));
         const auto againData = dataOf (again);
         check (ok (again) && (bool) againData.getProperty ("applied", false),
-               "loop_again commits the reject (applied:true) with no device" + why (again));
+               "loop_again commits the delete (applied:true) with no device" + why (again));
         check (againData.hasProperty ("restarted") && ! (bool) againData.getProperty ("restarted", true)
                    && againData.getProperty ("reason", var()).toString().isNotEmpty(),
                "loop_again says recording did not restart, and why ("

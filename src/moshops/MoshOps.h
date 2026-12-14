@@ -1431,6 +1431,12 @@ private:
     bool publishOutputRoute();
     /** Re-opens the intended output when audio/OutputRoute.h planOutputRestore says so. */
     void restoreIntendedOutputIfDue();
+    /** What planOutputRestore decides from, read now (OutputRoute.h). */
+    audio::OutputRestoreFacts outputRestoreFacts();
+    /** set_audio_device {restoreIntended:true} (a HEAR click over the speakers): why the
+        intended output may not be re-opened now, or empty. The automatic restore's rules
+        (never mid-take, never a stalled or failed device) plus its bounded probe. */
+    juce::String restoreOnRequestRefusal();
     IntendedOutput intendedOutput();
     /** An explicit set_audio_device {outputDevice}: the new intention ("" forgets it). */
     void rememberIntendedOutput (const juce::String& type, const juce::String& output);

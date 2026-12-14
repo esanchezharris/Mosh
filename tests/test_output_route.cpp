@@ -412,3 +412,56 @@ TEST_CASE ("lost output: the adopted intention puts the headphones back on replu
     again.intendedOutput = adopted;
     CHECK (lostOutputToAdopt (again).isEmpty());
 }
+
+TEST_CASE ("a HEAR click's restore request goes by the automatic restore's rules", "[output-route][output-restore][restore-request]")
+{
+    // The owner's case after the replug: the headphones are listed again, the speakers are
+    // open, and the singer clicks HEAR. The click asks for the headphones back
+    // (set_audio_device {restoreIntended:true}); native decides, not the click.
+    OutputRestoreFacts f;
+    f.intendedType = "CoreAudio";
+    f.intendedOutput = "External Headphones";
+    f.currentType = "CoreAudio";
+    f.currentOutput = "MacBook Pro Speakers";
+    f.audioWanted = true;
+    f.intendedListed = true;
+    f.commandRunning = true;              // the asking command is the one running
+    CHECK (restoreOnRequestRefusal (f).isEmpty());
+
+    SECTION ("never during a take: re-opening the device would end it")
+    {
+        f.recording = true;
+        const auto why = restoreOnRequestRefusal (f);
+        CHECK (why.startsWith ("A take is recording"));
+        CHECK (why.contains ("External Headphones"));
+    }
+    SECTION ("never a device whose bounded open stalled (AUD-017) or failed since it reappeared")
+    {
+        f.openTimedOut = true;
+        CHECK (restoreOnRequestRefusal (f).contains ("did not open last time"));
+        f.openTimedOut = false;
+        f.failedSinceListed = true;
+        CHECK (restoreOnRequestRefusal (f).contains ("did not open last time"));
+    }
+    SECTION ("not plugged in, no intention, the environment's pin, another device type: refused")
+    {
+        auto unplugged = f;
+        unplugged.intendedListed = false;
+        CHECK (restoreOnRequestRefusal (unplugged) == "External Headphones is not plugged in");
+        auto none = f;
+        none.intendedOutput = {};
+        CHECK (restoreOnRequestRefusal (none).isNotEmpty());
+        auto pinned = f;
+        pinned.pinnedByEnvironment = true;
+        CHECK (restoreOnRequestRefusal (pinned).isNotEmpty());
+        auto otherType = f;
+        otherType.intendedType = "Aggregate";
+        CHECK (restoreOnRequestRefusal (otherType).isNotEmpty());
+    }
+    SECTION ("already open: nothing to refuse")
+    {
+        f.currentOutput = f.intendedOutput;
+        f.recording = true;
+        CHECK (restoreOnRequestRefusal (f).isEmpty());
+    }
+}

@@ -168,31 +168,56 @@ void MoshOps::rememberIntendedOutput (const juce::String& type, const juce::Stri
     file.replaceWithText (JSON::toString (var (o)));
 }
 
+audio::OutputRestoreFacts MoshOps::outputRestoreFacts()
+{
+    const auto intended = intendedOutput();
+    auto& dm = adm();
+    audio::OutputRestoreFacts facts;
+    facts.intendedType = intended.type;
+    facts.intendedOutput = intended.output;
+    facts.currentType = dm.getCurrentAudioDeviceType();
+    facts.currentOutput = dm.getAudioDeviceSetup().outputDeviceName;
+    if (intended.output.isNotEmpty())
+        if (auto* type = dm.getCurrentDeviceTypeObject())
+            facts.intendedListed = type->getDeviceNames (false).contains (intended.output);
+    facts.audioWanted = eng.audioRequested();
+    facts.recording = eng.edit().getTransport().isRecording() || loopCurrent_.active;
+    facts.commandRunning = execDepth_ > 0;
+    facts.pinnedByEnvironment = outputPinnedByEnvironment_;
+    facts.failedSinceListed = outputRestoreFailed_ && facts.intendedListed;
+    facts.openTimedOut = eng.outputOpenTimedOut (intended.output);
+    return facts;
+}
+
+juce::String MoshOps::restoreOnRequestRefusal()
+{
+    const auto facts = outputRestoreFacts();
+    if (const auto why = audio::restoreOnRequestRefusal (facts); why.isNotEmpty())
+        return why;
+    if (facts.intendedOutput == facts.currentOutput)
+        return {};
+    // Nobody picked this device by hand, so its open is bounded first, exactly as the
+    // automatic restore's is (a Bluetooth output can be listed before it can be opened).
+    if (const auto refused = eng.probeOutputOpen (facts.intendedOutput); refused.isNotEmpty())
+    {
+        outputRestoreFailed_ = true;
+        return facts.intendedOutput + " did not open: " + refused;
+    }
+    return {};
+}
+
 void MoshOps::restoreIntendedOutputIfDue()
 {
     if (outputRouteWatcher_ == nullptr || restoringIntendedOutput_)
         return;
 
     const auto intended = intendedOutput();
-    auto& dm = adm();
-    const auto previousOutput = dm.getAudioDeviceSetup().outputDeviceName;
+    const auto previousOutput = adm().getAudioDeviceSetup().outputDeviceName;
 
-    audio::OutputRestoreFacts facts;
-    facts.intendedType = intended.type;
-    facts.intendedOutput = intended.output;
-    facts.currentType = dm.getCurrentAudioDeviceType();
-    facts.currentOutput = previousOutput;
-    if (intended.output.isNotEmpty())
-        if (auto* type = dm.getCurrentDeviceTypeObject())
-            facts.intendedListed = type->getDeviceNames (false).contains (intended.output);
+    auto facts = outputRestoreFacts();
     if (! facts.intendedListed)
         outputRestoreFailed_ = false;   // gone again: its next appearance gets a fresh try
-    facts.audioWanted = eng.audioRequested();
-    facts.recording = eng.edit().getTransport().isRecording() || loopCurrent_.active;
-    facts.commandRunning = execDepth_ > 0;
-    facts.pinnedByEnvironment = outputPinnedByEnvironment_;
     facts.failedSinceListed = outputRestoreFailed_;
-    facts.openTimedOut = eng.outputOpenTimedOut (intended.output);
 
     const auto plan = audio::planOutputRestore (facts);
     outputRestorePending_ = plan == audio::OutputRestore::wait;

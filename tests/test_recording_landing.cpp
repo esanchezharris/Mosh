@@ -348,12 +348,18 @@ TEST_CASE ("loop: count-in, and the sentences Keep / Again answer with", "[recor
     REQUIRE_FALSE (loopInCountIn (false, 1.5, 2.0));   // not recording: never a count-in
 
     REQUIRE (loopLandingError ({}) == "Nothing was captured");
-    REQUIRE (loopLandingError ("Lead vocal") == "The take landed on \"Lead vocal\", not the Takes lane");
+    REQUIRE (loopLandingError ("Lead vocal") == "The take landed on \"Lead vocal\", not the recording lane");
+    // Named by the lane's own track name: a friends-build song has no "Takes lane" (round 2
+    // renamed it "Recording"), and an older song's is "<Lead> · Takes".
+    REQUIRE (loopLandingError ("Lead vocal", "Recording") == "The take landed on \"Lead vocal\", not \"Recording\"");
 
     REQUIRE (loopCountInRefusal().startsWith ("Still counting in"));
     REQUIRE (loopCountInRefusal().endsWith ("wait for the downbeat"));
-    REQUIRE (loopNoInputReason().startsWith ("The Takes lane has no usable input"));
-    REQUIRE (loopStartFailedReason() == "Recording did not start on the Takes lane");
+    REQUIRE (loopNoInputReason ("Recording").startsWith ("\"Recording\" has no usable input"));
+    REQUIRE (loopNoInputReason ({}).startsWith ("The recording lane has no usable input"));
+    REQUIRE_FALSE (loopNoInputReason ("Recording").contains ("Takes lane"));
+    REQUIRE (loopStartFailedReason ("Recording") == "Recording did not start on \"Recording\"");
+    REQUIRE (loopStartFailedReason ({}) == "Recording did not start on the recording lane");
 }
 
 TEST_CASE ("track input: an unpaired track takes its input literally", "[recording][input-pair]")
@@ -575,42 +581,34 @@ TEST_CASE ("the monitor mode a track reports: its input, else what is queued, el
 }
 
 // ── Friends round 2: Again deletes the pass; Record starts where the producer seeked ──
-TEST_CASE ("again: the last/review ids that named the deleted pass move to the newest survivor", "[recording][loop-again]")
+TEST_CASE ("again: an id naming a pass that is not in the song reads as no target", "[recording][loop-again]")
 {
     using mosh::recording::LoopPassRef;
-    using mosh::recording::loopIdsAfterDelete;
-    const std::vector<LoopPassRef> survivors { { "p1", 1 }, { "p3", 3 }, { "p2", 2 } };
+    using mosh::recording::loopLiveId;
+    const std::vector<LoopPassRef> passes { { "p1", 1 }, { "p3", 3 }, { "p2", 2 } };
 
-    SECTION ("both named the deleted pass: both move to the newest by capture order, not list order")
+    SECTION ("a pass in the song is reported as it is")
     {
-        const auto ids = loopIdsAfterDelete (survivors, "p4", "p4", "p4");
-        CHECK (ids.lastId == "p3");
-        CHECK (ids.reviewId == "p3");
+        CHECK (loopLiveId ("p3", passes) == "p3");
+        CHECK (loopLiveId ("p1", passes) == "p1");
     }
-    SECTION ("an id naming another pass is left as the producer pointed it")
+    SECTION ("a deleted pass is reported as none, never as another pass (a keeper must not become the target)")
     {
-        const auto ids = loopIdsAfterDelete (survivors, "p4", "p4", "p1");
-        CHECK (ids.lastId == "p3");
-        CHECK (ids.reviewId == "p1");
+        CHECK (loopLiveId ("p4", passes).isEmpty());
     }
-    SECTION ("the deleted pass in the survivors list (called before removal) is never chosen")
+    SECTION ("nothing in the song: none")
     {
-        const std::vector<LoopPassRef> withDeleted { { "p1", 1 }, { "p9", 9 } };
-        const auto ids = loopIdsAfterDelete (withDeleted, "p9", "p9", "p9");
-        CHECK (ids.lastId == "p1");
-        CHECK (ids.reviewId == "p1");
+        CHECK (loopLiveId ("p1", {}).isEmpty());
     }
-    SECTION ("nothing survives: both are cleared")
+    SECTION ("an unset id stays unset")
     {
-        const auto ids = loopIdsAfterDelete ({}, "p1", "p1", "p1");
-        CHECK (ids.lastId.isEmpty());
-        CHECK (ids.reviewId.isEmpty());
+        CHECK (loopLiveId ({}, passes).isEmpty());
     }
-    SECTION ("unset ids stay unset")
+    SECTION ("the Undo case: the same id reads live again once its pass is back")
     {
-        const auto ids = loopIdsAfterDelete (survivors, "p1", {}, {});
-        CHECK (ids.lastId.isEmpty());
-        CHECK (ids.reviewId.isEmpty());
+        auto restored = passes;
+        restored.push_back ({ "p4", 4 });
+        CHECK (loopLiveId ("p4", restored) == "p4");
     }
 }
 

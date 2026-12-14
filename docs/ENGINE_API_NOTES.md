@@ -559,6 +559,19 @@ logs one `set_audio_device` line with `args.restoredIntended: true`, `origin: "n
 There is no intention until the first hand-made `set_audio_device {outputDevice}` after this
 change: an existing install keeps today's behaviour until then.
 
+**A restore asked for by a click** (friends round 2 review, 2026-12-14). A HEAR click over the
+speakers (`ui/src/v3/speakerGuard.ts requestHearOn`) sends `set_audio_device {outputDevice,
+restoreIntended: true}` to put back the output the singer chose. The click is not a choice of
+device, so `cmdSetAudioDevice` decides it by the automatic restore's rules
+(`audio::restoreOnRequestRefusal` over the same `OutputRestoreFacts`): refused with a reason
+while a take rolls or a loop pass is in flight (re-opening the device would end the take),
+for an output that is not listed, whose bounded open timed out in this run, or that failed
+since it reappeared, and for an `outputDevice` that is not the intended one; otherwise the
+AUD-017 probe runs first (a failed probe is refused and marks it failed), then the ordinary
+`set_audio_device` path opens it. Already open: answered ok with nothing re-opened. The UI
+does not even ask while a take records: it says Mosh switches back when the take ends.
+Additive arg; a refusal is logged `ok:false` like any failed `set_audio_device`.
+
 **Tests.** `tests/test_output_route.cpp` (`[output-route]`: the classifier matrix, the
 restore planner, and one read-only watcher case; `[.output-route-live]`, hidden, prints this
 machine's outputs). `--selftest` section

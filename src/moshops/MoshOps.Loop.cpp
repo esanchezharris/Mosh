@@ -333,8 +333,19 @@ juce::var MoshOps::loopStateVar()
     // toggle) leaves loopCurrent_ set until the next command forgets it, and the Booth must not
     // claim a pass is in flight in between. A pure read -- loopForgetStaleCapture clears it.
     state->setProperty ("currentId", loopCurrentIdVar());
-    state->setProperty ("lastId", optionalId (node.getProperty (ids::loopLastId, var()).toString()));
-    state->setProperty ("reviewId", optionalId (node.getProperty (ids::loopReviewId, var()).toString()));
+    // An id naming a pass that is not in the song (Again deleted it) reads as null; the same
+    // id is live again once an Undo brings the pass back (RecordingLanding.h loopLiveId).
+    // (With no loop pair there are no contributions to check against: reported as stored.)
+    std::vector<recording::LoopPassRef> passes;
+    for (auto& entry : found)
+        passes.push_back ({ entry.clip->state.getProperty (ids::moshLoopPassId, var()).toString(), entry.order });
+    auto liveId = [&] (const juce::Identifier& key)
+    {
+        const auto stored = node.getProperty (key, var()).toString();
+        return optionalId (engaged ? recording::loopLiveId (stored, passes) : stored);
+    };
+    state->setProperty ("lastId", liveId (ids::loopLastId));
+    state->setProperty ("reviewId", liveId (ids::loopReviewId));
     state->setProperty ("auditionedId", optionalId (loopAuditionedId_));
     state->setProperty ("contributions", contributions);
     // The ANSWER, not the evidence. `phoneSeenMs` is a juce::Time::getMillisecondCounterHiRes
@@ -457,7 +468,7 @@ bool MoshOps::loopClaimRecordTarget (LoopClaim& claim, juce::String& reason)
     auto* chosen = plan.usable() ? instanceFor (plan.takesDevice) : nullptr;
     if (chosen == nullptr)
     {
-        reason = recording::loopNoInputReason();
+        reason = recording::loopNoInputReason (takes != nullptr ? takes->getName() : juce::String());
         return false;   // validated before anything is written
     }
 
@@ -643,7 +654,7 @@ bool MoshOps::loopStartCapture (double startQn, bool bypassCountIn, juce::String
         takes == nullptr || input == nullptr || ! input->isRecordingActive (takes->itemID))
     {
         applyCountInToEdit();
-        reason = recording::loopNoInputReason();
+        reason = recording::loopNoInputReason (takes != nullptr ? takes->getName() : juce::String());
         return false;
     }
 
@@ -663,7 +674,7 @@ bool MoshOps::loopStartCapture (double startQn, bool bypassCountIn, juce::String
         if (transport.isRecording() || transport.isPlaying())
             transport.stop (/*discardRecordings=*/ true, /*clearDevices=*/ false);
         transport.setPosition (tracktion::TimePosition::fromSeconds (startSec));
-        reason = recording::loopStartFailedReason();
+        reason = recording::loopStartFailedReason (takes != nullptr ? takes->getName() : juce::String());
         return false;
     }
 
@@ -1126,7 +1137,8 @@ juce::var MoshOps::cmdLoopKeep (const juce::var& args)
         const auto finalized = loopFinalizeCapture();
         if (! finalized.landed)
         {
-            const auto error = recording::loopLandingError (finalized.strayTrackName);
+            auto* lane = loopTakesTrack();
+            const auto error = recording::loopLandingError (finalized.strayTrackName, lane != nullptr ? lane->getName() : juce::String());
             logLine (kName, args, false, error, false);
             emitSnapshotInvalidated();   // a take that landed elsewhere is still a new clip
             emit ("transport", transportToVar());
@@ -1254,7 +1266,8 @@ juce::var MoshOps::cmdLoopAgain (const juce::var& args)
         const auto finalized = loopFinalizeCapture();
         if (! finalized.landed)
         {
-            const auto error = recording::loopLandingError (finalized.strayTrackName);
+            auto* lane = loopTakesTrack();
+            const auto error = recording::loopLandingError (finalized.strayTrackName, lane != nullptr ? lane->getName() : juce::String());
             logLine (kName, args, false, error, false);
             emitSnapshotInvalidated();   // a take that landed elsewhere is still a new clip
             emit ("transport", transportToVar());
@@ -1287,29 +1300,13 @@ juce::var MoshOps::cmdLoopAgain (const juce::var& args)
 
     // Preferences, after the undoable write (the G14 rule). Rewinding to the pass's OWN entry
     // is what makes "again" mean again: the next attempt starts exactly where that one did.
-    // The last/review ids that named the deleted pass move to the newest surviving pass.
+    // lastId / reviewId are left naming the deleted pass: loop_state reports them as null
+    // while it is gone (recording::loopLiveId), and an Undo that brings the clip back makes
+    // it the target again. Re-pointing them here would survive the Undo (these writes have no
+    // UndoManager) and leave an older pass, often a keeper, as what Again deletes next.
     auto node = projectSettingsTree();
     node.setProperty (ids::loopListeningQn, entryQn, nullptr);
     node.setProperty (ids::loopEntryQn, entryQn, nullptr);
-    {
-        std::vector<recording::LoopPassRef> survivors;
-        for (auto* track : { loopLeadTrack(), loopTakesTrack() })
-            if (track != nullptr)
-                for (auto* c : track->getClips())
-                    if (c != nullptr && c->state.hasProperty (ids::moshLoopPassId))
-                        survivors.push_back ({ c->state.getProperty (ids::moshLoopPassId, var()).toString(),
-                                               (int) c->state.getProperty (ids::moshLoopOrder, 0) });
-        const auto repointed = recording::loopIdsAfterDelete (survivors, targetId,
-                                                         node.getProperty (ids::loopLastId, var()).toString(),
-                                                         node.getProperty (ids::loopReviewId, var()).toString());
-        auto writeId = [&node] (const juce::Identifier& key, const juce::String& value)
-        {
-            if (value.isEmpty()) node.removeProperty (key, nullptr);
-            else                 node.setProperty (key, value, nullptr);
-        };
-        writeId (ids::loopLastId, repointed.lastId);
-        writeId (ids::loopReviewId, repointed.reviewId);
-    }
     if (loopAuditionedId_ == targetId)
         loopAuditionedId_.clear();
     eng.markDirty();

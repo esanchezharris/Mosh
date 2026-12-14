@@ -11526,9 +11526,16 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             check (part.getProperty ("clipId", var()).toString() == passClipId, "...with the SAME clip id");
             check (clipTrackId (passClipId) == leadId, "...on the track it was deleted from (the Lead)");
             check ((bool) part.getProperty ("keeper", false), "...and still a keeper");
+            // The ids are preferences an Undo never touches; they still name the restored
+            // pass, so Keep / Again / Review act on IT, never on an older (kept) pass.
+            const auto st = loopState();
+            check (st.getProperty ("lastId", var()).toString() == passId,
+                   "after the Undo, lastId names the restored pass again (got '" + st.getProperty ("lastId", var()).toString() + "')");
+            check (st.getProperty ("reviewId", var()).toString() == passId, "...and so does reviewId");
         }
         check (ok (cmd (ops, "redo")), "redo after loop_again ok");
         check (clipTrackId (passClipId).isEmpty(), "redo removes the pass again");
+        check (loopState().getProperty ("lastId", var()).isVoid(), "after the redo, lastId reads null again (its pass is gone)");
         check (ok (cmd (ops, "undo")), "undo the redo: the pass is back for the checks below");
         check (clipTrackId (passClipId) == leadId, "the pass is back on the Lead");
 
@@ -11827,8 +11834,19 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         // Swap to ANOTHER project, then open the saved one back.
         auto npFile2 = eng.sessionDir().getChildFile ("projects").getChildFile ("selftest-new2.mosh");
         npFile2.deleteFile();
+        // WS-start-marker: a project replacement resets the start marker (emitProjectReplaced).
+        // Observed WITHOUT re-stamping it: a play would set it to the playhead and hide a
+        // missing reset, so the witness is a Stop, which returns to the marker.
+        {
+            auto* seek = new DynamicObject(); seek->setProperty ("position", 2.0);
+            cmd (ops, "set_transport", var (seek));
+            cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 2
+        }
         check (ok (cmd (ops, "new_project", args1 ("name", "selftest-new2"))), "second new_project ok");
         check (tracks (ops) == 0, "second new project is empty");
+        cmd (ops, "set_transport", args1 ("action", "stop"));
+        check (std::abs ((double) ops.snapshot()["transport"].getProperty ("position", -1.0)) < 0.01,
+               "start marker: a new project resets it (Stop returns to 0, not to the old song's 2 s)");
         sawProjectReplacementEvent = false;
         lastProjectReplacementReason.clear();
         lastProjectReplacementManagedByUi = true;
