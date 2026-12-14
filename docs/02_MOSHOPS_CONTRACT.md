@@ -608,7 +608,9 @@ Stage 5 adds `accept_render` / `reject_render` lines as explicit **taste labels*
   event, no snapshot change. `bpm: 0` (no pulse) and `key: null` (nothing pitched) are ok answers.
   `tonic` is spelt with sharps, as `set_key` takes it; `mode` is `major` or `minor`. `confidence`
   is the correlation with the key's profile and `margin` its lead over the best key that is not
-  its relative; they only choose the UI's wording. Errors: `no wave clip: <id>`, `cannot read
+  its relative, on the key score (since 2026-12-14 that score also weighs how much of the beat
+  falls inside the key's scale, so a loop that dwells on its fifth keeps its own key); they only
+  choose the UI's wording. Errors: `no wave clip: <id>`, `cannot read
   the audio file`. `detect_clip_bpm`'s result shape is unchanged.
 - It is a UI command (`UI_ONLY_COMMANDS`), not an agent command, `Class::Async` for agent
   transactions and `Unguarded` for multiplayer locks.
