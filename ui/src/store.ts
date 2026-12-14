@@ -4,7 +4,7 @@ import {
   getRemoteStatus, startRemotePairing, stopRemoteCompanion,
 } from "./bridge";
 import type {
-  Snapshot, MoshEvent, CommandResult, Clip,
+  Snapshot, MoshEvent, CommandResult, Clip, AudioStallEvent,
 } from "./types";
 import { versionBannerError } from "./types";
 import type { RemoteStatus } from "./bridge";
@@ -24,7 +24,7 @@ import { HISTORY_MOVES, movesUndoHead, noteUndoHeadMove, undoHeadMark } from "./
 // Per-rail "mosh_event" handler bodies (verbatim motion from init(); the dispatch
 // order + conditions stay in init() below, which is load-bearing).
 import {
-  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onRecWave, adoptLiveTakes, onAudioRoute, withAudioRoute, onSpectrum, onPluginScanProgress,
+  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onRecWave, adoptLiveTakes, onAudioRoute, audioStallOf, withAudioRoute, onSpectrum, onPluginScanProgress,
   onTranscribeStatus, onBuildLyricsStatus, onSkeletonStatus, onSketchStatus,
   onLayerRenderProgress, onLayerStatus, onMpState,
   onPeerSelection, onPeerPresence, onMpCommitDone,
@@ -78,6 +78,11 @@ export type State = {
   // a command — the prime directive keeps pure view state off the bridge).
   recoveryDismissed: boolean;
   dismissRecovery: () => void;
+  // Friends round 2 — the latest "audio_stall" event this run (the notice also reads
+  // snapshot.session.lastAudioStall), and the stall the producer dismissed here.
+  audioStall: AudioStallEvent | null;
+  audioStallDismissedId: string | null;
+  dismissAudioStall: () => Promise<void>;
 
   // UI-local view state (NOT commands — the swappable-seam rule: zoom, tool,
   // snap, selection never cross the bridge).
@@ -493,6 +498,13 @@ export const useStore = create<State>((set, get, api) => ({
   lastError: null,
   recoveryDismissed: false,
   dismissRecovery: () => set({ recoveryDismissed: true }),
+  audioStall: null,
+  audioStallDismissedId: null,
+  dismissAudioStall: async () => {
+    const id = get().audioStall?.id ?? get().snapshot?.session.lastAudioStall?.id ?? null;
+    set({ audioStall: null, audioStallDismissedId: id });
+    await get().exec("dismiss_audio_stall", {});
+  },
 
   pxPerSec: 80,
   // 42 is load-bearing, not aesthetic: PianoRoll.dragAxes.test.ts and
@@ -671,6 +683,10 @@ export const useStore = create<State>((set, get, api) => ({
         onRecWave(ev, set);
       } else if (ev.type === "audio_route") {
         onAudioRoute(ev, set, get);
+      } else if (ev.type === "audio_stall") {
+        // The native side follows it with a snapshot_invalidated (session.lastAudioStall).
+        const stall = audioStallOf(ev.payload);
+        if (stall) set({ audioStall: stall });
       } else if (ev.type === "spectrum") {
         onSpectrum(ev, set);
       } else if (ev.type === "plugin_scan_progress") {

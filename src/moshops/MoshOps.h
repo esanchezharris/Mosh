@@ -172,6 +172,9 @@ public:
 
     /** Full session snapshot — bound to the WebView's get_snapshot. */
     juce::var snapshot();
+    /** The audio-stall notice's "Reveal report": shows the pending report in Finder. Not a
+        command (it changes nothing); reached through a WebBridge native function. */
+    juce::var revealAudioStallReport();
 
     /** True while any Direct Re-Imagine work could still land: MoshOps holds a request
         (generation or decision validation) or a worker is still running, including one whose
@@ -1721,6 +1724,15 @@ private:
     juce::var  substituteRecoveryIds (const juce::var& args, const juce::HashMap<juce::String, juce::String>& idMap);
     juce::var  cmdRecoverSession (const juce::var& args);
     juce::var  cmdDiscardRecovery (const juce::var& args);
+    // Friends round 2 — the audio-stall watchdog's notice (MoshOps.AudioStall.cpp).
+    juce::var  cmdDismissAudioStall (const juce::var& args);
+    void       wireAudioStallWatchdog();
+    void       unwireAudioStallWatchdog();
+    juce::var  pendingAudioStall();   // snapshot.session.lastAudioStall (cached per file stat)
+    juce::File stallJsonlFile_;
+    juce::int64 stallJsonlSize_ = -2;
+    juce::int64 stallJsonlModified_ = 0;
+    juce::var  stallPending_;
     juce::var  cmdOpenWithoutPlugins (const juce::var& args);   // FS-T2 — plugin-crash safe mode
     bool        wasPlaying = false;
     // CAP-AUT-006 — did last tick's "mute_automation" rail carry anything? Drives the

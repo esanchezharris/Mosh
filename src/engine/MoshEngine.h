@@ -9,6 +9,7 @@ namespace mosh
 {
 namespace te = tracktion::engine;
 namespace undotrace { class Tracer; }
+class AudioStallWatchdog;
 
 /** Owns the single te::Engine and the current te::Edit for the app lifetime
     (01 §1). Provides lifecycle + access only — it does NOT expose mutation to
@@ -122,6 +123,12 @@ public:
     juce::File  latencyCalibrationFile() const { return session.getChildFile ("latency-calibration.json"); }
 
     juce::File sessionDir() const { return session; }
+    /** Where audio-stall reports go (AudioStallWatchdog): ~/Library/Mosh/logs for the
+        owner's own session; MOSH_LOGS_DIR when set; otherwise the harness session's own
+        logs folder, so a harness never writes the owner's library. */
+    juce::File logsDir() const;
+    /** The audio-stall watchdog: present whenever audio was requested (never headless). */
+    AudioStallWatchdog* stallWatchdog() { return stallWatchdogPtr.get(); }
     /** True only for the GUI's own session (~/Library/Mosh/session). Every harness,
         selftest and script engine is isolated and must keep off the owner's machine-wide
         libraries (see MoshOps::presetsUserRoot). */
@@ -285,6 +292,8 @@ private:
     std::unique_ptr<te::Edit>   editPtr;
     // MOSH_UNDO_TRACE only (engine/UndoTrace.h): follows the live Edit via wireEditResolvers.
     std::unique_ptr<undotrace::Tracer> undoTracer;
+    std::unique_ptr<AudioStallWatchdog> stallWatchdogPtr;   // friends round 2: see audio/AudioStallWatchdog.h
+    void createStallWatchdog();
     // Borrowed (non-owning) pointer to the MoshEngineBehaviour the Engine owns —
     // typed as the base here because the concrete type is anonymous-namespace-local
     // to MoshEngine.cpp. Lets the PRF-001 accessors mutate its audioThreads atomic.

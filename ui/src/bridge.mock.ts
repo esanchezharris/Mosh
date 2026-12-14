@@ -257,8 +257,17 @@ const MOCK_FAULTS: ReadonlySet<string> = new Set(
     .split(",").map((f) => f.trim().toLowerCase()).filter(Boolean));
 const mockFault = (name: string): boolean => MOCK_FAULTS.has(name);
 
+// ?mockAudioStall=1 — a stall the last launch left behind (snapshot.session.lastAudioStall),
+// for the audio-stall notice. Dev/e2e only, like the fixtures above.
+const MOCK_AUDIO_STALL = new URLSearchParams(window.location.search).get("mockAudioStall") === "1";
+const MOCK_STALL_FIXTURE = {
+  id: "20261214-120000000Z-callback_stuck", at: "2026-12-14T12:00:00.000Z", kind: "callback_stuck" as const,
+  reportPath: "/mock/logs/audio-stall-20261214-120000000Z-callback_stuck.txt", sinceMs: 1840,
+  suspects: ["The God Particle"],
+};
+
 function seedSnapshot(): Snapshot {
-  const base = defaultSeed();
+  const base = withMockAudioStall(defaultSeed());
   // ?mockSeed=portfolio — the Song A showcase session (mock/portfolioSeed.ts): a real
   // song's stems drawn from their fixture peaks, a full arrangement, buses and chains.
   // ?mockSeed=fresh — a first launch on a fresh install (mock/freshSeed.ts).
@@ -266,6 +275,11 @@ function seedSnapshot(): Snapshot {
   if (MOCK_SEED === "portfolio") return portfolioSeed(base);
   if (MOCK_FRESH) return freshSeed(base);
   return base;
+}
+
+function withMockAudioStall(s: Snapshot): Snapshot {
+  if (MOCK_AUDIO_STALL) s.session.lastAudioStall = { ...MOCK_STALL_FIXTURE };
+  return s;
 }
 
 function defaultSeed(): Snapshot {
@@ -784,6 +798,8 @@ const MOCK_TXN_READS = new Set([
   // MOSHI-LOOP — the phone pad polls loop_state every 200 ms (5 Hz); blocking it
   // for the length of a skill run would freeze the phone on stale state.
   "loop_state",
+  // The audio-stall notice's Dismiss: one acknowledgement line in this Mac's logs.
+  "dismiss_audio_stall",
 ]);
 
 function mockTxnStatusData(t: MockTxn): Record<string, unknown> {
@@ -5494,6 +5510,15 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     // a sibling name with the same extension, the old one gone (native: to the Trash), the
     // Recent list naming only the new one, the undo history untouched. Refuses an empty
     // name and a name another song already has.
+    // Friends round 2 — mirrors native cmdDismissAudioStall: acknowledges the pending stall
+    // (native appends an ack line to audio-stalls.jsonl), no undo step, then invalidates.
+    case "dismiss_audio_stall": {
+      const id = snapshot.session.lastAudioStall?.id ?? "";
+      delete snapshot.session.lastAudioStall;
+      invalidate();
+      return ok(command, { dismissed: id !== "", id });
+    }
+
     case "rename_project": {
       const name = str(args.name).trim();
       if (!name) return err(command, "give the song a name");

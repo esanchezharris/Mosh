@@ -43,6 +43,7 @@ Every command: **validate → begin a Tracktion undo transaction (if undoable) �
 | `jump_to_history` | `{txn}` | ✗ (drives the manager) | `{txn, undone, redone, from, depth}` | `snapshot_invalidated` |
 | `save` / `reload` | `{}` | ✗ | — | `reload`→`snapshot_invalidated` |
 | `rename_project` | `{name}` — the V3 song title (2026-12-14). The name is trimmed and made a legal file name; the song is saved as a sibling with the same extension (a legacy `.tracktionedit` stays one) by the `save_as` path, then the old file goes to the Trash (recoverable; a case-only change such as `song` → `Song` is a rename: on a case-insensitive disk it writes in place and then re-spells the file's directory entry). The song's `<name> Recordings` folder is copied into `<new name> Recordings`, not moved (the undo history can still reach a take whose WAV is only in the old folder); a take already in the new folder under the same name is reused only when its bytes are identical, otherwise the copy gets `_2`, `_3`…. Refused: an empty name (`give the song a name`), a name another file already has (`a song called "<name>" is already there`; nothing written), a shared (multiplayer) session (`leave the shared session before renaming the song`), and while recording (`cannot rename the song while recording -- stop recording first`: the save stops the transport and would cut the take). The exact same name (compared case-sensitively) is ok and does nothing. The Recent list names only the new file (it lists files that exist). The undo history is untouched. UI-only, lock scope Unguarded, lifecycle (refused inside an agent transaction) | ✗ | `{file, name}` | `snapshot_invalidated` |
+| `dismiss_audio_stall` | `{}` — acknowledges the audio stall the V3 notice shows (`session.lastAudioStall`, 2026-12-14): appends `{type:"ack", id}` to `audio-stalls.jsonl` in the logs dir (`~/Library/Mosh/logs` for the owner session; a harness uses `MOSH_LOGS_DIR` or the session's `logs` folder). Nothing pending is ok (`dismissed: false`). A machine-local preference, not a session edit: undoable:false, lock scope Unguarded, lifecycle (refused inside an agent transaction), UI-only. The notice's "Reveal report" is the WebBridge native function `reveal_audio_stall_report` (no path from the page; only the pending report inside the logs dir), not a command | ✗ | `{dismissed, id}` | `snapshot_invalidated` |
 | `add_render_layer` | `{clipId, adapter?}` | ✓ | `{layerId}` | `snapshot_invalidated` |
 | `freeze_layer` | `{clipId}` | ✓ | — | `snapshot_invalidated` |
 | `unfreeze_layer` | `{clipId}` | ✓ | — | `snapshot_invalidated` |
@@ -480,6 +481,18 @@ sound (absent when every note it covers reaches a narrower one); `durationSec`,
   `snapshot.audio.outputRoute` (additive; always `"unknown"` headless and off macOS), next to
   `audio.intendedOutputDevice` once the user has picked an output by hand. See
   `docs/ENGINE_API_NOTES.md` ("Output route").
+- `audio_stall` — `{id, kind: "callback_stuck" | "playhead_stuck", reportPath, sinceMs}` (2026-12-14),
+  sent once per stall episode by the audio-stall watchdog (`src/audio/AudioStallWatchdog.h`),
+  followed by a `snapshot_invalidated`. `callback_stuck`: the device runs and the transport plays
+  but the audio callback has not returned for max(500 ms, 20 buffers); `playhead_stuck`: the
+  callback runs but the playback position has not moved for 1.5 s. Both pause across system
+  sleep, a device reopen and an offline export. Each episode writes one report
+  (`audio-stall-<utc>-<kind>.txt`: device, last command names, plugin chains, every thread's
+  stack) and one `audio-stalls.jsonl` line in the logs dir. Not a command and never in the
+  command log. The newest unacknowledged stall, this run's or an earlier one's, is the additive
+  `snapshot.session.lastAudioStall` `{id, at, kind, reportPath, sinceMs, suspects[]}` (absent
+  when none; `suspects` are the third-party plugins that were in the song); `dismiss_audio_stall`
+  acknowledges it.
 - `plugin_meters` — `{plugins: [{trackId, index, itemId, type, seq, …fields}]}`, the 30 Hz live meters of
   the native plugins that publish them (`MoshOps::pluginMeters`, public so `--selftest` asserts it).
   Volatile telemetry: never in the snapshot. An entry appears only for a TRACK plugin that is

@@ -5,6 +5,7 @@
 #include "selftest/UserPresetSelfTest.h"
 #include "selftest/MoshGateSelfTest.h"
 #include "selftest/MoshOttSelfTest.h"
+#include "selftest/AudioStallSelfTest.h"
 #include "selftest/TunedLeadPresetSelfTest.h"
 #include "selftest/VocalPresetSelfTest.h"
 #include "plugins/hosting/SidechainBuses.h"
@@ -20712,6 +20713,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // "Mosh Tuned Lead v0": Mosh AutoTune as a preset stage. Straight after, in the same
     // clean project, so it is equally unable to shift ids earlier sections assert on.
     runTunedLeadPresetSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // The audio-stall notice: session.lastAudioStall from the logs dir, dismiss_audio_stall
+    // (no undo step, undoable:false), and a missing or corrupt file publishing nothing.
+    runAudioStallSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });

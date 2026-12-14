@@ -666,6 +666,7 @@ public:
             return MoshOps::clipAnalysisResult (clipId, juce::File (filePath));
         });
         bridge.setSnapshotProvider([this] { return moshOps->snapshot(); });
+        bridge.setRevealAudioStallReportHandler ([this] { return moshOps->revealAudioStallReport(); });
         bridge.setRemoteStartHandler ([this] (const juce::var& args) { return remoteServer->startPairing (args); });
         bridge.setRemoteStopHandler  ([this] (const juce::var&) { return remoteServer->stopServer(); });
         bridge.setRemoteStatusProvider ([this] { return remoteServer->status(); });

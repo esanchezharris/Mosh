@@ -67,6 +67,7 @@ detect_clip_analysis	Unguarded
 detect_clip_bpm	Unguarded
 disable_track_meter	Unguarded
 discard_recovery	SessionGlobal
+dismiss_audio_stall	Unguarded
 duplicate_clip	Clip
 edit_annotation	SessionGlobal
 enable_all_meters	Unguarded

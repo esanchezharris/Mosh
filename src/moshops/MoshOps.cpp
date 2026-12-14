@@ -433,11 +433,13 @@ MoshOps::MoshOps (MoshEngine& engineToUse)
             runOrHoldMpApply ([this, msg] { cmdMpApplyStructural (msg); });
         });                                                                             // structural
     refreshMpStemDir();
+    wireAudioStallWatchdog();
 }
 
 MoshOps::~MoshOps()
 {
     eventSink = {};
+    unwireAudioStallWatchdog();   // the watchdog lives in the engine, which outlives this
     destroyOutputRouteWatcher();   // HAL listeners + the device-manager listener, before anything else goes
     cancelDirectRenders ("Application closing; inference may continue.");
     restoreDirectAuditions();
@@ -953,6 +955,7 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "reload")            return cmdReload (args);
     if (name == "recover_session")   return cmdRecoverSession (args);   // A3 — replay the crash tail
     if (name == "discard_recovery")  return cmdDiscardRecovery (args);  // A3 — drop the crash tail
+    if (name == "dismiss_audio_stall") return cmdDismissAudioStall (args);  // friends round 2 — the stall notice
     if (name == "open_without_plugins") return cmdOpenWithoutPlugins (args);  // FS-T2 — plugin-crash safe mode
     if (name == "add_render_layer")  return cmdAddRenderLayer (args);
     if (name == "move_clip")         return cmdMoveClip (args);
@@ -3722,6 +3725,10 @@ juce::var MoshOps::snapshot()
         u->setProperty ("ids", ids);
         session->setProperty ("unresolvedTransactions", var (u));
     }
+    // Friends round 2 — an audio stall the producer has not dismissed (this run's or a
+    // previous one's): the newest audio-stalls.jsonl entry without an ack. Additive.
+    if (const auto stall = pendingAudioStall(); stall.isObject())
+        session->setProperty ("lastAudioStall", stall);
     if (eng.inSafeMode())
         session->setProperty ("safeModeActive", true);
     if (eng.wasPluginCrashSuspected())

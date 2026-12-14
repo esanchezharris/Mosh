@@ -1,5 +1,6 @@
 #include "MoshEngine.h"
 #include "audio/CombinedAudioDevice.h"
+#include "audio/AudioStallWatchdog.h"
 #include "SessionMaintenance.h"
 #include "AudioDeviceStartup.h"
 #include "SessionPaths.h"
@@ -510,6 +511,64 @@ MoshEngine::MoshEngine (bool openAudioDevice, bool freshSession, const juce::Str
         editPtr->getUndoManager().clearUndoHistory();
     }
     wireEditResolvers();
+    createStallWatchdog();
+}
+
+juce::File MoshEngine::logsDir() const
+{
+    const auto overrideDir = juce::SystemStats::getEnvironmentVariable ("MOSH_LOGS_DIR", {}).trim();
+    if (overrideDir.isNotEmpty() && juce::File::isAbsolutePath (overrideDir))
+        return juce::File (overrideDir);
+    if (ownerSession)
+        return mosh::sessionpaths::moshDataDirectory (false).getChildFile ("logs");
+    return session.getChildFile ("logs");
+}
+
+void MoshEngine::createStallWatchdog()
+{
+    // Only where a device was asked for: headless runs stay hermetic. A degraded start
+    // (the device did not open) still gets one, since Retry can bring the device up later
+    // and the heartbeat is simply registered with JUCE's AudioDeviceManager.
+    if (! audioWanted || stallWatchdogPtr != nullptr)
+        return;
+
+    AudioStallWatchdog::Hooks hooks;
+    hooks.isPlaying = [this] { return editPtr != nullptr && editPtr->getTransport().isPlaying(); };
+    hooks.positionSeconds = [this]
+    {
+        if (editPtr == nullptr) return -1.0;
+        if (auto* context = editPtr->getCurrentPlaybackContext())
+            return context->getPosition().inSeconds();
+        return -1.0;
+    };
+    hooks.pluginChains = [this]
+    {
+        juce::StringArray lines;
+        if (editPtr == nullptr) return lines;
+        auto describe = [] (const juce::String& where, const te::Plugin::Array& plugins)
+        {
+            juce::StringArray names;
+            for (auto* p : plugins)
+                if (p != nullptr) names.add (p->getName());
+            return where + ": " + (names.isEmpty() ? juce::String ("(empty)") : names.joinIntoString (", "));
+        };
+        lines.add (describe ("Master", editPtr->getMasterPluginList().getPlugins()));
+        int index = 0;
+        for (auto* track : te::getAudioTracks (*editPtr))
+            lines.add (describe ("Track " + juce::String (++index), track->pluginList.getPlugins()));
+        return lines;
+    };
+    hooks.suspects = [this]
+    {
+        juce::StringArray names;
+        if (editPtr == nullptr) return names;
+        for (auto* p : te::getAllPlugins (*editPtr, true))
+            if (dynamic_cast<te::ExternalPlugin*> (p) != nullptr)
+                names.addIfNotAlreadyThere (p->getName());
+        return names;
+    };
+    stallWatchdogPtr = std::make_unique<AudioStallWatchdog> (
+        enginePtr->getDeviceManager().deviceManager, logsDir(), std::move (hooks));
 }
 
 bool MoshEngine::audioReady() const
@@ -547,6 +606,7 @@ juce::String MoshEngine::audioReadinessError() const
 
 MoshEngine::~MoshEngine()
 {
+    stallWatchdogPtr.reset();   // its hooks read the Edit; its heartbeat is a device callback
     undoTracer.reset();
     if (editPtr != nullptr)
         editPtr->getTransport().stop (false, false);
