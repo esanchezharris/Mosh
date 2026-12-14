@@ -15,6 +15,7 @@
 // appear (the swappable seam holds on the web side too).
 
 import { scalePitchClasses } from "./ui/tuner";
+import { NOTE_PC } from "./musicalKey";
 import { OTT_AMOUNT_EPS, ottDynamicGainDb, ottMakeupDb, ottPreGainDb } from "./v3/panels/ott";
 import { gateNextOpen } from "./v3/panels/gate";
 import { xfMaxCuts, xfThreshold } from "./v3/panels/xfeedback";
@@ -1601,6 +1602,8 @@ export function __mockSetTrackChainDefaultForTests(role: MockDefaultRole, stem: 
   else mockTrackChainDefaults[role] = stem;
 }
 const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows" in p;
+/** Mosh AutoTune's parameter ids by index (MoshAutoTunePlugin.cpp / TrackPreset.h). */
+const MOCK_AUTOTUNE_PARAM_IDS = ["root", "scale", "retune", "amount", "range", "mix", "output", "glide", "lookahead"];
 /** The effect types a schema-2 preset holds (the engine's kProcessors; "highpass" is the
  *  low-pass in its other mode): every native effect. */
 const MOCK_PRESET_TYPES = new Set([
@@ -6624,53 +6627,119 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         const at = fresh.findIndex((p) => p.type === "moshAutoTune");
         if (at >= 0) fresh.splice(at, 1);
       }
+      // An AutoTune keeps its key (native, 2026-12-14). When the preset has an AutoTune and
+      // the rack already has one, that tuner is KEPT: its Key (param 0) and Scale (param 1)
+      // are never written, the preset's other AutoTune values land on it in place (an
+      // automated parameter is skipped and named), and no second tuner is inserted. Which
+      // one: the first preset-tagged tuner, else the first of the user's own.
+      const tunerStage = fresh.findIndex((p) => p.type === "moshAutoTune");
+      const keptTuner = tunerStage < 0 ? undefined
+        : rack.find((p) => p.type === "moshAutoTune" && !!p.preset) ?? rack.find((p) => p.type === "moshAutoTune");
+      const isKeyParam = (type: string, k: number) => type === "moshAutoTune" && (k === 0 || k === 1);
       // Does `p` hold what the preset's stage `i` says (native stageMismatch)? Type,
       // enabled, every parameter, and its settings: a high-pass flipped to low-pass, or
-      // moved off the preset's slope, is not the preset any more.
-      const holdsStage = (p: Plugin, i: number) =>
-        p.type === fresh[i]!.type && p.enabled === fresh[i]!.enabled
-        && p.params.length === fresh[i]!.params.length
-        && p.params.every((q, k) => Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9 && (q.points?.length ?? 0) === 0)
-        && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value);
+      // moved off the preset's slope, is not the preset any more. The AutoTune stage does
+      // not compare its key, nor an automated parameter (TunerKey::ignore).
+      const holdsStage = (p: Plugin, i: number) => {
+        const lenient = i === tunerStage;
+        return p.type === fresh[i]!.type && p.enabled === fresh[i]!.enabled
+          && p.params.length === fresh[i]!.params.length
+          && p.params.every((q, k) => (lenient && (isKeyParam(p.type, k) || (q.points?.length ?? 0) > 0))
+            || (Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9 && (q.points?.length ?? 0) === 0))
+          && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value);
+      };
       const sameAsPreset = !lostTuner && tagged.length === owned.length && owned.length === fresh.length && owned.every((p, i) =>
         p.preset?.stage === i && (p.preset?.revision ?? 0) === preset.revision && holdsStage(p, i)
         && (i === 0 || p.index === owned[i - 1]!.index + 1));
-      const result = (changed: boolean, replaced: boolean, adopted: boolean) => ok(command, {
+      const keyOf = (p: Plugin | undefined) => p ? {
+        root: Math.round((p.params.find((q) => q.index === 0)?.value ?? 0) * 11),
+        scale: Math.round((p.params.find((q) => q.index === 1)?.value ?? 0) * 2),
+      } : undefined;
+      const result = (changed: boolean, replaced: boolean, adopted: boolean, tuner?: Plugin, skipped: string[] = []) => ok(command, {
         trackId, presetId: preset.id, revision: preset.revision,
         name: preset.name, changed, replaced, adopted,
         stages: (t.plugins ?? []).filter((p) => p.preset?.id === preset.id)
           .map((p) => ({ index: p.index, processor: p.type === "highpass" ? "lowpass" : p.type, enabled: p.enabled })),
+        tunerKept: !!tuner,
+        ...(tuner ? { keyKept: keyOf(tuner) } : {}),
+        ...(tuner && skipped.length ? { skipped, skippedReason: "automated on the AutoTune that was kept, so left as it is" } : {}),
       });
-      if (sameAsPreset) return result(false, false, false);   // native opens no transaction here either
+      if (sameAsPreset) return result(false, false, false, tunerStage >= 0 ? owned[tunerStage] : undefined);   // native opens no transaction here either
 
       if (!lostTuner && rack.length === fresh.length && rack.every((p, i) => holdsStage(p, i))) {
         // Same guard as native: tags that are already exactly this preset's are a no-op.
         const tagsDiffer = rack.some((p, i) => p.preset?.id !== preset.id || (p.preset?.revision ?? 0) !== preset.revision
           || p.preset?.stage !== i || p.preset?.name !== preset.name);
-        if (!tagsDiffer) return result(false, false, false);
+        const adoptedTuner = tunerStage >= 0 ? rack[tunerStage] : undefined;
+        if (!tagsDiffer) return result(false, false, false, adoptedTuner);
         pushUndo();
         rack.forEach((p, i) => { p.preset = { id: preset.id, name: preset.name, revision: preset.revision, stage: i }; });
         invalidate();
-        return result(true, false, true);
+        return result(true, false, true, adoptedTuner);
       }
 
       // "This preset, edited" (native, 2026-12-03): the rack is the preset's effects in
       // the preset's order and nothing else, at least one row preset-tagged, values moved.
       // The WHOLE rack is replaced, untagged rows included, so an effect the producer
-      // added before saving is not doubled. An untagged rack is never taken.
+      // added before saving is not doubled. An untagged rack is never taken. The kept
+      // tuner is never one of the rows taken away.
       const processorOf = (type: string) => (type === "highpass" ? "lowpass" : type);
       const edited = !lostTuner && tagged.length > 0 && rack.length === fresh.length
         && rack.every((p, i) => processorOf(p.type) === processorOf(fresh[i]!.type));
-      const going = edited ? rack : tagged;
+      const going = (edited ? rack : tagged).filter((p) => p !== keptTuner);
+
+      // A NEWLY inserted AutoTune takes the song's explicit key (major or minor).
+      const songKey = snapshot.session.key;
+      if (!keptTuner && tunerStage >= 0 && songKey?.explicit && (songKey.mode === "major" || songKey.mode === "minor")
+        && NOTE_PC[songKey.tonic] !== undefined) {
+        const row = fresh[tunerStage]!;
+        const setChoice = (k: number, v: number) => {
+          const q = row.params.find((x) => x.index === k);
+          if (q) { q.value = v; q.display = builtinParamDisplay("moshAutoTune", k, v) ?? q.display; }
+        };
+        setChoice(0, NOTE_PC[songKey.tonic]! / 11);
+        setChoice(1, (songKey.mode === "major" ? 1 : 2) / 2);
+      }
+
+      // What the kept tuner needs: its non-key, non-automated values that differ, its
+      // bypass, its tag.
+      const skipped: string[] = [];
+      const keptWrites: { q: Plugin["params"][number]; value: number; display: string | undefined }[] = [];
+      let keptFlips = false, keptRetags = false;
+      if (keptTuner) {
+        const row = fresh[tunerStage]!;
+        for (const q of keptTuner.params) {
+          if (isKeyParam(keptTuner.type, q.index)) continue;
+          const want = row.params.find((x) => x.index === q.index);
+          if (!want) continue;
+          if ((q.points?.length ?? 0) > 0) { skipped.push(MOCK_AUTOTUNE_PARAM_IDS[q.index] ?? q.name); continue; }
+          if (Math.abs(q.value - want.value) >= 1e-9) keptWrites.push({ q, value: want.value, display: want.display ?? q.display ?? "" });
+        }
+        keptFlips = keptTuner.enabled !== row.enabled;
+        keptRetags = keptTuner.preset?.id !== preset.id || (keptTuner.preset?.revision ?? 0) !== preset.revision
+          || keptTuner.preset?.stage !== tunerStage || keptTuner.preset?.name !== preset.name;
+      }
+      const freshRows = keptTuner ? fresh.filter((_, i) => i !== tunerStage) : fresh;
+      if (going.length === 0 && freshRows.length === 0 && keptWrites.length === 0 && !keptFlips && !keptRetags)
+        return result(false, false, false, keptTuner, skipped);
 
       pushUndo();
-      const at = going.length > 0 ? rack.indexOf(going[0]!) : rack.length;
-      const kept = rack.filter((p) => !going.includes(p));
-      const insertAt = Math.min(at, kept.length);
-      t.plugins = [...kept.slice(0, insertAt), ...fresh, ...kept.slice(insertAt)];
+      const remaining = rack.filter((p) => !going.includes(p));
+      if (keptTuner) {
+        for (const w of keptWrites) { w.q.value = w.value; w.q.display = w.display; }
+        keptTuner.enabled = fresh[tunerStage]!.enabled;
+        keptTuner.preset = { id: preset.id, name: preset.name, revision: preset.revision, stage: tunerStage };
+        const at = remaining.indexOf(keptTuner);
+        t.plugins = [...remaining.slice(0, at), ...fresh.slice(0, tunerStage), keptTuner,
+          ...fresh.slice(tunerStage + 1), ...remaining.slice(at + 1)];
+      } else {
+        const at = going.length > 0 ? rack.indexOf(going[0]!) : rack.length;
+        const insertAt = Math.min(at, remaining.length);
+        t.plugins = [...remaining.slice(0, insertAt), ...fresh, ...remaining.slice(insertAt)];
+      }
       t.plugins.forEach((p, i) => { p.index = i; });
       invalidate();
-      return result(true, tagged.length > 0, false);
+      return result(true, going.length > 0, false, keptTuner, skipped);
     }
     // The user's own track-chain presets. Mirrors native cmdSaveTrackPreset's CONTRACT:
     // the same refusals in the same order, nothing in the song changes (no undo step, no

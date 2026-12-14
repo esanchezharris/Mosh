@@ -415,8 +415,8 @@ describe("switchVocalPreset", () => {
   const cleanAt = (...indices: number[]) => indices.map((i, s) => tagged("mosh.clean-lead", s === 0 ? "highpass" : "compressor", i, s));
   const tunedStages = () => [tagged("mosh.tuned-lead", "moshAutoTune", 0), tagged("mosh.tuned-lead", "eq", 1), tagged("mosh.tuned-lead", "compressor", 2)];
 
-  /** A fake engine behind VocalSetupIO: remove_plugin re-indexes, apply_track_preset appends
-   *  the chain at the end of the rack (Tuned has its AutoTune first), and the snapshot is live,
+  /** A fake engine behind VocalSetupIO: remove_plugin re-indexes, apply_track_preset follows
+   *  native's one-preset-per-track and keep-the-AutoTune rules, and the snapshot is live,
    *  as `io.run` refreshing after every ok command makes it in the page. */
   function fakeIo(over: { tracks: Track[]; refuse?: (call: Call, nth: number) => string | null; shipped?: string[] }) {
     const calls: Call[] = [];
@@ -439,9 +439,31 @@ describe("switchVocalPreset", () => {
         }
         if (command === "apply_track_preset") {
           if (!t) return { ok: false, command, error: "no track" };
-          const fresh = args.file === TUNED ? tunedStages() : cleanAt(0, 1);
-          t.plugins = [...(t.plugins ?? []), ...fresh] as Track["plugins"];
+          // Native's rules in miniature: one preset per track (every tagged row goes, the
+          // chain lands where the first of them was, else at the end), and an AutoTune
+          // already on the lane is KEPT when the preset has one (its params, key included,
+          // are untouched here; the other stages go around it). Exactly the preset already:
+          // a no-op.
+          const rack = t.plugins ?? [];
+          const tuned = args.file === TUNED;
+          const id = tuned ? "mosh.tuned-lead" : "mosh.clean-lead";
+          const wanted = tuned ? ["moshAutoTune", "eq", "compressor"] : ["highpass", "compressor"];
+          if (rack.length === wanted.length && rack.every((p, i) => p.type === wanted[i] && p.preset?.id === id))
+            return { ok: true, command, data: { changed: false } };
+          const kept = tuned ? (rack.find((p) => p.type === "moshAutoTune" && !!p.preset) ?? rack.find((p) => p.type === "moshAutoTune")) : undefined;
+          const going = rack.filter((p) => !!p.preset && p !== kept);
+          const remaining = rack.filter((p) => !going.includes(p));
+          const fresh = tuned ? tunedStages() : cleanAt(0, 1);
+          if (kept) {
+            kept.preset = { id, name: id, revision: 1, stage: 0 };
+            const at = remaining.indexOf(kept);
+            t.plugins = [...remaining.slice(0, at + 1), ...fresh.slice(1), ...remaining.slice(at + 1)] as Track["plugins"];
+          } else {
+            const at = going.length ? rack.indexOf(going[0]!) : remaining.length;
+            t.plugins = [...remaining.slice(0, at), ...fresh, ...remaining.slice(at)] as Track["plugins"];
+          }
           t.plugins!.forEach((p, i) => { p.index = i; });
+          return { ok: true, command, data: { changed: true, tunerKept: !!kept } };
         }
         return { ok: true, command };
       },
@@ -457,7 +479,7 @@ describe("switchVocalPreset", () => {
   }
   const lane = (id: string, plugins: unknown[]) => track(id, { plugins: plugins as Track["plugins"] });
 
-  it("Tuned with a key: one batch, each lane cleared highest-first, Tuned applied, Key then Scale on that lane's AutoTune", async () => {
+  it("Tuned with a key: one batch, Tuned applied to each lane (it replaces the old chain itself), Key then Scale on that lane's AutoTune", async () => {
     // Takes carries the producer's Gate first, so its AutoTune lands at index 1, not 0.
     const f = fakeIo({ tracks: [lane("L", cleanAt(0, 1)), lane("T", [plain("gate", 0), ...cleanAt(1, 2)])] });
     const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "tuned", key: { keyLabel: "F#/Gb", scale: "Major" } });
@@ -465,13 +487,9 @@ describe("switchVocalPreset", () => {
     expect(f.calls).toEqual([
       { command: "list_presets", args: { plugin: "track-chain" } },
       { command: "batch_begin", args: { name: "Tuned Lead" } },
-      { command: "remove_plugin", args: { trackId: "L", index: 1 } },
-      { command: "remove_plugin", args: { trackId: "L", index: 0 } },
       { command: "apply_track_preset", args: { trackId: "L", file: TUNED } },
       { command: "set_plugin_param", args: { trackId: "L", index: 0, paramIndex: 0, value: 6 / 11 } },
       { command: "set_plugin_param", args: { trackId: "L", index: 0, paramIndex: 1, value: 0.5 } },
-      { command: "remove_plugin", args: { trackId: "T", index: 2 } },
-      { command: "remove_plugin", args: { trackId: "T", index: 1 } },
       { command: "apply_track_preset", args: { trackId: "T", file: TUNED } },
       { command: "set_plugin_param", args: { trackId: "T", index: 1, paramIndex: 0, value: 6 / 11 } },
       { command: "set_plugin_param", args: { trackId: "T", index: 1, paramIndex: 1, value: 0.5 } },
@@ -490,18 +508,54 @@ describe("switchVocalPreset", () => {
 
   it("a failure before anything landed ends the batch and does NOT undo (that would revert the previous edit)", async () => {
     const f = fakeIo({ tracks: [lane("L", cleanAt(0, 1)), lane("T", cleanAt(0, 1))], refuse: (c) => (c.command === "remove_plugin" ? "plugin is locked" : null) });
-    const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "tuned" });
+    const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "clean" });
     expect(r).toEqual({ ok: false, error: "plugin is locked" });
     expect(f.names()).toEqual(["list_presets", "batch_begin", "remove_plugin", "batch_end"]);
     expect(f.names()).not.toContain("undo");
   });
 
   it("a failed apply after removals ends the batch, then undoes it exactly once", async () => {
+    const f = fakeIo({ tracks: [lane("L", tunedStages()), lane("T", tunedStages())], refuse: (c) => (c.command === "apply_track_preset" ? "cannot apply a preset while recording" : null) });
+    const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "clean" });
+    expect(r).toEqual({ ok: false, error: "cannot apply a preset while recording" });
+    expect(f.names()).toEqual(["list_presets", "batch_begin", "remove_plugin", "remove_plugin", "remove_plugin", "apply_track_preset", "batch_end", "undo"]);
+    expect(f.names().filter((c) => c === "undo")).toHaveLength(1);
+  });
+
+  it("going Tuned, a refused apply on the first lane landed nothing: the batch ends and is NOT undone", async () => {
     const f = fakeIo({ tracks: [lane("L", cleanAt(0, 1)), lane("T", cleanAt(0, 1))], refuse: (c) => (c.command === "apply_track_preset" ? "cannot apply a preset while recording" : null) });
     const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "tuned" });
     expect(r).toEqual({ ok: false, error: "cannot apply a preset while recording" });
-    expect(f.names()).toEqual(["list_presets", "batch_begin", "remove_plugin", "remove_plugin", "apply_track_preset", "batch_end", "undo"]);
-    expect(f.names().filter((c) => c === "undo")).toHaveLength(1);
+    expect(f.names()).toEqual(["list_presets", "batch_begin", "apply_track_preset", "batch_end"]);
+  });
+
+  it("Tuned over a keyed Tuned Lead: no remove_plugin for the tuner, the same AutoTune keeps its key without opts.key", async () => {
+    const keyed = () => {
+      const rows = tunedStages();
+      rows[0] = { ...rows[0]!, params: [
+        { index: 0, name: "Key", value: 5 / 11, display: "F" },
+        { index: 1, name: "Scale", value: 1, display: "Minor" },
+      ] } as typeof rows[0];
+      return rows;
+    };
+    // Lead is a keyed Tuned Lead plus a producer's Gate; Takes is the bare keyed chain.
+    const f = fakeIo({ tracks: [lane("L", [...keyed(), plain("gate", 3)]), lane("T", keyed())] });
+    const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "tuned" });
+    expect(r).toEqual({ ok: true, error: null });
+    expect(f.names()).not.toContain("remove_plugin");
+    expect(f.names()).not.toContain("set_plugin_param");
+    for (const t of f.tracks) {
+      const tuners = (t.plugins ?? []).filter((p) => p.type === "moshAutoTune");
+      expect(tuners).toHaveLength(1);
+      expect(tuners[0]!.params.map((q) => q.value)).toEqual([5 / 11, 1]);
+    }
+  });
+
+  it("a no-op Tuned apply (changed:false) followed by a refused key write does not undo the previous edit", async () => {
+    const f = fakeIo({ tracks: [lane("L", tunedStages())], refuse: (c) => (c.command === "set_plugin_param" ? "plugin is locked" : null) });
+    const r = await switchVocalPreset(f.io, { leadId: "L", to: "tuned", key: { keyLabel: "D", scale: "Major" } });
+    expect(r).toEqual({ ok: false, error: "plugin is locked" });
+    expect(f.names()).toEqual(["list_presets", "batch_begin", "apply_track_preset", "set_plugin_param", "batch_end"]);
   });
 
   it("a failure on the second lane after the first landed still undoes once, after batch_end", async () => {
@@ -520,16 +574,24 @@ describe("switchVocalPreset", () => {
     expect(f.names()).toEqual(["list_presets"]);
   });
 
-  it("a stacked lane (six tuned stages, two AutoTunes) is fully cleared before the one chain goes on", async () => {
+  it("a stacked lane (six tuned stages, two AutoTunes) going Tuned ends as ONE chain: apply replaces it and keeps the first AutoTune", async () => {
     const stacked = [...tunedStages(), ...tunedStages()].map((p, i) => ({ ...p, index: i }));
     const f = fakeIo({ tracks: [lane("L", stacked), lane("T", tunedStages())] });
     const r = await switchVocalPreset(f.io, { leadId: "L", takesId: "T", to: "tuned" });
     expect(r.ok).toBe(true);
-    const lead = f.calls.slice(0, f.calls.findIndex((c) => c.command === "apply_track_preset") + 1);
-    expect(lead.filter((c) => c.command === "remove_plugin").map((c) => c.args?.index)).toEqual([5, 4, 3, 2, 1, 0]);
-    expect(lead[lead.length - 1]).toEqual({ command: "apply_track_preset", args: { trackId: "L", file: TUNED } });
+    expect(f.names()).not.toContain("remove_plugin");
     expect(f.tracks[0]!.plugins!.map((p) => p.type)).toEqual(["moshAutoTune", "eq", "compressor"]);
     expect(f.names()).not.toContain("set_plugin_param");
+  });
+
+  it("a stacked lane going Clean is fully cleared, highest index first, before Clean goes on", async () => {
+    const stacked = [...tunedStages(), ...tunedStages()].map((p, i) => ({ ...p, index: i }));
+    const f = fakeIo({ tracks: [lane("L", stacked)] });
+    const r = await switchVocalPreset(f.io, { leadId: "L", to: "clean" });
+    expect(r.ok).toBe(true);
+    const lead = f.calls.slice(0, f.calls.findIndex((c) => c.command === "apply_track_preset") + 1);
+    expect(lead.filter((c) => c.command === "remove_plugin").map((c) => c.args?.index)).toEqual([5, 4, 3, 2, 1, 0]);
+    expect(f.tracks[0]!.plugins!.map((p) => p.type)).toEqual(["highpass", "compressor"]);
   });
 });
 

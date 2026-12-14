@@ -494,6 +494,114 @@ describe("bridge.mock — apply_track_preset replaces and adopts like the engine
 // The checklist's "Fix it" for a Lead that carries the singer's own preset
 // (vocalSetup.ts mirrorLeadChain with replace) against the mock's real undo history: the
 // apply and the Key/Scale writes that follow it are ONE undo step.
+describe("bridge.mock — apply_track_preset keeps the AutoTune key (native, 2026-12-14)", () => {
+  beforeEach(() => __resetMockForTests());
+
+  const TUNED = "/presets/track-chain/mosh-tuned-lead-v0.json";
+  const apply = (trackId: string, file: string) => run("apply_track_preset", { trackId, file });
+  const tuners = async (trackId: string) => (await rack(trackId)).filter((p) => p.type === "moshAutoTune");
+  const tags = async (trackId: string) => (await rack(trackId)).map((p) => `${p.type}@${p.preset?.id ?? ""}`);
+  const param = (p: Plugin | undefined, i: number) => p?.params.find((q) => q.index === i)?.value;
+  const setParam = (trackId: string, index: number, paramIndex: number, value: number) =>
+    run("set_plugin_param", { trackId, index, paramIndex, value });
+  const RETUNE_40 = (40 - 5) / 245;
+  const nameOf = async (trackId: string) => (await snapshot()).tracks.find((t) => t.id === trackId)!.name;
+  const TUNED_TAGS = ["moshAutoTune@mosh.tuned-lead", "highpass@mosh.tuned-lead", "compressor@mosh.tuned-lead"];
+
+  async function keyedTuned(name = "Lead"): Promise<string> {
+    const trackId = await newAudioTrack(name);
+    expect((await apply(trackId, TUNED)).ok).toBe(true);
+    await setParam(trackId, 0, 0, 5 / 11);    // F
+    await setParam(trackId, 0, 1, 1);         // minor
+    return trackId;
+  }
+
+  it("a keyed Tuned Lead re-applied is a no-op: changed:false, no undo step, one tuner, still F minor", async () => {
+    const trackId = await keyedTuned();
+    await run("rename_track", { trackId, name: "Lead named" });
+    const again = await apply(trackId, TUNED);
+    expect(again.ok).toBe(true);
+    expect(again.data).toMatchObject({ changed: false, tunerKept: true, keyKept: { root: 5, scale: 2 } });
+    const list = await tuners(trackId);
+    expect(list).toHaveLength(1);
+    expect([param(list[0], 0), param(list[0], 1)]).toEqual([5 / 11, 1]);
+    await run("undo");                                   // reaches the rename: the re-apply was no step
+    expect(await nameOf(trackId)).toBe("Lead");
+  });
+
+  it("other AutoTune settings move back in place, the key stays, the same tuner, one undo step", async () => {
+    const trackId = await keyedTuned();
+    await setParam(trackId, 0, 2, 0.4);
+    const itemId = (await tuners(trackId))[0]!.itemId;
+    const applied = await apply(trackId, TUNED);
+    expect(applied.data).toMatchObject({ changed: true, tunerKept: true, keyKept: { root: 5, scale: 2 } });
+    const list = await tuners(trackId);
+    expect(list).toHaveLength(1);
+    expect(list[0]!.itemId).toBe(itemId);
+    expect([param(list[0], 0), param(list[0], 1), param(list[0], 2)]).toEqual([5 / 11, 1, RETUNE_40]);
+    expect(await tags(trackId)).toEqual(TUNED_TAGS);
+    await run("undo");
+    const back = await tuners(trackId);
+    expect([param(back[0], 0), param(back[0], 1), param(back[0], 2)]).toEqual([5 / 11, 1, 0.4]);
+  });
+
+  it("the user's own AutoTune is taken over, not doubled: tagged in place, key kept, the rest after it", async () => {
+    const trackId = await newAudioTrack();
+    await run("load_builtin", { trackId, type: "moshAutoTune" });
+    await setParam(trackId, 0, 0, 2 / 11);   // D
+    await setParam(trackId, 0, 1, 0.5);      // major
+    const itemId = (await tuners(trackId))[0]!.itemId;
+    const applied = await apply(trackId, TUNED);
+    expect(applied.data).toMatchObject({ changed: true, tunerKept: true, keyKept: { root: 2, scale: 1 } });
+    const list = await tuners(trackId);
+    expect(list).toHaveLength(1);
+    expect(list[0]!.itemId).toBe(itemId);
+    expect(list[0]!.preset).toMatchObject({ id: "mosh.tuned-lead", stage: 0 });
+    expect([param(list[0], 0), param(list[0], 1), param(list[0], 2)]).toEqual([2 / 11, 0.5, RETUNE_40]);
+    expect(await tags(trackId)).toEqual(TUNED_TAGS);
+    await run("undo");
+    expect(await tags(trackId)).toEqual(["moshAutoTune@"]);
+  });
+
+  it("a preset without an AutoTune: the user's own tuner stays untouched; a Tuned Lead's tuner goes with it", async () => {
+    const mine = await newAudioTrack("Mine");
+    await run("load_builtin", { trackId: mine, type: "moshAutoTune" });
+    await setParam(mine, 0, 0, 2 / 11);
+    const before = JSON.stringify((await tuners(mine))[0]);
+    const clean = await apply(mine, FILE);
+    expect(clean.data).toMatchObject({ changed: true, tunerKept: false });
+    expect(JSON.stringify((await tuners(mine))[0])).toBe(before);
+    expect(await tags(mine)).toEqual(["moshAutoTune@", "highpass@mosh.clean-lead", "compressor@mosh.clean-lead"]);
+
+    const lead = await keyedTuned("Lead");
+    await apply(lead, FILE);
+    expect(await tuners(lead)).toHaveLength(0);
+  });
+
+  it("a newly inserted tuner takes the song's explicit key; without one it is the file's C Chromatic", async () => {
+    const plain = await newAudioTrack("Plain");
+    await apply(plain, TUNED);
+    expect([param((await tuners(plain))[0], 0), param((await tuners(plain))[0], 1)]).toEqual([0, 0]);
+    await run("set_key", { tonic: "F", mode: "minor" });
+    const keyed = await newAudioTrack("Keyed");
+    const applied = await apply(keyed, TUNED);
+    expect(applied.data).toMatchObject({ tunerKept: false });
+    expect([param((await tuners(keyed))[0], 0), param((await tuners(keyed))[0], 1)]).toEqual([5 / 11, 1]);
+  });
+
+  it("an automated parameter on the kept tuner is skipped and named, not refused", async () => {
+    const trackId = await newAudioTrack();
+    await run("load_builtin", { trackId, type: "moshAutoTune" });
+    await run("add_automation_point", { trackId, pluginIndex: 0, paramIndex: 2, time: 0, value: 0.5 });
+    const retune = param((await tuners(trackId))[0], 2);
+    const applied = await apply(trackId, TUNED);
+    expect(applied.ok).toBe(true);
+    expect(applied.data).toMatchObject({ tunerKept: true, skipped: ["retune"] });
+    expect(param((await tuners(trackId))[0], 2)).toBe(retune);
+    expect(await tuners(trackId)).toHaveLength(1);
+  });
+});
+
 describe("bridge.mock — Fix it for a custom preset is one undo step", () => {
   beforeEach(() => __resetMockForTests());
 

@@ -6,6 +6,8 @@
 //   TABLE   the pinned moshAutoTune row in TrackPreset.h matches the linked plugin.
 //   APPLY   the bundled preset lands as AutoTune -> high-pass -> compressor, reads back
 //           in the file's own units, is one undo step, and does not duplicate.
+//   KEY     applying a preset keeps an AutoTune's Key and Scale, updates that same plugin
+//           in place, never adds a second tuner, and is one undo step (2026-12-14).
 //
 // The AutoTune DSP itself is covered by tests/test_retune_*.cpp and by SelfTest.cpp's
 // "Mosh AutoTune: pitch correction through the plugin" section. None of this is a
@@ -15,6 +17,7 @@
 #include "moshops/MoshOps.h"
 #include "moshops/TrackPresetEngine.h"
 #include "plugins/moshfx/MoshFxPlugins.h"
+#include "state/Ids.h"
 
 namespace mosh
 {
@@ -211,6 +214,365 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
         check (ok (command (ops, "redo")), "redo ok");
         const auto afterRedo = liveGroupMismatch (eng, vox, preset);
         check (afterRedo.isEmpty(), "redo restores the chain with its values" + (afterRedo.isEmpty() ? String() : " -- " + afterRedo));
+    }
+
+    // ── KEY ──────────────────────────────────────────────────────────────────────────
+    // The owner's rule (2026-12-14): applying a preset never changes an AutoTune's Key or
+    // Scale. The tuner already on the track is kept (same plugin, same item id) and the
+    // preset's other AutoTune settings land on it in place; a second tuner is never added.
+    // A real edit (a rename) is made the newest undo step before each apply, so a phantom
+    // step, or an apply that took the rename along, would show in the step count.
+    section ("TUNED-PRESET KEY: applying a preset keeps the AutoTune key and scale, in place, one undo step");
+    {
+        auto bundled = [&] (const char* stem)
+        {
+            const auto listed = command (ops, "list_presets", object ({ { "plugin", kLibraryKey } }));
+            const auto presets = dataOf (listed).getProperty ("presets", var());
+            if (auto* arr = presets.getArray())
+                for (auto& p : *arr)
+                    if (p.getProperty ("name", var()).toString() == stem && p.getProperty ("source", var()).toString() == "bundled")
+                        return p.getProperty ("file", var()).toString();
+            return String();
+        };
+        const auto tunedFile = bundled ("mosh-tuned-lead-v0");
+        const auto cleanFile = bundled ("mosh-clean-lead-v0");
+        check (tunedFile.isNotEmpty() && cleanFile.isNotEmpty(), "KEY: both bundled vocal presets are listed");
+        if (tunedFile.isEmpty() || cleanFile.isEmpty())
+            return;
+
+        auto& um = eng.edit().getUndoManager();
+        auto steps = [&] { return um.getUndoDescriptions().size(); };
+        auto trackOf = [&] (const String& id) { return te::findAudioTrackForID (eng.edit(), te::EditItemID::fromString (id)); };
+        auto tuners = [&] (const String& id)
+        {
+            std::vector<te::Plugin*> out;
+            if (auto* t = trackOf (id))
+                for (auto* p : t->pluginList.getPlugins())
+                    if (p != nullptr && p->getPluginType() == kTunerType)
+                        out.push_back (p);
+            return out;
+        };
+        auto value = [] (te::Plugin* p, const char* id)
+        {
+            auto q = p != nullptr ? p->getAutomatableParameterByID (id) : nullptr;
+            return q != nullptr ? q->getCurrentValue() : -999.0f;
+        };
+        auto near = [] (float a, float b) { return std::abs (a - b) < 1.0e-3f; };
+        auto indexOf = [&] (const String& id, te::Plugin* p) { auto* t = trackOf (id); return t != nullptr ? t->pluginList.indexOf (p) : -1; };
+        // set_plugin_param takes a normalised value; these are the AutoTune ranges (TrackPreset.h).
+        auto setParam = [&] (const String& id, te::Plugin* p, int paramIndex, float norm)
+        {
+            return ok (command (ops, "set_plugin_param", object ({ { "trackId", id }, { "index", indexOf (id, p) },
+                                                                    { "paramIndex", paramIndex }, { "value", norm } })));
+        };
+        auto setKey = [&] (const String& id, te::Plugin* p, int root, int scale)
+        {
+            return setParam (id, p, 0, (float) root / 11.0f) && setParam (id, p, 1, (float) scale / 2.0f);
+        };
+        auto retuneNorm = [] (float ms) { return (ms - 5.0f) / 245.0f; };
+        auto rename = [&] (const String& id, const String& name)
+        {
+            return ok (command (ops, "rename_track", object ({ { "trackId", id }, { "name", name } })));
+        };
+        auto apply = [&] (const String& id, const String& file)
+        {
+            return command (ops, "apply_track_preset", object ({ { "trackId", id }, { "file", file } }));
+        };
+        auto newTrack = [&] (const String& name)
+        {
+            return dataOf (command (ops, "create_track", object ({ { "name", name } }))).getProperty ("trackId", var()).toString();
+        };
+        auto loadTuner = [&] (const String& id) -> te::Plugin*
+        {
+            const auto loaded = command (ops, "load_builtin", object ({ { "trackId", id }, { "type", kTunerType }, { "index", 0 } }));
+            if (! ok (loaded)) return nullptr;
+            const auto list = tuners (id);
+            return list.size() == 1 ? list[0] : nullptr;
+        };
+        auto tagOf = [] (te::Plugin* p) { return p != nullptr ? p->state.getProperty (ids::moshPresetId).toString() : String ("<none>"); };
+        auto keyKept = [] (const var& result, int root, int scale)
+        {
+            const auto d = dataOf (result);
+            const auto k = d.getProperty ("keyKept", var());
+            return (bool) d.getProperty ("tunerKept", false) && (int) k.getProperty ("root", -1) == root
+                && (int) k.getProperty ("scale", -1) == scale;
+        };
+        auto chainOf = [&] (const String& id)
+        {
+            juce::StringArray out;
+            if (auto* t = trackOf (id))
+                for (auto* p : t->pluginList.getPlugins())
+                    if (p != nullptr && (p->getPluginType() == kTunerType || p->getPluginType() == "lowpass" || p->getPluginType() == "compressor"))
+                        out.add (p->getPluginType() + "@" + p->state.getProperty (ids::moshPresetId).toString());
+            return out.joinIntoString (",");
+        };
+        const String tunedChain = "moshAutoTune@mosh.tuned-lead,lowpass@mosh.tuned-lead,compressor@mosh.tuned-lead";
+
+        // K1: a keyed Tuned Lead re-applied is a no-op.
+        const auto k1 = newTrack ("Key K1");
+        check (ok (apply (k1, tunedFile)) && tuners (k1).size() == 1, "K1: Tuned Lead applied, one AutoTune");
+        auto* k1Tuner = tuners (k1).empty() ? nullptr : tuners (k1)[0];
+        check (setKey (k1, k1Tuner, 5, 2) && near (value (k1Tuner, "root"), 5.0f) && near (value (k1Tuner, "scale"), 2.0f),
+               "K1: the AutoTune is set to F minor");
+        check (rename (k1, "Key K1 named"), "K1: a real edit is the newest step");
+        {
+            const auto before = steps();
+            const auto again = apply (k1, tunedFile);
+            check (ok (again) && ! (bool) dataOf (again).getProperty ("changed", true),
+                   "K1: re-applying Tuned Lead over a keyed Tuned Lead is a no-op (changed:false)"
+                       + (ok (again) ? String() : " -- " + errorOf (again)));
+            check (steps() == before, "K1: ...with no new undo step");
+            check (tuners (k1).size() == 1 && tuners (k1)[0] == k1Tuner, "K1: ...the same single AutoTune");
+            check (near (value (k1Tuner, "root"), 5.0f) && near (value (k1Tuner, "scale"), 2.0f), "K1: ...still F minor");
+            check (keyKept (again, 5, 2), "K1: the result reports tunerKept and keyKept {5, 2}");
+        }
+
+        // K2: the other settings move back, the key stays, one undo step.
+        check (setParam (k1, k1Tuner, 2, retuneNorm (100.0f)) && near (value (k1Tuner, "retune"), 100.0f), "K2: retune moved to 100 ms");
+        check (rename (k1, "Key K2 named"), "K2: a real edit is the newest step");
+        {
+            const auto before = steps();
+            const auto itemId = k1Tuner->itemID;
+            const auto applied = apply (k1, tunedFile);
+            check (ok (applied) && (bool) dataOf (applied).getProperty ("changed", false),
+                   "K2: re-applying over the edited Tuned Lead changes it" + (ok (applied) ? String() : " -- " + errorOf (applied)));
+            const auto list = tuners (k1);
+            check (list.size() == 1 && list[0]->itemID == itemId, "K2: the same AutoTune (same item id), and only one");
+            auto* t = list.empty() ? nullptr : list[0];
+            check (near (value (t, "root"), 5.0f) && near (value (t, "scale"), 2.0f), "K2: the key is still F minor");
+            check (near (value (t, "retune"), 40.0f), "K2: retune is back to the preset's 40 ms");
+            check (chainOf (k1) == tunedChain, "K2: three owned stages, AutoTune first (" + chainOf (k1) + ")");
+            check (steps() == before + 1, "K2: exactly one new undo step");
+            check (keyKept (applied, 5, 2), "K2: the result reports the kept key");
+            check (ok (command (ops, "undo")), "K2: undo ok");
+            t = tuners (k1).empty() ? nullptr : tuners (k1)[0];
+            check (tuners (k1).size() == 1 && near (value (t, "retune"), 100.0f) && near (value (t, "root"), 5.0f)
+                       && near (value (t, "scale"), 2.0f),
+                   "K2: one undo brings back retune 100 with F minor");
+            check (trackOf (k1) != nullptr && trackOf (k1)->getName() == "Key K2 named", "K2: ...and not the rename before it");
+            check (ok (command (ops, "redo")), "K2: redo ok");
+            t = tuners (k1).empty() ? nullptr : tuners (k1)[0];
+            check (tuners (k1).size() == 1 && near (value (t, "retune"), 40.0f) && near (value (t, "root"), 5.0f),
+                   "K2: redo brings back 40 ms, still F minor");
+        }
+
+        // K3: the user's own AutoTune is taken over, not doubled.
+        const auto k3 = newTrack ("Key K3");
+        auto* k3Tuner = loadTuner (k3);
+        check (k3Tuner != nullptr && tagOf (k3Tuner).isEmpty(), "K3: the user's own (untagged) AutoTune is on the track");
+        check (setKey (k3, k3Tuner, 2, 1) && setParam (k3, k3Tuner, 2, retuneNorm (12.0f)), "K3: set to D major, retune 12 ms");
+        check (rename (k3, "Key K3 named"), "K3: a real edit is the newest step");
+        {
+            const auto before = steps();
+            const auto itemId = k3Tuner != nullptr ? k3Tuner->itemID : te::EditItemID();
+            const auto applied = apply (k3, tunedFile);
+            check (ok (applied), "K3: Tuned Lead applies" + (ok (applied) ? String() : " -- " + errorOf (applied)));
+            const auto list = tuners (k3);
+            auto* t = list.empty() ? nullptr : list[0];
+            check (list.size() == 1 && t->itemID == itemId, "K3: still ONE AutoTune, the user's (same item id)");
+            check (tagOf (t) == "mosh.tuned-lead" && (int) t->state.getProperty (ids::moshPresetStage, -1) == 0,
+                   "K3: it is now tagged as Tuned Lead's stage 0");
+            check (near (value (t, "root"), 2.0f) && near (value (t, "scale"), 1.0f), "K3: still D major");
+            check (near (value (t, "retune"), 40.0f) && near (value (t, "amount"), 1.0f) && near (value (t, "glide"), 1.0f)
+                       && near (value (t, "lookahead"), 0.0f),
+                   "K3: every other AutoTune value is the file's");
+            check (chainOf (k3) == tunedChain, "K3: high-pass and compressor right after it (" + chainOf (k3) + ")");
+            {
+                auto* track = trackOf (k3);
+                const int at = track != nullptr ? track->pluginList.indexOf (t) : -1;
+                auto plugins = track != nullptr ? track->pluginList.getPlugins() : juce::ReferenceCountedArray<te::Plugin>();
+                check (at >= 0 && at + 2 < plugins.size() && plugins[at + 1]->getPluginType() == "lowpass"
+                           && plugins[at + 2]->getPluginType() == "compressor",
+                       "K3: ...immediately after it in the plugin list");
+            }
+            check (steps() == before + 1, "K3: one undo step");
+            check (keyKept (applied, 2, 1), "K3: the result reports the kept key");
+            check (ok (command (ops, "undo")), "K3: undo ok");
+            t = tuners (k3).empty() ? nullptr : tuners (k3)[0];
+            check (tuners (k3).size() == 1 && tagOf (t).isEmpty() && near (value (t, "retune"), 12.0f)
+                       && near (value (t, "root"), 2.0f) && chainOf (k3) == "moshAutoTune@",
+                   "K3: one undo restores the untagged tuner at 12 ms with no high-pass or compressor (" + chainOf (k3) + ")");
+            check (ok (command (ops, "redo")) && chainOf (k3) == tunedChain, "K3: redo takes it over again");
+        }
+
+        // K4: a preset WITH an AutoTune (every value off its default, its own key A minor)
+        // over a keyed Tuned Lead: F minor stays, every other probe value lands.
+        const auto probeFile = eng.sessionDir().getChildFile ("selftest-autotune-probe.json");
+        check (probeFile.replaceWithText (kAutoTuneProbeJson), "K4: the AutoTune probe preset is written in the session dir");
+        const auto k4 = newTrack ("Key K4");
+        check (ok (apply (k4, tunedFile)), "K4: Tuned Lead applied");
+        auto* k4Tuner = tuners (k4).empty() ? nullptr : tuners (k4)[0];
+        check (setKey (k4, k4Tuner, 5, 2), "K4: set to F minor");
+        check (rename (k4, "Key K4 named"), "K4: a real edit is the newest step");
+        {
+            const auto before = steps();
+            const auto itemId = k4Tuner != nullptr ? k4Tuner->itemID : te::EditItemID();
+            const auto applied = apply (k4, probeFile.getFullPathName());
+            check (ok (applied), "K4: the probe preset applies" + (ok (applied) ? String() : " -- " + errorOf (applied)));
+            const auto list = tuners (k4);
+            auto* t = list.empty() ? nullptr : list[0];
+            check (list.size() == 1 && t->itemID == itemId, "K4: one AutoTune, the same plugin");
+            check (near (value (t, "root"), 5.0f) && near (value (t, "scale"), 2.0f), "K4: F minor is kept (the file says A minor)");
+            check (near (value (t, "retune"), 12.0f) && near (value (t, "amount"), 0.75f) && near (value (t, "range"), 200.0f)
+                       && near (value (t, "mix"), 0.5f) && near (value (t, "output"), -3.0f) && near (value (t, "glide"), 0.25f)
+                       && near (value (t, "lookahead"), 6.0f),
+                   "K4: every other probe value lands on the kept tuner (look-ahead 6 ms included)");
+            check (tagOf (t) == "selftest.autotune-probe", "K4: the kept tuner is the probe's now");
+            check (chainOf (k4) == "moshAutoTune@selftest.autotune-probe", "K4: Tuned Lead's other stages are replaced (" + chainOf (k4) + ")");
+            check (steps() == before + 1, "K4: one undo step");
+            check (ok (command (ops, "undo")) && chainOf (k4) == tunedChain && near (value (tuners (k4)[0], "retune"), 40.0f)
+                       && near (value (tuners (k4)[0], "root"), 5.0f),
+                   "K4: one undo brings Tuned Lead back, still F minor");
+        }
+
+        // K5: a preset WITHOUT an AutoTune. The user's own tuner stays exactly as it was;
+        // a Tuned Lead's (preset-tagged) tuner goes with the rest of the old preset.
+        const auto k5 = newTrack ("Key K5");
+        auto* k5Tuner = loadTuner (k5);
+        check (k5Tuner != nullptr && setKey (k5, k5Tuner, 2, 1) && setParam (k5, k5Tuner, 2, retuneNorm (12.0f)),
+               "K5: the user's own AutoTune, D major, retune 12 ms");
+        {
+            auto snapshotOf = [] (te::Plugin* p)
+            {
+                juce::StringArray out;
+                for (int i = 0; p != nullptr && i < p->getNumAutomatableParameters(); ++i)
+                    out.add (String (p->getAutomatableParameter (i)->getCurrentValue(), 5));
+                out.add (p != nullptr && p->isEnabled() ? "on" : "off");
+                out.add (p != nullptr ? p->state.getProperty (ids::moshPresetId).toString() : String ("-"));
+                return out.joinIntoString ("|");
+            };
+            const auto was = snapshotOf (k5Tuner);
+            const auto itemId = k5Tuner != nullptr ? k5Tuner->itemID : te::EditItemID();
+            check (rename (k5, "Key K5 named"), "K5: a real edit is the newest step");
+            const auto before = steps();
+            const auto applied = apply (k5, cleanFile);
+            const auto list = tuners (k5);
+            check (ok (applied) && list.size() == 1 && list[0]->itemID == itemId && snapshotOf (list[0]) == was,
+                   "K5: Clean Lead leaves the user's AutoTune untouched (every value, untagged)");
+            check (! (bool) dataOf (applied).getProperty ("tunerKept", true), "K5: tunerKept is false (the preset has no AutoTune)");
+            check (chainOf (k5) == "moshAutoTune@,lowpass@mosh.clean-lead,compressor@mosh.clean-lead", "K5: Clean goes after it (" + chainOf (k5) + ")");
+            check (steps() == before + 1, "K5: one undo step");
+
+            check (rename (k1, "Key K5 on K1"), "K5: a real edit on the Tuned Lead track");
+            const auto before2 = steps();
+            const auto clean = apply (k1, cleanFile);
+            check (ok (clean) && tuners (k1).empty() && chainOf (k1) == "lowpass@mosh.clean-lead,compressor@mosh.clean-lead",
+                   "K5: Clean Lead over a tagged Tuned Lead removes its AutoTune (" + chainOf (k1) + ")");
+            check (steps() == before2 + 1, "K5: one undo step");
+            check (ok (command (ops, "undo")) && chainOf (k1) == tunedChain && near (value (tuners (k1)[0], "root"), 5.0f),
+                   "K5: undo brings the keyed Tuned Lead back");
+        }
+
+        // K6 (and part B): a NEWLY inserted tuner takes the file's key, unless the song has an
+        // explicit key, which wins. The song key is a project preference; it is restored after.
+        {
+            auto node = eng.edit().state.getChildWithName (ids::MOSH_PROJECT);
+            const bool hadTonic = node.hasProperty (ids::musicalTonic), hadMode = node.hasProperty (ids::musicalMode);
+            const auto oldTonic = node.getProperty (ids::musicalTonic), oldMode = node.getProperty (ids::musicalMode);
+            if (node.isValid()) { node.removeProperty (ids::musicalTonic, nullptr); node.removeProperty (ids::musicalMode, nullptr); }
+
+            const auto k6 = newTrack ("Key K6");
+            check (ok (apply (k6, tunedFile)) && tuners (k6).size() == 1 && near (value (tuners (k6)[0], "root"), 0.0f)
+                       && near (value (tuners (k6)[0], "scale"), 0.0f),
+                   "K6: with no song key a fresh Tuned Lead's tuner is the file's C Chromatic");
+            check (ok (command (ops, "set_key", object ({ { "tonic", "F" }, { "mode", "minor" } }))), "K6: the song key is set to F minor");
+            const auto k6b = newTrack ("Key K6b");
+            const auto applied = apply (k6b, tunedFile);
+            check (ok (applied) && tuners (k6b).size() == 1 && near (value (tuners (k6b)[0], "root"), 5.0f)
+                       && near (value (tuners (k6b)[0], "scale"), 2.0f),
+                   "K6: with an explicit song key a NEWLY inserted tuner takes it (F minor)");
+            check (! (bool) dataOf (applied).getProperty ("tunerKept", true), "K6: ...and it is not a kept tuner");
+            check (ok (command (ops, "set_key", object ({ { "tonic", "D" }, { "mode", "major" } }))), "K6: song key moves to D major");
+            check (ok (apply (k6b, tunedFile)) && near (value (tuners (k6b)[0], "root"), 5.0f),
+                   "K6: re-applying does not move a tuner's key to the new song key (the key is kept)");
+
+            node = eng.edit().state.getChildWithName (ids::MOSH_PROJECT);
+            if (hadTonic) node.setProperty (ids::musicalTonic, oldTonic, nullptr); else node.removeProperty (ids::musicalTonic, nullptr);
+            if (hadMode) node.setProperty (ids::musicalMode, oldMode, nullptr); else node.removeProperty (ids::musicalMode, nullptr);
+        }
+
+        // K7: a bypassed tuner of the user's is enabled by a preset whose stage is not bypassed.
+        const auto k7 = newTrack ("Key K7");
+        auto* k7Tuner = loadTuner (k7);
+        check (k7Tuner != nullptr && ok (command (ops, "bypass_plugin", object ({ { "trackId", k7 }, { "index", indexOf (k7, k7Tuner) },
+                                                                                   { "bypassed", true } })))
+                   && ! k7Tuner->isEnabled(),
+               "K7: the user's AutoTune is bypassed");
+        {
+            const auto applied = apply (k7, tunedFile);
+            const auto list = tuners (k7);
+            check (ok (applied) && list.size() == 1 && list[0] == k7Tuner && k7Tuner->isEnabled(),
+                   "K7: Tuned Lead enables the kept tuner (the preset's stage is not bypassed)");
+            check (ok (command (ops, "undo")) && ! k7Tuner->isEnabled(), "K7: undo bypasses it again");
+        }
+
+        // K8: automation on the kept tuner's retune: that parameter is skipped and named.
+        const auto k8 = newTrack ("Key K8");
+        auto* k8Tuner = loadTuner (k8);
+        check (k8Tuner != nullptr
+                   && ok (command (ops, "add_automation_point", object ({ { "trackId", k8 }, { "pluginIndex", indexOf (k8, k8Tuner) },
+                                                                           { "paramIndex", 2 }, { "time", 0.0 }, { "value", 0.5 } }))),
+               "K8: the user's AutoTune has a retune automation point");
+        {
+            const auto before = steps();
+            const auto applied = apply (k8, tunedFile);
+            const auto skipped = dataOf (applied).getProperty ("skipped", var());
+            check (ok (applied), "K8: the apply is not refused" + (ok (applied) ? String() : " -- " + errorOf (applied)));
+            check (skipped.size() == 1 && skipped[0].toString() == "retune", "K8: the result names the skipped parameter (retune)");
+            auto retune = k8Tuner != nullptr ? k8Tuner->getAutomatableParameterByID ("retune") : nullptr;
+            check (retune != nullptr && retune->hasAutomationPoints(), "K8: the automation is still there");
+            check (tuners (k8).size() == 1 && near (value (k8Tuner, "glide"), 1.0f) && chainOf (k8) == tunedChain,
+                   "K8: the rest of the preset landed on the one tuner");
+            check (steps() == before + 1, "K8: one undo step");
+        }
+
+        // K9: fault point 3 (after the kept tuner is written) restores it exactly, outside
+        // a batch and inside one.
+        const auto k9 = newTrack ("Key K9");
+        check (ok (apply (k9, tunedFile)), "K9: Tuned Lead applied");
+        auto* k9Tuner = tuners (k9).empty() ? nullptr : tuners (k9)[0];
+        check (setKey (k9, k9Tuner, 5, 2) && setParam (k9, k9Tuner, 2, retuneNorm (100.0f))
+                   && ok (command (ops, "bypass_plugin", object ({ { "trackId", k9 }, { "index", indexOf (k9, k9Tuner) }, { "bypassed", true } }))),
+               "K9: keyed F minor, retune 100 ms, bypassed");
+        auto k9State = [&]
+        {
+            auto* t = tuners (k9).empty() ? nullptr : tuners (k9)[0];
+            return chainOf (k9) + "|" + String (value (t, "root")) + "|" + String (value (t, "scale")) + "|"
+                 + String (value (t, "retune"), 3) + "|" + (t != nullptr && t->isEnabled() ? "on" : "off") + "|"
+                 + String ((int) (t != nullptr ? (int) t->state.getProperty (ids::moshPresetStage, -1) : -9));
+        };
+        for (const bool batched : { false, true })
+        {
+            const String at = batched ? "K9 (in a batch): " : "K9: ";
+            check (rename (k9, batched ? "Key K9 b" : "Key K9 a"), at + "a real edit first");
+            if (batched)
+                check (ok (command (ops, "batch_begin", object ({ { "name", "key batch" } })))
+                           && rename (k9, "Key K9 in batch"),
+                       at + "batch_begin and an earlier command inside it");
+            const auto was = k9State();
+            const auto before = steps();
+            ops.setTrackPresetHooksForSelfTest (3, false);
+            const auto failed = apply (k9, tunedFile);
+            ops.setTrackPresetHooksForSelfTest (0, false);
+            check (! ok (failed) && errorOf (failed).contains ("injected"), at + "the apply fails at fault point 3");
+            check (k9State() == was, at + "the tuner's values, bypass and tags and the chain are as they were (" + k9State() + " vs " + was + ")");
+            if (! batched)
+            {
+                check (steps() == before, at + "no undo step");
+                check (ok (command (ops, "undo")) && trackOf (k9) != nullptr && trackOf (k9)->getName() != "Key K9 a",
+                       at + "the next undo reverts the real edit, not a phantom step");
+                check (ok (command (ops, "redo")), at + "redo the real edit");
+            }
+            else
+            {
+                check (trackOf (k9) != nullptr && trackOf (k9)->getName() == "Key K9 in batch", at + "the batch's earlier edit is kept");
+                check (ok (command (ops, "batch_end")), at + "batch_end");
+                check (ok (command (ops, "undo")) && trackOf (k9) != nullptr && trackOf (k9)->getName() == "Key K9 b"
+                           && k9State() == was,
+                       at + "one undo takes the batch back, and the tuner is still as it was");
+            }
+        }
+        probeFile.deleteFile();
     }
 }
 } // namespace mosh
