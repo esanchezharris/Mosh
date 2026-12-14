@@ -193,6 +193,11 @@ public:
         trackPresetPretendRecording_ = pretendRecording;
     }
 
+    /** remove_track's recording guard (cmdRemoveTrack): a headless --selftest has no device
+        to record with, so this names the track "being recorded onto" instead. Empty = the
+        real check. Not reachable from the command surface. */
+    void setRemoveTrackRecordingForSelfTest (const juce::String& trackId) { removeTrackPretendRecordingOnto_ = trackId; }
+
     /** The playback timer's spectrum step (timerCallback → emitSpectrum), which headless
         runs never reach because it is gated on a live playback context. Lets --selftest
         drive the production tap insertion without an audio device. */
@@ -1145,6 +1150,10 @@ private:
     DefaultTrackChain    defaultTrackChain (const juce::String& role) const;
     int                  trackPresetFaultPoint_ = 0;          // selftest only; see setTrackPresetHooksForSelfTest
     bool                 trackPresetPretendRecording_ = false;
+    juce::String         removeTrackPretendRecordingOnto_;     // selftest only; see setRemoveTrackRecordingForSelfTest
+    /** True while the transport records onto `track` (an input device has it as a target and
+        is recording or record-active for it). remove_track refuses then. */
+    bool                 isRecordingOnto (te::AudioTrack& track);
     // True when at least one bundled pad is resolvable — guard mutations that load
     // the kit so a missing/broken kit is a clean no-op, not a partial insert/wipe.
     bool                 drumKitAvailable (const juce::String& kitId = {}) const;

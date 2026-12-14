@@ -58,12 +58,64 @@ describe("V3 context menu", () => {
   });
   afterEach(() => { act(() => root.unmount()); host.remove(); useStore.setState(original); useV3.setState(shell); });
 
-  it("a right-click on a lane opens the arrange menu for that row, with the two add-track items", () => {
+  it("a right-click on a lane opens the arrange menu for that row: the two add-track items, then a red Delete track", () => {
     const e = rightClick(q('[data-track-id="audio"] .lane')!);
     expect(e.defaultPrevented).toBe(true);
-    expect(useV3.getState().context).toEqual({ kind: "arrange", x: 40, y: 50 });
+    expect(useV3.getState().context).toEqual({ kind: "arrange", x: 40, y: 50, trackId: "audio" });
     expect(menu()?.getAttribute("data-kind")).toBe("arrange");
-    expect([...menu()!.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Add audio track", "Add MIDI track"]);
+    expect([...menu()!.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Add audio track", "Add MIDI track", "Delete track"]);
+    const del = q<HTMLButtonElement>('[data-testid="v3-context-delete-track"]')!;
+    expect(del.classList.contains("danger")).toBe(true);
+    expect(del.disabled).toBe(false);
+    expect(useStore.getState().selectedTrackId).toBe("audio");   // the row reads as the one targeted
+  });
+
+  it("the empty space under the rows and the Master row offer no Delete track", () => {
+    rightClick(q(".tracks")!);
+    expect(useV3.getState().context).toEqual({ kind: "arrange", x: 40, y: 50 });
+    expect(q('[data-testid="v3-context-delete-track"]')).toBeNull();
+    act(() => useV3.getState().setContext(null));
+    const master = q('[data-testid="v3-master-row"]') ?? q(".master-row");
+    expect(master).not.toBeNull();
+    rightClick(master!);
+    expect(useV3.getState().context).toMatchObject({ kind: "arrange" });
+    expect((useV3.getState().context as { trackId?: string }).trackId).toBeUndefined();
+    expect(q('[data-testid="v3-context-delete-track"]')).toBeNull();
+  });
+
+  it("Delete track sends remove_track for that row once, closes, and clears a selection of it", async () => {
+    rightClick(q('[data-track-id="audio"] .hd')!);
+    await act(async () => { q<HTMLButtonElement>('[data-testid="v3-context-delete-track"]')!.click(); });
+    expect(exec.mock.calls).toEqual([["remove_track", { trackId: "audio" }]]);
+    expect(menu()).toBeNull();
+    expect(useStore.getState().selectedTrackId).toBeNull();
+  });
+
+  it("Delete track waits while Moshi works, while another person holds the track, and while recording", () => {
+    const open = () => { act(() => useV3.getState().setContext(null)); rightClick(q('[data-track-id="audio"] .hd')!); return q<HTMLButtonElement>('[data-testid="v3-context-delete-track"]')!; };
+    act(() => useStore.setState({ agentBusy: true }));
+    let del = open();
+    expect(del.disabled).toBe(true);
+    expect(del.title).toContain("Moshi is working");
+    act(() => del.click());
+    expect(exec).not.toHaveBeenCalled();
+
+    act(() => useStore.setState({
+      agentBusy: false,
+      snapshot: { ...snapshot, tracks: snapshot.tracks.map((t) => (t.id === "audio" ? { ...t, logicalId: "L-audio" } : t)) },
+      locksByLogicalId: { "L-audio": "peer-b" },
+      mp: { ...useStore.getState().mp, selfPeer: "peer-a" },
+    }));
+    del = open();
+    expect(del.disabled).toBe(true);
+    expect(del.title).toContain("Someone else");
+
+    act(() => useStore.setState({ locksByLogicalId: {}, transport: { ...snapshot.transport, recording: true } }));
+    del = open();
+    expect(del.disabled).toBe(true);
+    expect(del.title).toBe("Stop recording first");
+    act(() => del.click());
+    expect(exec).not.toHaveBeenCalled();
   });
 
   it("a right-click on a track header and on the empty space under the rows open it too", () => {

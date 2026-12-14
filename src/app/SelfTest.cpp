@@ -11182,6 +11182,68 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // identity and adoption, the keeper/rejected undo posture, the listening-start
     // arithmetic, the authority handshake the phone depends on, and persistence across a
     // save/reload. Real capture (a mic, a landed wave clip) is hardware-gated.
+    // Delete track (the V3 track right-click menu, 2026-12-14) is remove_track: one undo
+    // step, NO cascade to the paired vocal lane, and refused while recording onto the track.
+    section ("DELETE-TRACK: a paired Lead or Takes lane deletes alone, one undo re-engages the loop");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto steps = [&] { return um.getUndoDescriptions().size(); };
+        auto loopData = [&] { return cmd (ops, "loop_state")["data"]; };
+        auto exists = [&] (const String& id) { return trackById (id).isObject(); };
+        auto armedOf = [&] (const String& id) { return (bool) trackById (id).getProperty ("armed", false); };
+        for (const bool deleteLead : { true, false })
+        {
+            const String which = deleteLead ? "Lead" : "Takes";
+            const auto leadId = cmd (ops, "create_track", args1 ("name", "Del " + which))["data"].getProperty ("trackId", var()).toString();
+            const auto setup = cmd (ops, "loop_setup", args1 ("trackId", leadId));
+            const auto takesId = setup["data"].getProperty ("takesTrackId", var()).toString();
+            check (ok (setup) && takesId.isNotEmpty(), "DELETE-TRACK (" + which + "): the vocal pair is set up");
+            check ((bool) loopData().getProperty ("engaged", false), "DELETE-TRACK (" + which + "): the loop is engaged before");
+            const bool takesArmedBefore = armedOf (takesId);
+            const auto gone = deleteLead ? leadId : takesId;
+            const auto partner = deleteLead ? takesId : leadId;
+            check (ok (cmd (ops, "rename_track", objN ({ { "trackId", partner }, { "name", "Del partner " + which } }))),
+                   "DELETE-TRACK (" + which + "): a real edit is the newest step");
+            const auto before = steps();
+            const auto removed = cmd (ops, "remove_track", args1 ("trackId", gone));
+            check (ok (removed), "DELETE-TRACK (" + which + "): remove_track ok");
+            check (! exists (gone) && exists (partner), "DELETE-TRACK (" + which + "): only that row is gone (no cascade)");
+            check (steps() == before + 1, "DELETE-TRACK (" + which + "): exactly one undo step");
+            const auto after = loopData();
+            check (! (bool) after.getProperty ("engaged", true) && after.getProperty ("phase", var()).toString() == "setup_required",
+                   "DELETE-TRACK (" + which + "): the loop disengages (setup_required)");
+            check (ok (cmd (ops, "undo")), "DELETE-TRACK (" + which + "): undo ok");
+            check (exists (gone), "DELETE-TRACK (" + which + "): one undo brings the track back with the same id");
+            const auto back = loopData();
+            check ((bool) back.getProperty ("engaged", false)
+                       && back.getProperty ("leadTrackId", var()).toString() == leadId
+                       && back.getProperty ("takesTrackId", var()).toString() == takesId,
+                   "DELETE-TRACK (" + which + "): ...and the loop re-engages with the same ids");
+            check (trackById (partner).getProperty ("name", var()).toString() == "Del partner " + which,
+                   "DELETE-TRACK (" + which + "): the undo did not take the rename before it");
+            check (armedOf (takesId) == takesArmedBefore,
+                   "DELETE-TRACK (" + which + "): the Takes lane's arm state after the undo is what it was ("
+                       + String (takesArmedBefore ? "armed" : "not armed") + ")");
+        }
+
+        // Refused while recording onto the track (a headless run has no device to record
+        // with, so the hook names the track being recorded onto; the guard is the real one).
+        const auto recId = cmd (ops, "create_track", args1 ("name", "Del rec"))["data"].getProperty ("trackId", var()).toString();
+        const auto otherId = cmd (ops, "create_track", args1 ("name", "Del other"))["data"].getProperty ("trackId", var()).toString();
+        check (ok (cmd (ops, "rename_track", objN ({ { "trackId", recId }, { "name", "Del rec named" } }))), "DELETE-TRACK: a real edit first");
+        const auto before = steps();
+        ops.setRemoveTrackRecordingForSelfTest (recId);
+        const auto refused = cmd (ops, "remove_track", args1 ("trackId", recId));
+        const auto allowed = cmd (ops, "remove_track", args1 ("trackId", otherId));
+        ops.setRemoveTrackRecordingForSelfTest ({});
+        check (! ok (refused) && refused.getProperty ("error", var()).toString().contains ("stop recording first"),
+               "DELETE-TRACK: remove_track is refused while recording onto that track");
+        check (exists (recId), "DELETE-TRACK: ...and the track is still there");
+        check (ok (allowed) && ! exists (otherId), "DELETE-TRACK: a track not being recorded onto still deletes");
+        check (steps() == before + 1, "DELETE-TRACK: the refusal opened no undo step (only the allowed delete is one)");
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", recId))), "DELETE-TRACK: after recording it deletes (fixture cleanup)");
+    }
+
     section ("MOSHI-LOOP: phone loop model (headless)");
     {
         auto& tempoSeq = eng.edit().tempoSequence;

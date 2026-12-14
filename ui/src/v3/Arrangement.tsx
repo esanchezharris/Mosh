@@ -539,7 +539,11 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
         const target = e.target as Element;
         if (e.defaultPrevented || target.closest('[data-testid="v3-clip"]')) return;
         e.preventDefault();
-        useV3.getState().setContext({ kind: "arrange", x: e.clientX, y: e.clientY });
+        // On a row (header or lane), the menu names that track and selects it, so the row
+        // reads as the one Delete track acts on. The Master row and the empty space are no row.
+        const trackId = target.closest('[data-testid="v3-track"]')?.getAttribute("data-track-id") ?? undefined;
+        if (trackId) useStore.getState().setSelectedTrack(trackId);
+        useV3.getState().setContext({ kind: "arrange", x: e.clientX, y: e.clientY, ...(trackId ? { trackId } : {}) });
       }}>
         {tracks.length === 0 && <div className="workspace-empty"><b>Start your session</b><p>Add an audio track to record, a MIDI track to write notes, drop in a drum beat or a chord progression, or import audio from the browser.</p></div>}
         <div className="rows">

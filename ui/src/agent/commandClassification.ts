@@ -392,6 +392,8 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   // in the same change). 50 → 45 on 2026-12-01: V3's Master row (Arrangement.tsx) and the
   // master inspector reach bypass / open-editor / remove / reorder / set-param on the
   // master chain (v3/pluginChain.ts; ui/e2e/v3-master.spec.ts drives them by mouse).
+  // 45 → 44 on 2026-12-14: remove_track, from the track right-click menu's Delete track
+  // (v3/ContextMenu.tsx; ui/e2e/v3-tracks.spec.ts drives it by mouse).
   accept_lyric_proposal: RETIRED_SHELL_GAP,
   add_automation_point: RETIRED_SHELL_GAP,
   assert_lyric_line: RETIRED_SHELL_GAP,
@@ -415,7 +417,6 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   remove_section: RETIRED_SHELL_GAP,
   remove_send: RETIRED_SHELL_GAP,
   remove_tempo_change: RETIRED_SHELL_GAP,
-  remove_track: RETIRED_SHELL_GAP,
   rename_bus: RETIRED_SHELL_GAP,
   rename_clip: RETIRED_SHELL_GAP,
   rename_section: RETIRED_SHELL_GAP,

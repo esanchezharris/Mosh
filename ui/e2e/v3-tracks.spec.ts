@@ -15,8 +15,8 @@ import { bootV3, expectDispatched, useHeadphones } from "./helpers";
 //                    ALREADY COVERED (v3-record.spec.ts "keep one pass and redo another").
 //                    Per-track arm, input picker: PORT below.
 //   input-monitor    Hear switch on an armed track: PORT below (also v3-checklist.spec.ts:239).
-//   remove-track     NO-V3-UI: V3 has no delete-track control (only the clip context menu's
-//                    Delete -> remove_clip). Kept through the store, with the one-undo contract.
+//   remove-track     PORT (2026-12-14): the track right-click menu's red Delete track, by
+//                    mouse, with the one-undo contract.
 
 type Track = { id: string; name: string; armed?: boolean; monitor?: string; input?: { deviceID: string }; plugins?: { index: number; enabled: boolean; name: string; params?: { index: number; value: number }[] }[] };
 type Snap = { tracks: Track[]; master?: { volumeDb?: number; pan?: number; plugins?: Track["plugins"] } };
@@ -166,15 +166,21 @@ test("set_input_monitor: an armed audio track shows Hear, and it flips the track
 
 // ── remove_track ────────────────────────────────────────────────────────────
 
-// NO-V3-UI — V3 has no delete-track control. The v2 spec pinned the confirm gate and the
-// removal; here the command itself: the track goes, and one undo brings it back.
-test("remove_track removes the track, one undo restores it, and an unknown id is refused (NO-V3-UI)", async ({ page }) => {
+// The track right-click menu's red Delete track: no confirm, the track goes, and one ⌘Z
+// brings it back with the same id.
+test("right-click a track, Delete track removes it, one undo restores it, and an unknown id is refused", async ({ page }) => {
   await bootV3(page);
   await expect(page.getByTestId("v3-track")).toHaveCount(3);                 // anti-vacuity baseline
   const bass = row(page, "Bass");
   const id = (await bass.getAttribute("data-track-id"))!;
 
-  expect((await exec(page, "remove_track", { trackId: id })).ok).toBe(true);
+  await bass.locator(".hd").click({ button: "right" });
+  const del = page.getByTestId("v3-context-delete-track");
+  await expect(del).toBeVisible();
+  await expect(del).toHaveClass(/danger/);
+  await del.click();
+  await expectDispatched(page, "remove_track", { trackId: id });
+  await expect(page.getByTestId("v3-context")).toHaveCount(0);
   await expect(page.getByTestId("v3-track")).toHaveCount(2);
   await expect(page.locator(`[data-testid="v3-track"][data-track-id="${id}"]`)).toHaveCount(0);
   expect((await snap(page)).tracks.map((t) => t.id)).not.toContain(id);

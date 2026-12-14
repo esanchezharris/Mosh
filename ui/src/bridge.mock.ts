@@ -3109,6 +3109,10 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "remove_track": {
       const idx = snapshot.tracks.findIndex((t) => t.id === str(args.trackId));
       if (idx < 0) return err(command, "track not found");
+      // Native refuses while the transport records onto this track (an armed lane is the
+      // mock's record target). Nothing cascades to a paired vocal lane.
+      if (snapshot.transport.recording && snapshot.tracks[idx]!.armed)
+        return err(command, "cannot delete a track while recording onto it -- stop recording first");
       pushUndo(); snapshot.tracks.splice(idx, 1);
       snapshot.tracks.forEach((t, i) => (t.index = i));
       invalidate(); return ok(command);

@@ -16,7 +16,8 @@ export type V3PluginChain = { kind: "track"; trackId: string } | { kind: "master
 /** The one V3 context menu (ContextMenu.tsx). x / y are viewport px where it was asked for;
  *  the menu clamps itself inside the window.
  *  - clip: a clip's own menu (Split here, Duplicate, Freeze, Bounce, Delete).
- *  - arrange: the arrangement background or a track row outside its clips (add a track).
+ *  - arrange: the arrangement background or a track row outside its clips (add a track;
+ *    on a row, trackId names it and the menu also offers Delete track).
  *  - plugin: a plugin row's header in the inspector (move up / down, remove). index is the
  *    plugin's raw chain index; prevIndex / nextIndex are its visible neighbours', absent at
  *    the ends. */
@@ -26,7 +27,7 @@ export type V3ContextMenu =
     /** Session seconds under the pointer when the menu opened (snapped) — for Split here. */
     time?: number;
   }
-  | { kind: "arrange"; x: number; y: number }
+  | { kind: "arrange"; x: number; y: number; trackId?: string }
   | { kind: "plugin"; x: number; y: number; chain: V3PluginChain; index: number; prevIndex?: number; nextIndex?: number };
 
 /** Where the file (or sample-browser row) being dragged would land right now (fileDrop.ts):
