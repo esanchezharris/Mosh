@@ -114,7 +114,11 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshAutoTunePlugin)
 };
 
-class MoshOTTPlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered
+// Mosh OTT (moshfx::OTTCore). Its audio runs kOttLookaheadSamples (2) behind its detector,
+// as the measured plugin's does, and it reports those 2 samples so Tracktion compensates
+// them in playback and on recorded takes. Like AutoTune, a bypassed built-in is not delayed
+// by Tracktion, so a bypassed OTT reports zero and a bypass change rebuilds the graph.
+class MoshOTTPlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered, private juce::Timer
 {
 public:
     static const char* xmlTypeName;
@@ -133,6 +137,8 @@ public:
     int getNumOutputChannelsGivenInputs (int n) override { return n; }
     void restorePluginStateFromValueTree (const juce::ValueTree&) override;
     juce::var describeMoshFx() const override;
+    double getLatencySeconds() override;
+    void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
     /** `{ bands: [{levelDb, gainDb}] x3 (low, mid, high), clipped }` — see MoshLiveMetered. */
     juce::var takeLiveMeters() override;
 
@@ -151,6 +157,9 @@ private:
     // maxima: band detector peaks (low, mid, high; linear), clipped (0/1).
     // latest: band gain change in dB (low, mid, high), dynamics ran (0/1).
     moshfx::LiveMeterLatch<4, 4> meter;
+    std::atomic<bool> pendingReset { false };   // set on re-enable; served on the audio thread
+
+    void timerCallback() override;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshOTTPlugin)
 };

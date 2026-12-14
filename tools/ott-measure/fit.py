@@ -30,7 +30,9 @@ The model (one instance for both channels):
                  both thresholds move by thrDbPerPct * (Thresh% - 100)
     audio        is delayed by `latencySamples` (the latency the plugin reports) before
                  the gain multiplies it; the detector reads the undelayed band, so the
-                 gain leads the audio by that much
+                 gain leads the audio by that much. Mosh OTT does the same since
+                 2026-12-14 (a 2-sample ring per channel and band); the transients check
+                 compares the sample peaks of drum hits, which that lookahead decides
 """
 
 import argparse
@@ -443,11 +445,73 @@ def check_program(ref, P, report):
         ref_bands = np.array(c["thirdOctaveDb"])
         sel = ref_bands > ref_bands.max() - 60.0
         env_err = envelope(y) - np.array(c["envelopeDb"])
-        out[c["id"]] = dict(
+        entry = dict(
             thirdOctaveWorstDb=round(float(np.abs(third_octaves(y, centres) - ref_bands)[sel].max()), 3),
             envelopeRmsDb=round(float(np.sqrt(np.mean(env_err ** 2))), 3),
             envelopeWorstDb=round(float(np.abs(env_err).max()), 3))
+        if "peak" in c:
+            entry["samplePeakErrorDb"] = round(float(db(np.abs(y).max()) - db(c["peak"])), 3)
+        out[c["id"]] = entry
     report["programMaterial"] = out
+
+
+# ── Transients (tools/ott-measure/TransientStimuli.h, the same samples) ──────
+HIT_NAMES = ["kick", "snare", "clap", "hihat"]
+HITS, HIT_SPACING, FIRST_HIT, ONSET_MS = 4, 0.6, 4801, 6.0
+
+
+def db(a):
+    return 20.0 * np.log10(max(float(a), 1e-12))
+
+
+def hit_onsets():
+    return [FIRST_HIT + int(round(h * HIT_SPACING * FS)) for h in range(HITS)]
+
+
+def transient_stimulus(which):
+    n = FIRST_HIT + int((HITS * HIT_SPACING + 0.2) * FS)
+    x = np.zeros(n, dtype=np.float32)
+    rng = Rng((0xA0761D6478BD642F + which) & ((1 << 64) - 1))
+    for onset in hit_onsets():
+        phase = last = last2 = 0.0
+        for i in range(min(int(0.4 * FS), n - onset)):
+            t = i / FS
+            w = rng.next()
+            if which == 0:
+                phase += 2 * np.pi * (45.0 + 115.0 * np.exp(-t / 0.03)) / FS
+                v = 0.9 * np.exp(-t / 0.12) * np.sin(phase)
+            elif which == 1:
+                phase += 2 * np.pi * 180.0 / FS
+                v = 0.5 * np.exp(-t / 0.05) * np.sin(phase) + 0.45 * np.exp(-t / 0.08) * w
+            elif which == 2:
+                env = 0.0
+                for k in range(3):
+                    if t >= 0.01 * k:
+                        env = max(env, np.exp(-(t - 0.01 * k) / 0.004))
+                env = max(env, 0.5 * np.exp(-(t - 0.02) / 0.09) if t >= 0.02 else 0.0)
+                v = 0.45 * env * (w - last)
+            else:
+                v = 0.22 * np.exp(-t / 0.03) * (w - 2.0 * last + last2)
+            last2, last = last, w
+            x[onset + i] = np.float32(v)
+    return np.c_[x, x]
+
+
+def check_transients(ref, P, report):
+    """Sample peaks of drum-like hits: the figures a lookahead decides. The model delays
+    its audio latencySamples behind its detector, as the plugin does."""
+    if "transients" not in ref:
+        report["transients"] = "the reference has no transients section"
+        return
+    window = int(ONSET_MS * 1e-3 * FS)
+    out = {}
+    for c in ref["transients"]["cases"]:
+        name, depth = c["id"].split("/depth")
+        y = simulate(transient_stimulus(HIT_NAMES.index(name)), knobs(depthPct=float(depth)), P)[:, 0]
+        onset = np.mean([db(np.abs(y[o:o + window]).max()) for o in hit_onsets()])
+        out[c["id"]] = dict(samplePeakErrorDb=round(db(np.abs(y).max()) - c["peakDb"], 3),
+                            onsetPeakErrorDb=round(float(onset) - c["onsetPeakDb"], 3))
+    report["transients"] = out
 
 
 # ── Law points ───────────────────────────────────────────────────────────────
@@ -506,6 +570,7 @@ def main():
     if not args.quick:
         check_static(ref, P, report)
         check_program(ref, P, report)
+        check_transients(ref, P, report)
 
     P["sampleRate"] = FS
     P["stereoLink"] = "mean of the channels' squared band signals"

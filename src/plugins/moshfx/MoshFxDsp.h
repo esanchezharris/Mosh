@@ -21,9 +21,12 @@ namespace mosh::moshfx
 //              squared, a one-pole of kOttDetectorMs on that power, then a hold that falls
 //              at kOttReleaseDbPerMs * (kOttTimeRefMs / Time). Read as 10 log10 (2 p): a
 //              steady sine reads as its peak. It sits after In gain and the pre gain.
-//              The gain is computed from what the detector would read kOttPredictSamples
-//              ahead if the band held its present power: the reference's gain leads its
-//              audio by that many samples (it delays the audio; Mosh OTT has no latency).
+//   lookahead  the audio (every band, so the dry sum Mix blends against too) is delayed
+//              kOttLookaheadSamples per channel, through a ring that persists across
+//              blocks, while the detector reads the undelayed input: the gain leads its
+//              audio by two samples, as the reference's does (it reports 2 samples of
+//              latency and an impulse comes out 2 samples late). Mosh OTT reports the
+//              same 2 samples, so Tracktion compensates them in playback and on takes.
 //   gain law   ottDynamicGainDb below: hard knees, upward below the up threshold, downward
 //              above the down threshold, the sum scaled by Depth and then held inside
 //              kOttFloorDb..kOttCeilDb.
@@ -33,9 +36,9 @@ namespace mosh::moshfx
 //              A non-finite sample becomes 0 and anything past kOttSanityClamp (+12 dBFS)
 //              is held there; that is a fault guard, not a limiter.
 //
-// Zero latency: it sits on live-monitored voices. Against the installed plugin, on gated
-// noise, swelling noise and kicks, the sample-level difference is 34.7 dB or more below the
-// output (tools/ott-measure compare).
+// Latency: kOttLookaheadSamples (2 samples, 0.04 ms at 48 kHz). Against the installed plugin,
+// the compare's residuals and the transients section (kick / snare / clap / hi-hat sample
+// peaks) are tools/ott-measure's; the numbers are in docs/VERIFICATION.md FX-ott.
 inline constexpr double kOttCrossoverHz[2] = { 88.31, 2500.18 };
 inline constexpr double kOttPreDb = 3.637;
 inline constexpr double kOttMakeupDb[3] = { 10.30, 5.70, 10.30 };
@@ -49,7 +52,7 @@ inline constexpr double kOttDetectorMs = 10.0;
 inline constexpr double kOttReleaseDbPerMs[3] = { 0.1341, 0.1341, 0.2865 };   // at Time = kOttTimeRefMs
 inline constexpr double kOttTimeRefMs = 120.0;                     // Mosh's Time that is the reference's 100 %
 inline constexpr float kOttSanityClamp = 4.0f;
-inline constexpr int kOttPredictSamples = 2;
+inline constexpr int kOttLookaheadSamples = 2;   // the reference reports 2 samples
 /** Depth for a newly inserted Mosh OTT (the measured plugin's own default, 100 %). The
     plugin's state-less default stays OTTSettings::amount so stored projects keep theirs. */
 inline constexpr float kOttNewInsertDepth = 1.0f;
@@ -91,6 +94,8 @@ public:
     static constexpr int kMaxChannels = 8;
 
     void prepare (double newSampleRate);
+    /** The audio is this many samples behind the input (the plugin reports it). */
+    static constexpr int latencySamples() noexcept { return kOttLookaheadSamples; }
     void reset();
     /** In place, every channel through one shared detector per band (stereo-linked on mean
         power). Channels past kMaxChannels are left untouched. No allocation, no locks; the
@@ -132,7 +137,10 @@ private:
     Biquad lowpass[2], highpass[2];           // per crossover
     std::array<ChannelState, kMaxChannels> channelState {};
     double power[3] {}, held[3] {};           // detector, per band
-    double detectorCoeff = 0.0, predictCoeff = 0.0, smoothCoeff = 0.0;
+    double detectorCoeff = 0.0, smoothCoeff = 0.0;
+    // The lookahead: each channel's three bands, kOttLookaheadSamples behind the detector.
+    double delayLine[kMaxChannels][3][kOttLookaheadSamples] {};
+    int delayPos = 0;
     // 20 ms one-pole smoothing so a moved knob does not step the audio: Depth, In gain,
     // Output, Mix and the three band gains (amplitudes), and the knobs the gain law
     // reads: Upward, Downward and the three threshold offsets (dB). Snapped on the first

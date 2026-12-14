@@ -21,8 +21,11 @@
 //              against Depth, and whether the output passes samples over full scale
 //   steps      the gain over time when a tone's level steps, at several Time settings
 //   link       what one channel's level does to the other's gain
-//   program    third-octave levels and a 50 ms envelope of the output for noise bursts,
-//              swelling noise and kick-like bursts
+//   program    third-octave levels, a 50 ms envelope and the sample peak of the output
+//              for noise bursts, swelling noise and kick-like bursts
+//   transients sample peaks of drum-like hits (kick, snare, clap, hi-hat) after silence:
+//              the whole output's peak and each hit's onset peak (its first 6 ms), the
+//              figures a lookahead decides
 //
 // Rules this tool keeps:
 //   - The plugin is hosted through juce_audio_processors_headless. No editor is created
@@ -37,6 +40,7 @@
 #include <juce_audio_processors_headless/juce_audio_processors_headless.h>
 
 #include "plugins/moshfx/MoshFxDsp.h"
+#include "TransientStimuli.h"
 
 #include <algorithm>
 #include <array>
@@ -282,8 +286,9 @@ private:
 //   Clean XOV        -> not modelled
 // One core for both channels, as in the plugin. The core is driven directly, so values
 // outside the Mosh plugin's own parameter ranges (a band gain at minimum, Time at 1000 %)
-// reach it unclamped: the measurements need them. Mosh OTT has no latency; `compare`
-// aligns the two for the null.
+// reach it unclamped: the measurements need them. Mosh OTT reports the 2 samples of its
+// lookahead, as the reference does; `compare` aligns the null by the two impulses' first
+// samples.
 class NativeDut final : public Dut
 {
 public:
@@ -328,7 +333,7 @@ public:
         }
     }
 
-    int latencySamples() const override { return 0; }
+    int latencySamples() const override { return mosh::moshfx::OTTCore::latencySamples(); }
 
 private:
     Knobs knobs;
@@ -1178,6 +1183,41 @@ juce::var sectionProgram (Dut& dut)
     return o;
 }
 
+// ── Transients ────────────────────────────────────────────────────────────────
+// Drum-like hits after silence (TransientStimuli.h, shared with MoshTests). What a
+// lookahead decides is how much of a hit's first milliseconds gets through before the
+// cut: the sample peaks.
+juce::var sectionTransients (Dut& dut)
+{
+    using namespace ottmeasure;
+    auto* o = obj();
+    o->setProperty ("hits", kHits);
+    o->setProperty ("hitSpacingSeconds", kHitSpacingSeconds);
+    o->setProperty ("firstHitSample", (int) kFirstHit);
+    o->setProperty ("onsetWindowMs", kOnsetWindowMs);
+    juce::Array<juce::var> cases;
+    for (int which = 0; which < 4; ++which)
+        for (const auto& k : programKnobs())
+        {
+            const auto mono = transientStimulus (which);
+            Stereo io (mono.size());
+            io.l = io.r = mono;
+            if (! dut.start (k)) std::exit (5);
+            dut.process (io);
+            float inPeak = 0.0f;
+            for (auto v : mono) inPeak = std::max (inPeak, std::abs (v));
+            const auto peaks = transientPeaks (io.l);
+            auto* c = obj();
+            c->setProperty ("id", juce::String (kHitName[which]) + "/depth" + juce::String ((int) k.depthPct));
+            c->setProperty ("inputPeakDb", num (ampToDb (inPeak), 2));
+            c->setProperty ("peakDb", num (peaks.peakDb, 2));
+            c->setProperty ("onsetPeakDb", num (peaks.onsetPeakDb, 2));
+            cases.add (c);
+        }
+    o->setProperty ("cases", cases);
+    return o;
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 int fail (const juce::String& message)
 {
@@ -1232,6 +1272,7 @@ juce::var runSections (Dut& dut, const juce::StringArray& only)
         { "steps", sectionSteps },
         { "link", sectionLink },
         { "program", sectionProgram },
+        { "transients", sectionTransients },
     };
     for (auto& s : sections)
     {
@@ -1412,11 +1453,36 @@ int compare (const juce::var& ref, const juce::var& nat, XferDut* live)
             for (std::size_t i = 0; i < ea.size() && i < eb.size(); ++i)
                 sum += (ea[i] - eb[i]) * (ea[i] - eb[i]);
             row ("programme: 50 ms envelope (RMS difference)", "dB", 1.0).take (eb.empty() ? std::nan ("") : std::sqrt (sum / (double) ea.size()), id);
+            const double pa = c["peak"].isVoid() ? std::nan ("") : ampToDb ((double) c["peak"]);
+            const double pb = n != nullptr && ! (*n)["peak"].isVoid() ? ampToDb ((double) (*n)["peak"]) : std::nan ("");
+            row ("programme: sample peak", "dB", 0.25).take (std::abs (pa - pb), id + " (reference " + juce::String (pa, 2)
+                                                                              + " dBFS, native " + juce::String (pb, 2) + ")");
         }
+
+    // Transients: drum-like hits after silence (a reference measured before the section
+    // existed has none, and the rows say so rather than passing).
+    if (auto* cases = ref["transients"]["cases"].getArray())
+        for (const auto& c : *cases)
+        {
+            const auto id = c["id"].toString();
+            const auto* n = findById (nat["transients"]["cases"], id);
+            for (const auto& [key, name] : { std::pair<const char*, const char*> { "peakDb", "transients: sample peak" },
+                                             { "onsetPeakDb", "transients: onset peak, first 6 ms (mean of hits)" } })
+            {
+                const double a = c[key], b = n != nullptr ? (double) (*n)[key] : std::nan ("");
+                row (name, "dB", 0.25).take (std::abs (a - b), id + " (reference " + juce::String (a, 2) + " dBFS, native "
+                                                                   + juce::String (b, 2) + ")");
+            }
+        }
+    else
+        row ("transients: sample peak", "dB", 0.25).take (std::nan (""), "the reference has no transients section");
 
     if (live != nullptr)
     {
-        const int delay = (int) ref["neutral"]["defaults"]["impulseFirstSample"];
+        // Aligned by where each side's impulse comes out (both 2 since Mosh OTT has its
+        // lookahead; before it, the native side came out at 0).
+        const int delay = (int) ref["neutral"]["defaults"]["impulseFirstSample"]
+                        - (int) nat["neutral"]["defaults"]["impulseFirstSample"];
         NativeDut native;
         for (int which = 0; which < 3; ++which)
             for (const auto& k : programKnobs())
@@ -1424,9 +1490,11 @@ int compare (const juce::var& ref, const juce::var& nat, XferDut* live)
                 const auto a = runProgram (*live, which, k);
                 const auto b = runProgram (native, which, k);
                 double res = 0.0, sig = 0.0;
-                for (std::size_t i = (std::size_t) delay; i < a.size(); ++i)
+                for (std::size_t i = (std::size_t) std::max (0, delay); i < a.size(); ++i)
                 {
-                    const double d = (double) b.l[i - (std::size_t) delay] - (double) a.l[i];
+                    const auto j = (std::ptrdiff_t) i - delay;
+                    if (j < 0 || (std::size_t) j >= b.size()) continue;
+                    const double d = (double) b.l[(std::size_t) j] - (double) a.l[i];
                     res += d * d;
                     sig += (double) a.l[i] * a.l[i];
                 }

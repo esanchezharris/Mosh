@@ -79,6 +79,7 @@ MoshOTTPlugin::MoshOTTPlugin (te::PluginCreationInfo info) : te::Plugin (info)
 
 MoshOTTPlugin::~MoshOTTPlugin()
 {
+    stopTimer();
     notifyListenersOfDeletion();
     for (auto* p : { &amountParam, &timeParam, &lowGainParam, &midGainParam, &highGainParam, &mixParam, &outputParam,
                      &inGainParam, &upwardParam, &downwardParam, &lowThresholdParam, &midThresholdParam, &highThresholdParam })
@@ -95,12 +96,46 @@ void MoshOTTPlugin::deinitialise()
     core.reset();
 }
 
+double MoshOTTPlugin::getLatencySeconds()
+{
+    // A bypassed built-in is not processed (and not delayed) by Tracktion, so it must not
+    // claim the lookahead. te::Plugin::sampleRate is set before the graph reads this.
+    if (! isEnabled() || sampleRate <= 0.0)
+        return 0.0;
+    return (double) moshfx::OTTCore::latencySamples() / sampleRate;
+}
+
+void MoshOTTPlugin::valueTreePropertyChanged (ValueTree& tree, const Identifier& property)
+{
+    te::Plugin::valueTreePropertyChanged (tree, property);
+    if (tree == state && property == te::IDs::enabled)
+    {
+        pendingReset.store (true, std::memory_order_release);
+        startTimer (150);   // the reported latency changed; the graph reads it when built
+    }
+}
+
+void MoshOTTPlugin::timerCallback()
+{
+    // Never rebuild under a take: its timing was captured with the old latency.
+    if (edit.getTransport().isRecording())
+    {
+        startTimer (500);
+        return;
+    }
+    stopTimer();
+    edit.restartPlayback();
+}
+
 void MoshOTTPlugin::applyToBuffer (const te::PluginRenderContext& fc)
 {
     MOSH_RT_SCOPE();
     auto* buf = fc.destBuffer;
     if (buf == nullptr || ! isEnabled())
         return;
+    // Re-enabled: the detector and the lookahead ring hold audio from before the bypass.
+    if (pendingReset.exchange (false, std::memory_order_acq_rel))
+        core.reset();
 
     const int channels = jmin (buf->getNumChannels(), moshfx::OTTCore::kMaxChannels);
     if (channels <= 0 || fc.bufferNumSamples <= 0)

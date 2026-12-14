@@ -9,6 +9,7 @@
 #include "plugins/moshfx/MoshFxPlugins.h"
 
 #include <cmath>
+#include <map>
 #include <complex>
 #include <vector>
 
@@ -255,9 +256,25 @@ void runMoshOttSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTes
                "...and adds depth 1, timePct 100 (Time 120 ms), upward 1, downward 1");
     }
 
-    // Zero latency: it can sit on a live-monitored voice.
+    // Its 2-sample lookahead is reported (Tracktion compensates it); bypassed, nothing.
     if (auto* ott = liveOtt (eng, tid))
-        check (ott->getLatencySeconds() == 0.0, "reports zero latency (" + String (ott->getLatencySeconds(), 6) + " s)");
+    {
+        // Whatever rate the plugin was prepared at (te::Plugin::sampleRate is protected):
+        // 2 samples at one of the rates Mosh runs.
+        const double seconds = ott->getLatencySeconds();
+        bool twoSamples = false;
+        for (const double rate : { 44100.0, 48000.0, 88200.0, 96000.0 })
+            twoSamples = twoSamples || std::abs (seconds * rate - 2.0) < 1.0e-6;
+        check (twoSamples, "reports its 2-sample lookahead (" + String (seconds * 1000.0, 4) + " ms)");
+        const int ottIndex = (int) ottVar (ops, tid).getProperty ("index", -1);
+        auto bypassed = [&] (bool b)
+        {
+            return ok (command (ops, "bypass_plugin", object ({ { "trackId", tid }, { "index", ottIndex }, { "bypassed", b } })));
+        };
+        check (bypassed (true) && ott->getLatencySeconds() == 0.0,
+               "bypassed, it reports none (Tracktion does not delay a bypassed built-in)");
+        check (bypassed (false) && ott->getLatencySeconds() == seconds, "back on, the lookahead again");
+    }
 
     // The master bus gets the same new-insert Depth, in the same one step.
     {
@@ -529,6 +546,110 @@ void runMoshOttSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTes
         }
         else
             check (false, "automated-Output stem rendered at the un-automated stem's rate and length");
+        file.deleteFile();
+    }
+
+    // Friends round 2: the lookahead is real latency, so it must be compensated. A take is a
+    // clip like any other once recorded; here the same short 10 kHz burst sits on two tracks,
+    // one plain and one through Mosh OTT (Depth 0: the crossover and the lookahead, no
+    // dynamics), and the two stems must line up. The crossover's own phase delays a 10 kHz
+    // burst by a fraction of a sample; that fraction is measured by running the plain stem
+    // through moshfx::OTTCore directly (minus its 2 samples), so the only thing left to
+    // differ is whether Tracktion compensated the 2 samples. Uncompensated, the OTT stem
+    // would sit 2 samples late. (The live record path, a loopback take under a master Mosh
+    // OTT, is the owner-Mac half: docs/VERIFICATION.md FX-ott.)
+    section ("MOSH-OTT LATENCY: a clip through Mosh OTT lands on the plain track's sample");
+    {
+        const double fileRate = 48000.0;
+        const int n = (int) fileRate;
+        juce::AudioBuffer<float> burst (1, n);
+        burst.clear();
+        const int at = 24007, length = 48;
+        for (int i = 0; i < length; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * i / (length - 1));
+            burst.setSample (0, at + i, (float) (0.5 * w * std::sin (juce::MathConstants<double>::twoPi * 10000.0 * i / fileRate)));
+        }
+        auto dir = eng.sessionDir().getChildFile ("ott-test");
+        dir.createDirectory();
+        auto file = dir.getChildFile ("ott-burst.wav");
+        file.deleteFile();
+        {
+            juce::WavAudioFormat format;
+            if (auto os = std::unique_ptr<juce::FileOutputStream> (file.createOutputStream()))
+            {
+                std::unique_ptr<juce::AudioFormatWriter> writer (format.createWriterFor (os.get(), fileRate, 1u, 24, {}, 0));
+                if (writer != nullptr) { os.release(); writer->writeFromAudioSampleBuffer (burst, 0, n); }
+            }
+        }
+        const auto plainId = dataOf (command (ops, "create_track", object ({ { "name", "OTT Latency Plain" } }))).getProperty ("trackId", var()).toString();
+        const auto ottId = dataOf (command (ops, "create_track", object ({ { "name", "OTT Latency Through" } }))).getProperty ("trackId", var()).toString();
+        check (ok (command (ops, "import_clip", object ({ { "trackId", plainId }, { "file", file.getFullPathName() } })))
+                   && ok (command (ops, "import_clip", object ({ { "trackId", ottId }, { "file", file.getFullPathName() } }))),
+               "the burst on a plain track and on a track for Mosh OTT");
+        check (ok (command (ops, "load_builtin", object ({ { "trackId", ottId }, { "type", "moshOTT" } }))) && setParam (ottId, 0, 0.0),
+               "Mosh OTT on the second track at Depth 0");
+
+        std::map<String, std::vector<float>> stems;
+        double stemRate = 0.0;
+        {
+            auto out = cb.tempPath ("ott-latency");
+            out.deleteRecursively();
+            const auto exported = command (ops, "export_stems", object ({ { "dir", out.getFullPathName() } }));
+            if (auto* list = dataOf (exported).getProperty ("stems", var()).getArray())
+                for (auto& s : *list)
+                {
+                    const auto id = s.getProperty ("trackId", var()).toString();
+                    if (id != plainId && id != ottId) continue;
+                    juce::AudioFormatManager formats;
+                    formats.registerBasicFormats();
+                    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (File (s.getProperty ("file", var()).toString())));
+                    if (reader == nullptr || reader->lengthInSamples <= 0) continue;
+                    juce::AudioBuffer<float> buffer ((int) reader->numChannels, (int) reader->lengthInSamples);
+                    reader->read (&buffer, 0, (int) reader->lengthInSamples, 0, true, true);
+                    stemRate = reader->sampleRate;
+                    stems[id].assign (buffer.getReadPointer (0), buffer.getReadPointer (0) + buffer.getNumSamples());
+                }
+            out.deleteRecursively();
+        }
+        const auto& plain = stems[plainId];
+        const auto& through = stems[ottId];
+        check (! plain.empty() && plain.size() == through.size() && stemRate > 0.0, "both stems rendered, the same length");
+        if (! plain.empty() && plain.size() == through.size())
+        {
+            // Lag of b behind a, to a fraction of a sample (parabola through the peak).
+            auto lagOf = [] (const std::vector<float>& a, const std::vector<float>& b)
+            {
+                const int maxLag = 12;
+                std::vector<double> r;
+                for (int lag = -maxLag; lag <= maxLag; ++lag)
+                {
+                    double sum = 0.0;
+                    for (int i = maxLag; i + maxLag < (int) a.size(); ++i)
+                        sum += (double) b[(size_t) i] * (double) a[(size_t) (i - lag)];
+                    r.push_back (sum);
+                }
+                int best = 1;
+                for (int k = 1; k + 1 < (int) r.size(); ++k)
+                    if (r[(size_t) k] > r[(size_t) best]) best = k;
+                const double y0 = r[(size_t) best - 1], y1 = r[(size_t) best], y2 = r[(size_t) best + 1];
+                const double den = y0 - 2.0 * y1 + y2;
+                return (double) (best - maxLag) + (std::abs (den) > 1.0e-30 ? 0.5 * (y0 - y2) / den : 0.0);
+            };
+            // What the crossover alone does to this burst at the stem's rate.
+            moshfx::OTTCore core;
+            core.prepare (stemRate);
+            moshfx::OTTSettings settings;
+            settings.amount = 0.0f;
+            std::vector<float> l (plain), r (plain);
+            float* channels[2] = { l.data(), r.data() };
+            core.processBlock (channels, 2, (int) l.size(), settings);
+            const double crossoverLag = lagOf (plain, l) - (double) moshfx::OTTCore::latencySamples();
+            const double rendered = lagOf (plain, through);
+            check (std::abs (rendered - crossoverLag) < 0.25,
+                   "the OTT stem lines up with the plain one: " + String (rendered, 3) + " samples behind, the crossover's own "
+                       + String (crossoverLag, 3) + " (uncompensated it would be " + String (crossoverLag + 2.0, 3) + ")");
+        }
         file.deleteFile();
     }
 }
