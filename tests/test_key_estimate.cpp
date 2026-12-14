@@ -689,6 +689,34 @@ TEST_CASE ("key estimate: a long beat is read in windows across its whole length
     CHECK (same (mosh::key::estimateSegments (segments, sr), e));
 }
 
+TEST_CASE ("key estimate: a peak is stable only against a frame of its own window", "[key]")
+{
+    // The windows are separate stretches of the song: the last frame of one and the first of
+    // the next are not neighbours in time, so a partial they share does not make either
+    // stable. Twelve windows of exactly one analysis frame each (4096 points at ~11 kHz),
+    // cut from F minor: within each window no frame has a neighbour, nothing is stable, and
+    // there is no key. Pooling the frames across windows as neighbours would hear F minor.
+    constexpr double sr = 44100.0;
+    const auto y = progression (5, true, sr, 440.0, 40.0);
+    const int oneFrame = 18000; // 4500 points after decimating by 4: one 4096 frame, not two
+    std::vector<mosh::key::Segment> single;
+    for (int w = 0; w < 12; ++w)
+        single.push_back ({ y.data() + (size_t) w * (size_t) (3.0 * sr), oneFrame });
+    const auto lone = mosh::key::estimateSegments (single, sr);
+    INFO ("one-frame windows heard " << name (lone));
+    CHECK (lone.tonic == -1);
+
+    // The same twelve places, each window three frames long, do give the key: the frames
+    // within a window are neighbours.
+    std::vector<mosh::key::Segment> longer;
+    for (int w = 0; w < 12; ++w)
+        longer.push_back ({ y.data() + (size_t) w * (size_t) (3.0 * sr), oneFrame + 2 * 4096 });
+    const auto heard = mosh::key::estimateSegments (longer, sr);
+    INFO ("three-frame windows heard " << name (heard));
+    CHECK (heard.tonic == 5);
+    CHECK (heard.minor);
+}
+
 TEST_CASE ("key estimate: short, empty and broken input is safe", "[key]")
 {
     constexpr double sr = 44100.0;
