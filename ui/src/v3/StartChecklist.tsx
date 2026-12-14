@@ -16,7 +16,8 @@ import {
   type AutoTuneScale, type CheckChoice, type CheckKey, type MicState,
 } from "./startFlow";
 import { useStartMemory } from "./startMemory";
-import { createRecordingSong, friendlyError, speakerGuard, startIO, startRun } from "./startSong";
+import { createRecordingSong, friendlyError, startIO, startRun } from "./startSong";
+import { heardMonitorOf, speakerGuard } from "./speakerGuard";
 import { micFromEngineError, micFromPermission, type MicReport } from "./micCheck";
 import {
   AUDIO_FILTERS, DROP_CAP_BYTES, confirmTempo, detectBpm, doubleBpm, formatBpm, halveBpm, importBeat,
@@ -24,7 +25,7 @@ import {
 } from "./beatImport";
 import { pairingView } from "./phonePairing";
 import {
-  DEFAULT_VOCAL_CHAIN, TUNED_VOCAL_CHAIN, findPresetFile, looksLikeSpeakers, setupVocalLoop, switchVocalPreset,
+  DEFAULT_VOCAL_CHAIN, TUNED_VOCAL_CHAIN, findPresetFile, outputRouteOf, setupVocalLoop, switchVocalPreset,
 } from "./vocalSetup";
 
 // The first-run checklist: the friends-first way into Mosh for a rapper or singer
@@ -94,9 +95,10 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const recording = !!snapshot.transport?.recording;
   const lead = trackById(snapshot, ids.leadTrackId);
   const lane = micLaneOf(snapshot, ids);
-  const hearingMyself = lane ? lane.monitor !== "off" : false;
+  const laneMonitor = lane ? heardMonitorOf(snapshot, lane.id) : undefined;   // the pair's, when the mic is on the Lead
+  const hearingMyself = laneMonitor !== undefined && laneMonitor !== "off";
   const outputDevice = snapshot.audio?.outputDevice ?? "";
-  const onSpeakers = looksLikeSpeakers(outputDevice);
+  const onSpeakers = outputRouteOf(snapshot.audio) === "speakers";
   const leadOwnChain = hasOwnChain(lead) && voicePresetOf(lead) === "none";
   // The producer's own effects sit on a track that also has a bundled preset: switching
   // would re-insert the new chain ahead of the fader, i.e. AFTER their effects
@@ -359,7 +361,9 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const toggleHearMyself = () => busyWhile(async () => {
     if (!lane) return;
     const target = hearingMyself ? "off" : "automatic";
-    if (target === "automatic" && onSpeakers) speakerGuard.markOverride();
+    // The singer's own choice: the guard no longer owns this lane's mute, and turning it ON
+    // over speakers stands the guard down until the output changes (speakerGuard.ts).
+    speakerGuard.userToggled(lane.id, target === "automatic");
     await startIO.setMonitor(lane.id, target);
   });
 

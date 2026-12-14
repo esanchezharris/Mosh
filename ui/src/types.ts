@@ -486,6 +486,26 @@ export type TunerReading = {
   confidence: number;
 };
 
+/** One lane's frame on the "rec_wave" event: the next bins of the take being recorded
+ *  there. Never the snapshot. `key` changes when the lane starts a new take; `file` is the
+ *  recording file, which becomes the landed clip's `sourceFile`. */
+export type RecWaveFrame = {
+  trackId: string;
+  key: string;
+  file: string;
+  /** Edit time of bin 0. */
+  startSec: number;
+  /** Edit time the take is punched in at (after any count-in). */
+  punchInSec: number;
+  secPerBin: number;
+  /** Index of the first bin in `bins`. */
+  from: number;
+  bins: [number, number][];
+};
+
+/** A take as far as it has been recorded: every bin received so far, in order. */
+export type LiveTakeWave = Omit<RecWaveFrame, "from">;
+
 /** One non-automatable plugin setting, as the engine publishes it in `Plugin.state`. */
 export type PluginStateValue = {
   value: number | string;
@@ -656,7 +676,11 @@ export type Track = {
   // `kind` distinguishes the two device families, which matters because a track can
   // carry a wave input and a MIDI input at once; absent on a choice stored before the
   // device could be resolved.
-  input?: { deviceID: string; name?: string; kind?: "wave" | "midi" };
+  // `applied` (additive): an instance of that device feeds this track right now — or, on a
+  // vocal loop's Lead / Takes pair, the other lane (the microphone sits on whichever lane
+  // records). False when the choice is stored but not live (device absent, audio off);
+  // absent on an engine that predates it.
+  input?: { deviceID: string; name?: string; kind?: "wave" | "midi"; applied?: boolean };
   output?: { isTrack: boolean; destId?: string; name: string; deviceID?: string };
   // LYR-001 — the per-track lyric sheet (absent ⇒ no sheet; the Lyrics tab shows its
   // empty state). Additive + optional.
@@ -719,6 +743,16 @@ export type AiToolsInstallStatus = {
   sizeEstimateMb: number;
 };
 
+/** Where the open output plays: a loudspeaker the microphone hears, headphones it does
+ *  not, or "unknown" when the hardware does not say (a USB interface, Bluetooth, a
+ *  headless or non-Mac session). Native: src/audio/OutputRoute.h. */
+export type OutputRoute = "speakers" | "headphones" | "unknown";
+
+/** The "audio_route" event: the route or the open output's name changed (headphones
+ *  pulled or plugged back in, a device picked). Not a command, never in the log, and it
+ *  comes WITHOUT a snapshot_invalidated -- the listener does its own one refresh. */
+export type AudioRouteEvent = { outputRoute: OutputRoute; outputDevice: string };
+
 export type AudioSelection = {
   type: string;
   outputDevice: string;
@@ -728,6 +762,11 @@ export type AudioSelection = {
   requestedOutputDevice?: string;
   activeOutputDevice?: string;
   audioReady?: boolean;
+  /** Additive (absent on older native builds): see OutputRoute. */
+  outputRoute?: OutputRoute;
+  /** The output last picked by hand, when there is one. It differs from outputDevice
+   *  while that device is unplugged; Mosh re-opens it when it comes back. */
+  intendedOutputDevice?: string;
   /** How the open device joins its input and output: one device, two devices opened as
    *  one (macOS aggregate), two devices through a FIFO (the slow fallback), or "none"
    *  when no input is open. */

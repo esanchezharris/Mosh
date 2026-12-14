@@ -1,54 +1,31 @@
-import { useEffect, useRef } from "react";
-import { looksLikeSpeakers } from "./vocalSetup";
+import { useEffect } from "react";
+import { useStore } from "../store";
+import type { Snapshot } from "../types";
+import { guardViewOf, useSpeakerGuardStore } from "./speakerGuard";
+import { useStartMemory } from "./startMemory";
 
-// The live half of the speaker guard (vocalSetup.ts holds the rules): headphones pulled
-// out mid-session, or a relaunch that resets monitoring to automatic on a Mac playing
-// through its own speakers, turns Hear myself off before the mic howls. Shared by the
-// Booth and the Start page so the two can never disagree about it.
-//
-// A producer who turns Hear myself back ON over speakers (headphones with an odd name, a
-// booth monitor they trust) is not overridden: `markOverride()` stands the guard down
-// until the output device changes.
+// The speaker guard's one mount (RecordingSetup.tsx calls this; nothing else may). The
+// rules and the state live in speakerGuard.ts: this only shows the guard each snapshot and
+// puts what it says where the singer will read it.
 
-export interface SpeakerGuardInput {
-  outputDevice: string;
-  hearingMyself: boolean;
-  takesTrackId: string | null | undefined;
-  /** A monitoring change still waiting for the take to end: never fight it. */
-  pendingMonitor: boolean;
-  /** Turns monitoring off; resolves true when it applied (or is pending). */
-  turnOff: (takesTrackId: string) => Promise<boolean>;
-  /** Called after the guard turned monitoring off. */
-  onMuted: (outputDevice: string) => void;
-}
+export function useSpeakerGuard(snapshot: Snapshot): void {
+  const projectEpoch = useStore((s) => s.projectEpoch);
+  const transitioning = useStore((s) => s.projectTransitioning);
 
-export function useSpeakerGuard({ outputDevice, hearingMyself, takesTrackId, pendingMonitor, turnOff, onMuted }: SpeakerGuardInput) {
-  const onSpeakers = looksLikeSpeakers(outputDevice);
-  const override = useRef(false);
-  const muting = useRef(false);
-  // The latest callbacks, so the effect below stays keyed on the CONDITIONS only.
-  const actions = useRef({ turnOff, onMuted });
-  actions.current = { turnOff, onMuted };
-
-  useEffect(() => { override.current = false; }, [outputDevice]);
-
+  // Every snapshot, including the one the "audio_route" event patches in place before its
+  // refresh lands (store/events.ts onAudioRoute): that is what makes the mute immediate.
   useEffect(() => {
-    if (!onSpeakers || !hearingMyself || !takesTrackId || pendingMonitor) return;
-    if (override.current || muting.current) return;
-    muting.current = true;
-    void actions.current.turnOff(takesTrackId).then((done) => {
-      if (done) actions.current.onMuted(outputDevice);
-    }).finally(() => { muting.current = false; });
-  }, [onSpeakers, hearingMyself, takesTrackId, pendingMonitor, outputDevice]);
+    if (transitioning) return;
+    useSpeakerGuardStore.getState().observe(guardViewOf(snapshot, projectEpoch));
+  }, [snapshot, projectEpoch, transitioning]);
 
-  return {
-    onSpeakers,
-    /** The producer chose to hear themselves anyway: stand down until the output changes. */
-    markOverride: () => { override.current = true; },
-  };
-}
-
-/** The guard's note, in the singer's words. */
-export function speakerMutedNote(outputDevice: string): string {
-  return `Sound is playing through ${outputDevice}, so Hear myself is off. Plug in headphones, then turn it back on.`;
+  // What the guard did, said once: in the checklist while it is open, otherwise in the
+  // workspace's notice line (the same place the HEAR switch reports to).
+  const noteSeq = useSpeakerGuardStore((s) => s.noteSeq);
+  useEffect(() => {
+    const note = useSpeakerGuardStore.getState().note;
+    if (noteSeq === 0 || !note) return;
+    if (useStartMemory.getState().open) useStartMemory.getState().setNote(note);
+    else useStore.getState().setLastError(note);
+  }, [noteSeq]);
 }

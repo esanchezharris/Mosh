@@ -10,6 +10,8 @@
 
 #include "MoshOps.h"
 #include "MoshOpsInternal.h"
+#include "LoopRecordTarget.h"
+#include <optional>
 #include "RecordingLanding.h"
 #include "engine/AudioDeviceStartup.h"
 #include "state/Ids.h"
@@ -710,85 +712,187 @@ juce::var MoshOps::cmdSetTrackInput (const juce::var& args)
     if (track == nullptr) return errResult ("set_track_input", "no track");
     const auto deviceID = args.getProperty ("deviceID", var()).toString();
 
-    // An EXPLICIT clear (Live's "No Input"): a PRESENT-but-empty deviceID removes
-    // the stored choice — the snapshot then omits `input`, the picker shows No
-    // Input — and unassigns any live instance of EITHER family targeting the track
-    // (a track can hold a wave and a MIDI assignment at once, and clear means
-    // neither). Same preference path as the set below — not undoable.
-    if (args.hasProperty ("deviceID") && deviceID.isEmpty())
+    // An EXPLICIT clear (Live's "No Input") is a PRESENT-but-empty deviceID; an absent one
+    // is a malformed call.
+    const bool clearing = args.hasProperty ("deviceID") && deviceID.isEmpty();
+    if (! clearing && deviceID.isEmpty()) return errResult ("set_track_input", "missing 'deviceID'");
+
+    // Refused while a take is rolling, BEFORE anything is written. Tracktion cannot move an
+    // input that is recording (setTarget / removeTarget fail), and this command used to
+    // store the preference first and discover that second: the picker then showed an input
+    // the take was not being recorded from.
+    if (const auto refusal = recording::trackInputRecordingRefusal (eng.edit().getTransport().isRecording());
+        refusal.isNotEmpty())
+        return errResult ("set_track_input", refusal);
+
+    auto& dm = eng.engine().getDeviceManager();
+    auto* selectedDevice = clearing ? nullptr : dm.findInputDeviceForID (deviceID);
+    const bool wantMidi = selectedDevice != nullptr && selectedDevice->isMidi();
+
+    // A live choice needs live instances, and a fresh Edit has no playback context until
+    // something plays or arms. Open it here (idempotent; headless stays without one), or the
+    // In menu changes nothing until the next arm -- the owner's "doesn't actually change
+    // anything".
+    if (eng.hasAudio())
+        eng.ensurePlaybackContext();
+
+    auto isWaveInput = [] (te::InputDeviceInstance& instance)
     {
-        track->state.removeProperty (ids::moshInputDevice, nullptr);
-        track->state.removeProperty (ids::moshInputDeviceKind, nullptr);
-        for (auto* inst : eng.edit().getAllInputDevices())
-            if (inst != nullptr && te::isOnTargetTrack (*inst, *track, 0))
-                [[maybe_unused]] auto r = inst->removeTarget (track->itemID, nullptr);
+        return instance.getInputDevice().getDeviceType() == te::InputDevice::waveDevice;
+    };
+    auto waveArmed = [this, &isWaveInput] (te::AudioTrack* lane)
+    {
+        if (lane != nullptr)
+            for (auto* instance : eng.edit().getAllInputDevices())
+                if (instance != nullptr && isWaveInput (*instance) && instance->isRecordingEnabled (lane->itemID))
+                    return true;
+        return false;
+    };
+
+    // The Lead / Takes pair is one voice on one microphone: the choice is written on both
+    // lanes and applied to the one that records (LoopRecordTarget.h). The partner's
+    // multiplayer lock is checked with the named track's, in lockKeysFor.
+    auto* lead  = loopLeadTrack();
+    auto* takes = loopTakesTrack();
+    recording::TrackInputPairRequest pairRequest;
+    pairRequest.trackId = track->itemID.toString();
+    pairRequest.leadId  = lead  != nullptr ? lead->itemID.toString()  : juce::String();
+    pairRequest.takesId = takes != nullptr ? takes->itemID.toString() : juce::String();
+    pairRequest.leadArmed  = waveArmed (lead);
+    pairRequest.takesArmed = waveArmed (takes);
+    pairRequest.isMidiDevice = wantMidi;
+    const auto pair = recording::planTrackInputPair (pairRequest);
+    auto* effective = pair.paired ? findTrack (pair.effectiveId) : track;
+    auto* partner   = pair.paired ? findTrack (pair.partnerId)   : nullptr;
+    if (effective == nullptr) effective = track;
+
+    // Both branches are the monitoring/routing PREFERENCE path (like arm_track /
+    // set_input_monitor): the engine binds input destinations without the undo manager, so
+    // there is no transaction and the log line is undoable:false.
+    if (clearing)
+    {
+        // "No Input" means neither family on the named track (a track can hold a wave and a
+        // MIDI assignment at once). On a pair the other lane loses its microphone too; its
+        // own keyboard assignment, if it has one, is not part of the pair.
+        for (auto* lane : { track, partner })
+        {
+            if (lane == nullptr) continue;
+            lane->state.removeProperty (ids::moshInputDevice, nullptr);
+            lane->state.removeProperty (ids::moshInputDeviceKind, nullptr);
+            for (auto* inst : eng.edit().getAllInputDevices())
+                if (inst != nullptr && te::isOnTargetTrack (*inst, *lane, 0)
+                    && (lane == track || isWaveInput (*inst)))
+                    [[maybe_unused]] auto r = inst->removeTarget (lane->itemID, nullptr);
+        }
         auto* data = new DynamicObject();
         data->setProperty ("trackId", track->itemID.toString());
         data->setProperty ("deviceID", "");
         data->setProperty ("cleared", true);
+        if (partner != nullptr) data->setProperty ("mirroredTo", partner->itemID.toString());
         logLine ("set_track_input", args, true, {}, false);   // preference — not undoable
         emitSnapshotInvalidated();
         return okResult ("set_track_input", var (data));
     }
-    if (deviceID.isEmpty()) return errResult ("set_track_input", "missing 'deviceID'");
 
-    // A monitoring/routing PREFERENCE (like arm_track / set_input_monitor): the
-    // engine binds input destinations without the undo manager, so no transaction.
-    // The CHOICE is stored on the track's own state tree (saves/reloads with the
-    // edit) and arm_track prefers it over first-match.
-    track->state.setProperty (ids::moshInputDevice, deviceID, nullptr);
-
-    // Live application: retarget the chosen instance to this track. Headless
+    // Live application: retarget the chosen instance to the effective lane. Headless
     // (no playback context) there are no instances -> graceful applied:false.
     //
     // The requested device's FAMILY is resolved first, and only instances of that family
     // are considered. A track can legitimately carry a wave input AND a MIDI input at
     // once, so "clear the old assignment" has to mean the old assignment of the SAME
     // family — choosing a controller must not unassign the audio input, or vice versa.
-    // This loop previously skipped every MIDI instance outright, with two consequences:
-    // a MIDI deviceID could never become `chosen`, so the choice was merely stored and
-    // did not take effect until the next arm_track; and switching from controller A to
-    // controller B never released A, leaving both driving the track.
-    auto& dm = eng.engine().getDeviceManager();
-    auto* selectedDevice = dm.findInputDeviceForID (deviceID);
-    const bool wantMidi = selectedDevice != nullptr && selectedDevice->isMidi();
     const auto selectedKind = audiostartup::explicitInputKind (
         selectedDevice != nullptr, wantMidi);
-    track->state.setProperty (ids::moshInputDeviceKind, selectedKind, nullptr);
 
-    bool applied = false;
+    // Read everything before anything moves: the arm the effective lane holds, and the
+    // monitor mode the singer is being heard through (the effective lane's device first,
+    // then the partner's). Monitor mode is per DEVICE, so without carrying it "Hear myself"
+    // would silently die on an input switch.
     bool wasArmed = false;
+    std::optional<te::InputDevice::MonitorMode> carriedMonitor;
     te::InputDeviceInstance* chosen = nullptr;
     for (auto* inst : eng.edit().getAllInputDevices())
-    {
-        if (inst == nullptr || inst->getInputDevice().isMidi() != wantMidi) continue;
-        if (te::isOnTargetTrack (*inst, *track, 0))
-        {
-            wasArmed = inst->isRecordingEnabled (track->itemID);
-            if (inst->getInputDevice().getDeviceID() != deviceID)
-            {
-                // Clear the old assignment; ignore the Result (a missing target
-                // is already the state we want).
-                [[maybe_unused]] auto r = inst->removeTarget (track->itemID, nullptr);
-            }
-        }
-        if (inst->getInputDevice().getDeviceID() == deviceID)
+        if (inst != nullptr && inst->getInputDevice().isMidi() == wantMidi
+            && inst->getInputDevice().getDeviceID() == deviceID)
             chosen = inst;
+    for (auto* lane : { effective, partner })
+    {
+        if (lane == nullptr) continue;
+        for (auto* inst : eng.edit().getAllInputDevices())
+        {
+            if (inst == nullptr || inst->getInputDevice().isMidi() != wantMidi) continue;
+            if (! te::isOnTargetTrack (*inst, *lane, 0)) continue;
+            if (lane == effective && inst->isRecordingEnabled (lane->itemID))
+                wasArmed = true;
+            if (! wantMidi && ! carriedMonitor.has_value())
+                carriedMonitor = inst->getInputDevice().getMonitorMode();
+        }
     }
+
+    bool applied = false;
     if (chosen != nullptr)
     {
-        // setTarget returns tl::expected — check, never blind-deref.
-        if (auto r = chosen->setTarget (track->itemID, true, nullptr, 0))
-        {
-            if (wasArmed)
-                chosen->setRecordingEnabled (track->itemID, true);   // keep the arm across the swap
-            applied = true;
-        }
-        else
+        // setTarget returns tl::expected — check, never blind-deref. It is the one step that
+        // can fail, so it goes first: on failure nothing has been written.
+        // move = true, as everywhere else in Mosh: one input feeds one track.
+        if (auto r = chosen->setTarget (effective->itemID, true, nullptr, 0); ! r)
         {
             logLine ("set_track_input", args, false, r.error(), false);
             return errResult ("set_track_input", r.error());
         }
+        applied = true;
+    }
+
+    // The old assignment of the same family comes off the effective lane (a missing target
+    // is already the state we want, so the Result is ignored). On a pair the other lane's
+    // stale input goes too, unless that lane is armed on it: two microphones, and the
+    // producer armed both.
+    for (auto* lane : { effective, partner })
+    {
+        if (lane == nullptr) continue;
+        for (auto* inst : eng.edit().getAllInputDevices())
+        {
+            if (inst == nullptr || inst == chosen || inst->getInputDevice().isMidi() != wantMidi) continue;
+            if (! te::isOnTargetTrack (*inst, *lane, 0)) continue;
+            if (lane != effective && inst->isRecordingEnabled (lane->itemID)) continue;
+            [[maybe_unused]] auto r = inst->removeTarget (lane->itemID, nullptr);
+        }
+    }
+
+    juce::String monitorName;
+    if (chosen != nullptr)
+    {
+        if (wasArmed)
+            chosen->setRecordingEnabled (effective->itemID, true);   // keep the arm across the swap
+
+        // Nothing is recording (refused above), so setMonitorMode's transport restart cannot
+        // end a take.
+        auto& device = chosen->getInputDevice();
+        if (carriedMonitor.has_value())
+        {
+            pendingMonitorModes_.remove (device.getDeviceID());
+            if (device.getMonitorMode() != *carriedMonitor)
+                device.setMonitorMode (*carriedMonitor);
+        }
+        // ...and a mode asked for while no input fed the lane wins over the carried one.
+        if (auto* lane = dynamic_cast<te::AudioTrack*> (effective); lane != nullptr && ! wantMidi)
+            applyQueuedMonitorMode (*lane, *chosen);
+        if (! wantMidi)
+            switch (device.getMonitorMode())
+            {
+                case te::InputDevice::MonitorMode::off: monitorName = "off"; break;
+                case te::InputDevice::MonitorMode::on:  monitorName = "on";  break;
+                default:                                monitorName = "automatic"; break;
+            }
+    }
+
+    // The CHOICE is stored on the track's own state tree (saves/reloads with the edit) and
+    // arm_track / the loop's claim prefer it over first-match.
+    for (auto* lane : { track, partner })
+    {
+        if (lane == nullptr) continue;
+        lane->state.setProperty (ids::moshInputDevice, deviceID, nullptr);
+        lane->state.setProperty (ids::moshInputDeviceKind, selectedKind, nullptr);
     }
 
     auto* data = new DynamicObject();
@@ -796,7 +900,12 @@ juce::var MoshOps::cmdSetTrackInput (const juce::var& args)
     data->setProperty ("deviceID", deviceID);
     if (selectedKind != "unknown") data->setProperty ("kind", selectedKind);
     data->setProperty ("applied", applied);
-    if (! applied) data->setProperty ("reason", "no live input instance (choice stored)");
+    data->setProperty ("appliedTo", effective->itemID.toString());
+    if (partner != nullptr) data->setProperty ("mirroredTo", partner->itemID.toString());
+    if (monitorName.isNotEmpty()) data->setProperty ("monitor", monitorName);
+    if (! applied)
+        data->setProperty ("reason", recording::trackInputNotAppliedReason (
+            eng.hasAudio(), selectedDevice != nullptr, selectedDevice != nullptr && selectedDevice->isEnabled()));
     logLine ("set_track_input", args, true, {}, false);   // preference — not undoable
     emitSnapshotInvalidated();
     return okResult ("set_track_input", var (data));
@@ -1163,6 +1272,10 @@ juce::var MoshOps::cmdArmTrack (const juce::var& args)
 
     if (target != nullptr)
     {
+        // A monitor mode asked for while no input fed this track goes on first, so an arm
+        // never opens a microphone the speaker guard had already asked to be silent.
+        if (auto* audioTrack = dynamic_cast<te::AudioTrack*> (track))
+            applyQueuedMonitorMode (*audioTrack, *target);
         target->setRecordingEnabled (track->itemID, armed);
         applied = true;
     }
@@ -1438,6 +1551,98 @@ void MoshOps::measureLandedClipPeak (te::Clip& c)
     c.state.setProperty (ids::moshPeakLevel, (double) peak, nullptr);   // non-undoable metadata
 }
 
+te::AudioTrack* MoshOps::loopPairPartner (te::AudioTrack& track)
+{
+    auto* lead = loopLeadTrack();
+    auto* takes = loopTakesTrack();
+    if (lead == nullptr || takes == nullptr || lead == takes)
+        return nullptr;
+    return &track == lead ? takes : &track == takes ? lead : nullptr;
+}
+
+std::optional<int> MoshOps::queuedMonitorModeFor (te::AudioTrack& track)
+{
+    if (queuedMonitorModes_.size() == 0)
+        return {};
+    const auto id = track.itemID.toString();
+    if (queuedMonitorModes_.contains (id))
+        return queuedMonitorModes_[id];
+    if (auto* partner = loopPairPartner (track))
+        if (const auto partnerId = partner->itemID.toString(); queuedMonitorModes_.contains (partnerId))
+            return queuedMonitorModes_[partnerId];
+    return {};
+}
+
+void MoshOps::applyQueuedMonitorMode (te::AudioTrack& track, te::InputDeviceInstance& instance)
+{
+    const auto queued = queuedMonitorModeFor (track);
+    if (! queued.has_value())
+        return;
+    queuedMonitorModes_.remove (track.itemID.toString());
+    if (auto* partner = loopPairPartner (track))
+        queuedMonitorModes_.remove (partner->itemID.toString());
+
+    auto& device = instance.getInputDevice();
+    if (device.isMidi())
+        return;
+    const auto mode = (te::InputDevice::MonitorMode) *queued;
+    if (recording::shouldDeferMonitorChange (eng.edit().getTransport().isRecording(),
+                                             device.getMonitorMode() != mode))
+    {
+        pendingMonitorModes_.set (device.getDeviceID(), (int) mode);
+        return;
+    }
+    pendingMonitorModes_.remove (device.getDeviceID());
+    if (device.getMonitorMode() != mode)
+        device.setMonitorMode (mode);
+}
+
+bool MoshOps::flushQueuedMonitorModes()
+{
+    if (queuedMonitorModes_.size() == 0)
+        return false;
+    juce::StringArray trackIds;
+    for (juce::HashMap<juce::String, int>::Iterator it (queuedMonitorModes_); it.next();)
+        trackIds.add (it.getKey());
+
+    bool any = false;
+    for (auto& trackId : trackIds)
+    {
+        auto* track = dynamic_cast<te::AudioTrack*> (findTrack (trackId));
+        if (track == nullptr)
+        {
+            queuedMonitorModes_.remove (trackId);   // the track is gone
+            continue;
+        }
+        te::InputDeviceInstance* fedBy = nullptr;
+        for (auto* lane : { track, loopPairPartner (*track) })
+            if (lane != nullptr && fedBy == nullptr)
+                for (auto* inst : eng.edit().getAllInputDevices())
+                    if (inst != nullptr && ! inst->getInputDevice().isMidi() && te::isOnTargetTrack (*inst, *lane, 0))
+                    {
+                        fedBy = inst;
+                        break;
+                    }
+        if (fedBy != nullptr)
+        {
+            applyQueuedMonitorMode (*track, *fedBy);
+            any = true;
+        }
+    }
+    return any;
+}
+
+juce::String MoshOps::peerLockRefusal (te::Track* track)
+{
+    if (track == nullptr || ! lockManager_.isActive() || applyingRemote_)
+        return {};
+    const auto key = logicalid::track (track->state);
+    if (key.isEmpty())
+        return {};
+    const auto decision = lockManager_.decide (LockManager::Scope::Track, key);
+    return decision.allow ? juce::String() : "blocked: " + decision.reason;
+}
+
 juce::var MoshOps::cmdSetInputMonitor (const juce::var& args)
 {
     auto* track = findTrack (args.getProperty ("trackId", var()).toString());
@@ -1465,10 +1670,42 @@ juce::var MoshOps::cmdSetInputMonitor (const juce::var& args)
     // Monitor mode is a property of the shared InputDevice (the *device*, not the
     // instance) — two tracks fed by the same physical input share one monitor mode.
     // Headless getAllInputDevices() is empty → no-op, applied:false (never an error).
+    //
+    // On the vocal loop's Lead / Takes pair the microphone sits on whichever lane records
+    // (the loop's claim moves it), so a request aimed at the lane that has just lost it is
+    // a request for the same microphone: it is applied through the partner.
     bool applied = false;
     bool deferred = false;
-    for (auto* inst : eng.edit().getAllInputDevices())
-        if (inst != nullptr && te::isOnTargetTrack (*inst, *track, 0))
+    bool queued = false;
+    auto instanceOn = [this] (te::AudioTrack* lane) -> te::InputDeviceInstance*
+    {
+        if (lane != nullptr)
+            for (auto* inst : eng.edit().getAllInputDevices())
+                if (inst != nullptr && te::isOnTargetTrack (*inst, *lane, 0))
+                    return inst;
+        return nullptr;
+    };
+    auto* audioTrack = dynamic_cast<te::AudioTrack*> (track);
+    auto* carrier = instanceOn (audioTrack);
+    if (carrier == nullptr && audioTrack != nullptr)
+        if (auto* partner = loopPairPartner (*audioTrack))
+            if (auto* onPartner = instanceOn (partner); onPartner != nullptr && ! onPartner->getInputDevice().isMidi())
+                carrier = onPartner;
+    if (audioTrack != nullptr)
+    {
+        // The latest request wins over anything queued for this track (or its pair).
+        queuedMonitorModes_.remove (audioTrack->itemID.toString());
+        if (auto* partner = loopPairPartner (*audioTrack))
+            queuedMonitorModes_.remove (partner->itemID.toString());
+        // No input feeds the track at all: keep the request for when one does.
+        if (carrier == nullptr)
+        {
+            queuedMonitorModes_.set (audioTrack->itemID.toString(), (int) mode);
+            queued = true;
+        }
+    }
+    for (auto* inst : { carrier })
+        if (inst != nullptr)
         {
             auto& device = inst->getInputDevice();
             // setMonitorMode calls Tracktion's restartAllTransports() the instant the mode
@@ -1513,6 +1750,9 @@ juce::var MoshOps::cmdSetInputMonitor (const juce::var& args)
     // "no input device" -- it must not read as a change that took effect but silently did
     // nothing. `deferred` lets a caller (and the vitest/smoke below) tell the two apart.
     if (deferred) data->setProperty ("deferred", true);
+    // Not applied, not lost: it is what the track's input gets when one lands on it, and
+    // what the snapshot shows as the track's monitor mode until then.
+    if (queued) data->setProperty ("queued", true);
     if (! applied)
         data->setProperty ("reason", deferred
             ? "recording in progress - will apply when the take ends"

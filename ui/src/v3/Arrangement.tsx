@@ -24,16 +24,19 @@ import { useAgentTaskLive } from "./agentTask";
 import { IconSnap, IconZoomIn, IconZoomOut } from "./icons";
 import { SNAP_DIVISIONS, type SnapDiv } from "../time";
 import { setInputMonitor } from "./vocalSetup";
-import { speakerGuard } from "./startSong";
+import { speakerGuard } from "./speakerGuard";
 import { useStartMemory } from "./startMemory";
+import { LiveTake } from "./LiveTake";
 
-/** The track header's Hear switch: live mic through this track, on or off. Turning it on is
- *  the singer's own choice, so the speaker guard stands down until the output changes. */
+/** The track header's Hear switch: live mic through this track, on or off. Either way it
+ *  is the singer's own choice now, so the speaker guard will not put back what it muted
+ *  here; turning it ON over speakers also stands the guard down until the output changes
+ *  (on headphones there is nothing to stand down from: the next unplug must still mute). */
 export async function toggleHearTrack(track: Pick<Track, "id" | "monitor">): Promise<void> {
   const store = useStore.getState();
   const target = track.monitor === "off" ? "automatic" : "off";
+  speakerGuard.userToggled(track.id, target === "automatic");
   if (target === "automatic") {
-    speakerGuard.markOverride();
     useStartMemory.getState().setNote(null);   // the guard's "Hear myself is off" note is now stale
   }
   const r = await setInputMonitor(store.exec, track.id, target);
@@ -162,7 +165,9 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
 }) {
   const exec = useStore((s) => s.exec);
   const selectedTrackId = useStore((s) => s.selectedTrackId);
-  const recording = useStore((s) => s.transport.recording);
+  // Is a take being recorded onto THIS lane? A boolean on purpose: the take's bins arrive 30
+  // times a second and must re-render only LiveTake, never this row.
+  const recordingHere = useStore((s) => s.transport.recording && (track.armed || !!s.recWave[track.id]));
   const ensurePeaks = useStore((s) => s.ensurePeaks);
   const peaks = useStore((s) => s.peaks);
   const selection = useStore((s) => s.selection);
@@ -192,7 +197,7 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
   }, [clips, ensurePeaks]);
 
   return (
-    <div className={`trk${sel ? " sel" : ""}`} data-testid="v3-track" data-track-id={track.id}
+    <div className={`trk${sel ? " sel" : ""}${recordingHere ? " recording" : ""}`} data-testid="v3-track" data-track-id={track.id}
       data-locked-by={lockedByOther ? lockOwner : undefined} data-mute={track.mute || undefined}
       data-drop-target={dropTarget || undefined}
       data-clip-drop={ghostHere ? (ghostHere.refused ? "refused" : "ok") : undefined}>
@@ -208,6 +213,7 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
           onClick={() => { useStore.getState().setSelectedTrack(track.id); useStore.getState().clearSelection(); }}><b>{track.name}</b></button>
         {isMidiTrack ? <span className="midi-tag">MIDI</span> : null}
         {lockName ? <span className="lock" data-testid="v3-track-lock" title={`Locked by ${lockName}`}>{lockName}</span> : null}
+        {recordingHere ? <span className="rec-tag" data-testid="v3-track-rec" title="Recording onto this track"><i className="rec-dot" aria-hidden="true" />REC</span> : null}
         <div className="ctl">
           <button type="button" className={track.armed ? "arm" : ""} aria-label="Arm" disabled={lockedByOther}
             onClick={() => void exec("arm_track", { trackId: track.id, armed: !track.armed })}>R</button>
@@ -233,7 +239,6 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
         {clips.map((clip) => (
           <ClipBody key={clip.id} clip={clip} pxPerSec={pxPerSec} tempo={tempo}
             selected={selection.has(clip.id)}
-            live={!!(recording && track.armed && clip.type === "wave")}
             peaks={peaks[clip.id]}
             editable={!lockedByOther}
             trackId={track.id}
@@ -246,6 +251,9 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
             onContext={(x, y, time) => setContext({ kind: "clip", x, y, clipId: clip.id, trackId: track.id, time })}
           />
         ))}
+        {/* The take being recorded here, growing. Clips already on an armed lane keep their
+            own colour: only this is drawn live. */}
+        <LiveTake trackId={track.id} armed={!!track.armed} pxPerSec={pxPerSec} />
         {ghostHere && ghostBox ? (
           <div className="clip ghost" aria-hidden="true" data-testid="v3-clip-ghost" data-clip-id={ghostHere.clipId}
             data-clip-start={ghostHere.start} style={{ left: ghostBox.left, width: ghostBox.width }}>
@@ -258,7 +266,7 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
 }
 
 function ClipBody({
-  clip, pxPerSec, tempo, selected, live, peaks, editable = true, trackId, lifted = false, onGhost, onSelect, onContext,
+  clip, pxPerSec, tempo, selected, peaks, editable = true, trackId, lifted = false, onGhost, onSelect, onContext,
 }: {
   clip: Clip;
   /** The track this clip is on. */
@@ -269,7 +277,6 @@ function ClipBody({
   pxPerSec: number;
   tempo: number | undefined;
   selected: boolean;
-  live: boolean;
   peaks?: [number, number][];
   editable?: boolean;
   onSelect: () => void;
@@ -386,7 +393,7 @@ function ClipBody({
       <span className="clip-name" title={clip.name}>{clip.name}</span>
       {drums ? <DrumsClip notes={clip.notes} beats={lengthBeats} />
         : midi ? <MelodyClip notes={clip.notes} beats={lengthBeats} />
-        : <SilhouetteWave peaks={peaks} selected={selected} live={live} />}
+        : <SilhouetteWave peaks={peaks} selected={selected} />}
     </div>
   );
 }

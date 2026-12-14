@@ -1,5 +1,6 @@
 #include "SelfTest.h"
 #include "selftest/MultiplayerAudioRefSelfTest.h"
+#include "selftest/RecordingTargetSelfTest.h"
 #include "selftest/StartFlowSelfTest.h"
 #include "selftest/TunedLeadPresetSelfTest.h"
 #include "selftest/VocalPresetSelfTest.h"
@@ -19984,6 +19985,14 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
 
+    // Where a take is recorded: the owner's Keep/Again sequence (the Lead armed by hand).
+    // Opens its own vocal-template project, so it runs here with the other project-opening
+    // sections, equally unable to shift ids earlier sections assert on.
+    runRecordingTargetSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
     // Unrouted sidechain inputs (SidechainBuses.h). Tracktion enables every bus of a hosted
     // plugin and feeds an unrouted sidechain SILENCE, so a plugin keying from it (Waves C1
     // gate) shut at any threshold. Pure layout logic on a probe processor: no project, no
@@ -21795,6 +21804,42 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
             else Thread::sleep (20);
         }
     };
+    // Every "rec_wave" frame the 30 Hz timer emits during this smoke (REC-WAVE live below).
+    // The sink is detached on every way out: it captures these locals.
+    struct WaveFrame { String trackId, key, file; int from = 0, bins = 0; double peak = 0.0, startSec = 0.0, punchInSec = 0.0; };
+    std::vector<WaveFrame> waveFrames;
+    int waveEvents = 0, waveEnded = 0;
+    // Every "audio_route" event too (AUD-ROUTE live, at the end).
+    int routeEvents = 0;
+    ops.setEventSink ([&] (const var& e)
+    {
+        if (e.getProperty ("type", var()).toString() == "audio_route") ++routeEvents;
+        if (e.getProperty ("type", var()).toString() != "rec_wave") return;
+        ++waveEvents;
+        const auto payload = e.getProperty ("payload", var());
+        if ((bool) payload.getProperty ("ended", false)) ++waveEnded;
+        const auto takesVar = payload.getProperty ("takes", var());   // bound, never a temporary
+        if (auto* takes = takesVar.getArray())
+            for (auto& t : *takes)
+            {
+                WaveFrame f;
+                f.trackId = t.getProperty ("trackId", var()).toString();
+                f.key = t.getProperty ("key", var()).toString();
+                f.file = t.getProperty ("file", var()).toString();
+                f.from = (int) t.getProperty ("from", -1);
+                f.startSec = (double) t.getProperty ("startSec", -1.0);
+                f.punchInSec = (double) t.getProperty ("punchInSec", -1.0);
+                const auto binsVar = t.getProperty ("bins", var());
+                if (auto* bins = binsVar.getArray())
+                {
+                    f.bins = bins->size();
+                    for (auto& b : *bins)
+                        f.peak = jmax (f.peak, std::abs ((double) b[0]), std::abs ((double) b[1]));
+                }
+                waveFrames.push_back (f);
+            }
+    });
+    struct SinkGuard { MoshOps& o; ~SinkGuard() { o.setEventSink ({}); } } sinkGuard { ops };
     // What the Booth renders: snapshot.loop. NEVER loop_state in this smoke (see above).
     auto boothLoop = [&] { return ops.snapshot().getProperty ("loop", var()); };
     auto partsOf = [] (const var& loop) -> Array<var>
@@ -21831,6 +21876,29 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         reader->read (&buf, 0, (int) reader->lengthInSamples, 0, true, true);
         return buf.getMagnitude (0, buf.getNumSamples());
     };
+    // The ENGINE's answer, not the snapshot's: is a wave input recording onto this track now?
+    auto waveRecordingOn = [&] (const String& trackId) -> bool
+    {
+        const auto itemId = te::EditItemID::fromString (trackId);
+        for (auto* instance : eng.edit().getAllInputDevices())
+            if (instance != nullptr
+                && instance->getInputDevice().getDeviceType() == te::InputDevice::waveDevice
+                && instance->isRecording (itemId))
+                return true;
+        return false;
+    };
+    auto armedAudioTracks = [&] () -> StringArray
+    {
+        StringArray out;
+        auto snap = ops.snapshot();
+        auto tv = snap.getProperty ("tracks", var());
+        if (auto* tracks = tv.getArray())
+            for (auto& t : *tracks)
+                if ((bool) t.getProperty ("armed", false))
+                    out.add (t.getProperty ("id", var()).toString());
+        return out;
+    };
+    String loopbackDeviceId;   // the wave input the loop records from (a result's recordTarget.deviceID)
 
     // -- the song under the take: a guide the engine plays, looped back as the "voice". Both
     //    tones sit inside a two-bar take from bar 1 (120 BPM: a bar is 2 s). --
@@ -21981,8 +22049,8 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         check (boothLoop().getProperty ("currentId", var()).toString().isEmpty(),
                "bypassed stop: the Booth does not name a pass in flight once nothing is recording");
         const auto mid = boothLoop();
-        const int partsMid = partsOf (mid).size();
-        const auto lastMid = mid.getProperty ("lastId", var()).toString();
+        int partsMid = partsOf (mid).size();
+        auto lastMid = mid.getProperty ("lastId", var()).toString();
 
         // The fix, not just the guard: the export's own in-flight pass landed as a real,
         // stamped Part before the render detached the Edit from the device.
@@ -22003,14 +22071,11 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
             check (peakOf (clip) > 0.05, "bypassed stop: the export-ended Part is a non-silent WAV on disk");
         }
 
-        // A Booth start that could NOT roll must not name the pass the export ended as the
-        // capture in flight. loop_record / loop_keep / loop_again reported currentId from
-        // loopCurrent_ alone, while snapshot.loop gates it on the transport recording, so the
-        // result and the snapshot disagreed and the Booth marked "Not recording: ..." as rolling
-        // (review of PR #730, round 3). Disarming Takes makes loopStartCapture refuse
-        // (REC-NO-INPUT) with the stale pass still in loopCurrent_ -- now the ALREADY-
-        // finalized export pass above, not a stale unstamped one, but the refusal path below
-        // is unaffected either way: it never has a pass to roll into.
+        // NOTHING ARMED (a reopened project, an input device switched under the session).
+        // Before the claim (MoshOps::loopClaimRecordTarget) this start was refused with "no
+        // armed track with a usable input": the producer had to find the Takes lane's R
+        // button before the phone's Record would do anything. A loop start now arms Takes
+        // itself -- and still names no stale pass, because the export above finalized it.
         {
             // The export freed the playback context, and with no input instances arm_track
             // has nothing to disarm (ok, applied:false); the next start would rebuild the
@@ -22018,29 +22083,74 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
             eng.ensurePlaybackContext();
             auto disarm = cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", false }}));
             check (ok (disarm) && (bool) disarm["data"].getProperty ("applied", false),
-                   "bypassed stop: Takes disarmed, so the next Booth start cannot capture");
+                   "nothing armed: Takes disarmed by hand");
+            check (armedAudioTracks().isEmpty(), "nothing armed: no track is armed before the start");
+
             auto rec2 = cmd (ops, "loop_record");
-            check (ok (rec2) && ! (bool) rec2["data"].getProperty ("applied", true),
-                   "bypassed stop: Put Me In with nothing armed does not roll");
-            check (rec2["data"].getProperty ("currentId", var()).toString().isEmpty(),
-                   "bypassed stop: loop_record that did not roll names no pass in flight (got '"
-                       + rec2["data"].getProperty ("currentId", var()).toString() + "')");
-            const auto keeperId = passIds[passIds.size() - 1];   // kept above: Keep on it resumes
-            auto keep2 = cmd (ops, "loop_keep", args1 ("targetId", keeperId));
-            check (ok (keep2) && ! (bool) keep2["data"].getProperty ("applied", true),
-                   "bypassed stop: Keep (resume) with nothing armed does not roll");
-            check (keep2["data"].getProperty ("currentId", var()).toString().isEmpty(),
-                   "bypassed stop: loop_keep that did not roll names no pass in flight (got '"
-                       + keep2["data"].getProperty ("currentId", var()).toString() + "')");
-            auto again2 = cmd (ops, "loop_again", args1 ("targetId", passIds[0]));
-            check (ok (again2) && ! (bool) again2["data"].getProperty ("restarted", true),
-                   "bypassed stop: Again with nothing armed rejects the take but does not roll");
-            check (again2["data"].getProperty ("currentId", var()).toString().isEmpty(),
-                   "bypassed stop: loop_again that did not roll names no pass in flight (got '"
-                       + again2["data"].getProperty ("currentId", var()).toString() + "')");
-            check (! eng.edit().getTransport().isRecording(), "bypassed stop: nothing is recording after the refused starts");
+            check (ok (rec2) && (bool) rec2["data"].getProperty ("applied", false),
+                   "nothing armed: Put Me In arms the Takes lane and rolls (reason: '"
+                       + rec2["data"].getProperty ("reason", var()).toString() + "')");
+            const auto target = rec2["data"].getProperty ("recordTarget", var());
+            check (target.getProperty ("trackId", var()).toString() == takesId,
+                   "nothing armed: the result names the Takes lane as the record target");
+            loopbackDeviceId = target.getProperty ("deviceID", var()).toString();
+            check (loopbackDeviceId.isNotEmpty(), "nothing armed: the result names the input it records from");
+            check (! rec2["data"].hasProperty ("disarmed"), "nothing armed: nothing was disarmed, so the result lists nothing");
+            const auto nothingArmedPass = rec2["data"].getProperty ("currentId", var()).toString();
+            check (nothingArmedPass.isNotEmpty() && nothingArmedPass != exportPassId,
+                   "nothing armed: a NEW pass is in flight, not the one the export ended");
+            check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId),
+                   "nothing armed: the transport and the Takes input are recording");
+            check (armedAudioTracks() == StringArray (takesId), "nothing armed: Takes is the only armed track");
+            pump (1500);
+            check (ok (cmd (ops, "loop_stop")), "nothing armed: Stop pad ok");
+            pump (300);
+            const auto landed = boothLoop();
+            check (partsOf (landed).size() == partsMid + 1 && landed.getProperty ("lastId", var()).toString() == nothingArmedPass,
+                   "nothing armed: the take registered as a Part on the Takes lane");
+            partsMid = partsOf (landed).size();
+            lastMid = landed.getProperty ("lastId", var()).toString();
+        }
+
+        // A START THAT CANNOT ROLL, WITH AN EARLIER PASS PRESENT (added 2026-12-02; not yet
+        // run on hardware when written). loop_record is Unguarded for multiplayer, but the
+        // claim asks about the tracks it writes to: a peer's lock on the Takes lane refuses
+        // it before anything is written. This is also the one live way to make a start fail
+        // with an input present, so it carries PR #730 round 3's guarantee: such a start
+        // names no stale pass even though `lastId` is set.
+        {
+            eng.ensurePlaybackContext();
+            auto disarm = cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", false }}));
+            check (ok (disarm) && armedAudioTracks().isEmpty(), "locked claim: Takes disarmed, nothing armed");
+            String takesKey;
+            {
+                const auto snap = ops.snapshot();
+                if (auto* arr = snap["tracks"].getArray())
+                    for (auto& tr : *arr)
+                        if (tr.getProperty ("id", var()).toString() == takesId)
+                            takesKey = tr.getProperty ("logicalId", var()).toString();
+            }
+            check (takesKey.isNotEmpty(), "locked claim: the Takes lane has a logicalId");
+            auto* locks = new DynamicObject();
+            locks->setProperty (juce::Identifier (takesKey), "peer-b");
+            check (ok (cmd (ops, "mp_sync_locks", objN ({ { "active", true }, { "selfPeer", "peer-a" }, { "locks", var (locks) } }))),
+                   "locked claim: a peer locks the Takes lane");
+
+            auto refused = cmd (ops, "loop_record");
+            const auto reason = refused["data"].getProperty ("reason", var()).toString();
+            check (ok (refused) && ! (bool) refused["data"].getProperty ("applied", true),
+                   "locked claim: the start is answered, not rolled (ok, applied:false)");
+            check (reason.startsWith ("blocked: locked by"), "locked claim: the reason names the lock ('" + reason + "')");
+            check (refused["data"].getProperty ("currentId", var()).toString().isEmpty()
+                       && boothLoop().getProperty ("currentId", var()).toString().isEmpty(),
+                   "locked claim: no pass is named, though an earlier one exists (lastId '" + lastMid + "')");
+            check (boothLoop().getProperty ("lastId", var()).toString() == lastMid, "locked claim: lastId did not move");
+            check (! eng.edit().getTransport().isRecording() && armedAudioTracks().isEmpty(),
+                   "locked claim: nothing rolls and the claim armed nothing");
+
+            check (ok (cmd (ops, "mp_sync_locks", objN ({ { "active", false } }))), "locked claim: the multiplayer session ends");
             auto rearm = cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}));
-            check (ok (rearm) && (bool) rearm["data"].getProperty ("applied", false), "bypassed stop: Takes re-armed on the live input");
+            check (ok (rearm) && armedAudioTracks() == StringArray (takesId), "locked claim: Takes armed again, as the last start left it");
         }
 
         check (ok (cmd (ops, "set_transport", args1 ("action", "record"))), "bypassed stop: TopBar Record starts an ordinary take");
@@ -22289,6 +22399,394 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
                    + monitorModeOf (takesId) + "')");
     }
 
+    // -- REC-KEEP-OWNER, live. The owner's session, 2026-11: "hitting keep just stops the
+    //    recording, it doesn't move the vocal and keep recording, same with again". The Lead
+    //    had been armed by hand. Mosh arms with setTarget (move = true), so with one input
+    //    that took the microphone -- and the arm -- off the Takes lane; loop_record rolled on
+    //    the Lead, the take landed on the Lead, and Keep / Again found nothing on Takes.
+    //    Every loop start now claims Takes as the sole wave record target and verifies the
+    //    start (MoshOps::loopClaimRecordTarget / loopStartCapture). --
+    section ("REC-KEEP-OWNER live: lead armed by hand, then loop_record / loop_keep / loop_again");
+    {
+        auto partOf = [&] (const String& passId) -> var
+        {
+            for (auto& p : partsOf (boothLoop()))
+                if (p.getProperty ("id", var()).toString() == passId)
+                    return p;
+            return {};
+        };
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 0))), "owner: count-in off");
+        check (ok (cmd (ops, "set_input_monitor", objN ({{ "trackId", takesId }, { "mode", "off" }}))), "owner: Hear myself Off");
+        check (ok (cmd (ops, "loop_home")), "owner: the listening start is back at bar 1 (the guide is under the take)");
+        pump (200);
+        check (armedAudioTracks() == StringArray (takesId), "owner: Takes is the armed track to begin with");
+
+        // What arming the Lead does to Takes -- the mechanism, written down as a check so a
+        // change in Tracktion's move semantics is noticed here and not by the owner.
+        auto armLead = cmd (ops, "arm_track", objN ({{ "trackId", vocalId }, { "armed", true }}));
+        check (ok (armLead) && (bool) armLead["data"].getProperty ("applied", false), "owner: the Lead arms by hand");
+        check (armedAudioTracks() == StringArray (vocalId),
+               "owner: arming the Lead took the input, and the arm, off the Takes lane (armed: "
+                   + armedAudioTracks().joinIntoString (",") + ")");
+        check (ok (cmd (ops, "arm_track", objN ({{ "trackId", vocalId }, { "armed", false }}))), "owner: the Lead disarmed again");
+
+        // REC-IN-PAIR live -- the owner's "the In setting on the vocal track doesn't actually
+        // change anything". Nothing is armed and the microphone sits on the Lead (the arm
+        // above moved it there). An input picked on the LEAD has to go live on TAKES, the
+        // lane that records, and an armed Takes has to keep its arm across a second pick.
+        {
+            auto waveTargets = [&] (const String& trackId) -> bool
+            {
+                const auto itemId = te::EditItemID::fromString (trackId);
+                for (auto* instance : eng.edit().getAllInputDevices())
+                    if (instance != nullptr
+                        && instance->getInputDevice().getDeviceType() == te::InputDevice::waveDevice
+                        && instance->getTargets().contains (itemId))
+                        return true;
+                return false;
+            };
+            auto inputApplied = [&] (const String& trackId) -> bool
+            {
+                const auto tracks = ops.snapshot().getProperty ("tracks", var());   // bound, never a temporary
+                if (auto* arr = tracks.getArray())
+                    for (auto& t : *arr)
+                        if (t.getProperty ("id", var()).toString() == trackId)
+                            return (bool) t.getProperty ("input", var()).getProperty ("applied", false);
+                return false;
+            };
+            String pairDevice = loopbackDeviceId;
+            if (pairDevice.isEmpty())
+            {
+                auto inputs = cmd (ops, "list_wave_inputs");
+                auto list = inputs["data"].getProperty ("inputs", var());   // bound, never a temporary
+                if (auto* arr = list.getArray())
+                    if (! arr->isEmpty())
+                        pairDevice = arr->getReference (0).getProperty ("deviceID", var()).toString();
+            }
+            check (armedAudioTracks().isEmpty() && waveTargets (vocalId) && ! waveTargets (takesId),
+                   "in-pair: nothing is armed and the input sits on the Lead before the pick");
+
+            auto pick = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", pairDevice }}));
+            check (ok (pick) && (bool) pick["data"].getProperty ("applied", false),
+                   "in-pair: an input picked on the Lead is applied (reason: '"
+                       + pick["data"].getProperty ("reason", var()).toString() + "')");
+            check (pick["data"].getProperty ("appliedTo", var()).toString() == takesId
+                       && pick["data"].getProperty ("mirroredTo", var()).toString() == takesId,
+                   "in-pair: with the Lead not armed it is applied to Takes (appliedTo "
+                       + pick["data"].getProperty ("appliedTo", var()).toString() + ")");
+            check (waveTargets (takesId) && ! waveTargets (vocalId),
+                   "in-pair: the input really moved from the Lead to the Takes lane");
+            check (pick["data"].getProperty ("monitor", var()).toString() == "off",
+                   "in-pair: the result reports the monitor mode the input carries (Hear myself is Off: '"
+                       + pick["data"].getProperty ("monitor", var()).toString() + "')");
+            check (inputApplied (vocalId) && inputApplied (takesId),
+                   "in-pair: the snapshot shows the choice live on both lanes (input.applied)");
+            check (armedAudioTracks().isEmpty(), "in-pair: picking an input armed nothing");
+
+            check (ok (cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}))), "in-pair: Takes armed");
+            auto again = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", pairDevice }}));
+            check (ok (again) && again["data"].getProperty ("appliedTo", var()).toString() == takesId
+                       && armedAudioTracks() == StringArray (takesId) && waveTargets (takesId) && ! waveTargets (vocalId),
+                   "in-pair: a second pick from the Lead leaves Takes armed on that input (armed: "
+                       + armedAudioTracks().joinIntoString (",") + ")");
+
+            auto cleared = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", "" }}));
+            check (ok (cleared) && ! waveTargets (takesId) && ! waveTargets (vocalId) && armedAudioTracks().isEmpty(),
+                   "in-pair: No Input on the Lead takes the input off both lanes");
+        }
+        check (ok (cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}))), "owner: Takes re-armed");
+        pump (300);
+        const int partsBefore = partsOf (boothLoop()).size();
+
+        // THE SEQUENCE, with NO message pump and no snapshot read between the Lead's arm,
+        // its In choice and loop_record: Tracktion applies an arm on the next message-loop
+        // turn, so a claim that only works after a pump would pass a slower test and fail
+        // the owner, who pressed Record straight after.
+        if (loopbackDeviceId.isEmpty())
+        {
+            auto inputs = cmd (ops, "list_wave_inputs");
+            auto list = inputs["data"].getProperty ("inputs", var());   // bound, never a temporary
+            if (auto* arr = list.getArray())
+                if (! arr->isEmpty())
+                    loopbackDeviceId = arr->getReference (0).getProperty ("deviceID", var()).toString();
+        }
+        auto armByHand = cmd (ops, "arm_track", objN ({{ "trackId", vocalId }, { "armed", true }}));
+        auto pickInput = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", loopbackDeviceId }}));
+        auto rec = cmd (ops, "loop_record");
+        const bool rolling = eng.edit().getTransport().isRecording();
+        const bool onTakes = waveRecordingOn (takesId);
+        const bool onLead  = waveRecordingOn (vocalId);
+
+        check (ok (armByHand) && (bool) armByHand["data"].getProperty ("applied", false), "owner: arm_track on the Lead applied");
+        check (ok (pickInput) && (bool) pickInput["data"].getProperty ("applied", false), "owner: set_track_input on the Lead applied");
+        // REC-IN-PAIR live: the Lead is the armed lane, so the input lands on it, and the
+        // choice is written on Takes as well (which is why the claim below finds it).
+        check (pickInput["data"].getProperty ("appliedTo", var()).toString() == vocalId
+                   && pickInput["data"].getProperty ("mirroredTo", var()).toString() == takesId,
+               "owner: the In choice applied to the armed Lead and was mirrored to Takes (appliedTo "
+                   + pickInput["data"].getProperty ("appliedTo", var()).toString() + ")");
+        check (ok (rec) && (bool) rec["data"].getProperty ("applied", false),
+               "owner: loop_record rolls (reason: '" + rec["data"].getProperty ("reason", var()).toString() + "')");
+        check (rolling && onTakes, "owner: the transport is recording and the TAKES input is the one recording");
+        check (! onLead, "owner: nothing is recording onto the Lead");
+        check (rec["data"].getProperty ("recordTarget", var()).getProperty ("trackId", var()).toString() == takesId
+                   && rec["data"].getProperty ("recordTarget", var()).getProperty ("deviceID", var()).toString() == loopbackDeviceId,
+               "owner: the result names Takes on the chosen input as the record target");
+        {
+            const auto disarmed = rec["data"].getProperty ("disarmed", var());   // bound, never a temporary
+            check (disarmed.size() == 1 && disarmed[0].toString() == vocalId,
+                   "owner: the result says the Lead was disarmed (" + JSON::toString (disarmed, true) + ")");
+        }
+        check (armedAudioTracks() == StringArray (takesId),
+               "owner: Takes is the sole armed track (armed: " + armedAudioTracks().joinIntoString (",") + ")");
+        const auto passA = rec["data"].getProperty ("currentId", var()).toString();
+        check (passA.isNotEmpty(), "owner: a pass is in flight");
+        pump (1500);
+
+        // REC-IN-PAIR, the half that needs a take rolling: the In menu is refused outright,
+        // and the refusal wrote nothing (the stored choice used to change before the engine
+        // discovered it could not move a recording input).
+        {
+            auto storedInput = [&] (const String& trackId) -> String
+            {
+                const auto tracks = ops.snapshot().getProperty ("tracks", var());   // bound, never a temporary
+                if (auto* arr = tracks.getArray())
+                    for (auto& t : *arr)
+                        if (t.getProperty ("id", var()).toString() == trackId)
+                            return t.getProperty ("input", var()).getProperty ("deviceID", var()).toString();
+                return {};
+            };
+            check (storedInput (vocalId) == loopbackDeviceId && storedInput (takesId) == loopbackDeviceId,
+                   "in-pair: both lanes carry the chosen input while the take rolls");
+            for (const char* attempt : { "wavein_not_this_one", "" })
+            {
+                auto refused = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", attempt }}));
+                check (! ok (refused)
+                           && refused.getProperty ("error", var()).toString().contains ("Stop recording before changing the input"),
+                       "in-pair: set_track_input is refused while recording (" + String (attempt[0] == 0 ? "clear" : "change")
+                           + ": '" + refused.getProperty ("error", var()).toString() + "')");
+            }
+            check (storedInput (vocalId) == loopbackDeviceId && storedInput (takesId) == loopbackDeviceId,
+                   "in-pair: the refusal wrote nothing on either lane");
+            check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId),
+                   "in-pair: the take is still rolling on Takes after the refusal");
+        }
+
+        // KEEP: the take moves up to the Lead and recording carries straight on.
+        auto keep = cmd (ops, "loop_keep", args1 ("targetId", passA));
+        check (ok (keep) && (bool) keep["data"].getProperty ("applied", false),
+               "owner: Keep is accepted (error: '" + keep.getProperty ("error", var()).toString() + "')");
+        check ((bool) keep["data"].getProperty ("restarted", false),
+               "owner: Keep restarted recording (detail: '" + keep["data"].getProperty ("detail", var()).toString() + "')");
+        check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId) && ! waveRecordingOn (vocalId),
+               "owner: after Keep the Takes input is recording again, and only it");
+        check (keep["data"].getProperty ("recordTarget", var()).getProperty ("trackId", var()).toString() == takesId,
+               "owner: Keep's restart names Takes as the record target");
+        check (! keep["data"].hasProperty ("disarmed"), "owner: Keep's restart found Takes already claimed (nothing disarmed)");
+        {
+            const auto kept = partOf (passA);
+            check (kept.isObject() && (bool) kept.getProperty ("keeper", false)
+                       && kept.getProperty ("trackId", var()).toString() == vocalId,
+                   "owner: the kept take is on the Lead (the vocal moved)");
+            const auto keptClip = clipById (kept.getProperty ("clipId", var()).toString());
+            const double peak = peakOf (keptClip);
+            check (peak > 0.05, "owner: the kept take is a non-silent WAV on disk (peak " + String (peak, 3) + ")");
+            check (! (bool) keptClip.getProperty ("mute", false), "owner: the kept take is audible");
+        }
+        const auto passB = keep["data"].getProperty ("currentId", var()).toString();
+        check (passB.isNotEmpty() && passB != passA, "owner: Keep minted a new pass for the take now rolling");
+        pump (1500);
+
+        // AGAIN: the take stays on Takes, rejected and muted, and recording carries on.
+        auto again = cmd (ops, "loop_again", args1 ("targetId", passB));
+        check (ok (again) && (bool) again["data"].getProperty ("applied", false),
+               "owner: Again is accepted (error: '" + again.getProperty ("error", var()).toString() + "')");
+        check ((bool) again["data"].getProperty ("restarted", false),
+               "owner: Again restarted recording (detail: '" + again["data"].getProperty ("detail", var()).toString() + "')");
+        check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId) && ! waveRecordingOn (vocalId),
+               "owner: after Again the Takes input is recording again, and only it");
+        {
+            const auto redone = partOf (passB);
+            check (redone.isObject() && (bool) redone.getProperty ("rejected", false)
+                       && redone.getProperty ("trackId", var()).toString() == takesId,
+                   "owner: the redone take stays on Takes, rejected");
+            check ((bool) clipById (redone.getProperty ("clipId", var()).toString()).getProperty ("mute", false),
+                   "owner: the redone take is muted");
+        }
+        const auto passC = again["data"].getProperty ("currentId", var()).toString();
+        check (passC.isNotEmpty() && passC != passB, "owner: Again minted a new pass for the take now rolling");
+        pump (1200);
+
+        check (ok (cmd (ops, "loop_stop")), "owner: Stop pad ok");
+        pump (300);
+        {
+            const auto loop = boothLoop();
+            check (partsOf (loop).size() == partsBefore + 3,
+                   "owner: Record, Keep and Again left three Parts (" + String (partsBefore) + " before, "
+                       + String (partsOf (loop).size()) + " after)");
+            check (loop.getProperty ("phase", var()).toString() == "idle" && loop.getProperty ("currentId", var()).toString().isEmpty(),
+                   "owner: idle with nothing in flight after the stop");
+            check (partOf (passC).getProperty ("trackId", var()).toString() == takesId, "owner: the last take landed on Takes");
+        }
+
+        // One Undo per step: the last capture, then the Again.
+        check (ok (cmd (ops, "undo")), "owner: undo (the last capture)");
+        check (! partOf (passC).isObject() && partOf (passB).isObject(), "owner: one Undo removes the last take and nothing else");
+        check (ok (cmd (ops, "undo")), "owner: undo (the Again)");
+        check (partOf (passB).isObject() && ! (bool) partOf (passB).getProperty ("rejected", true),
+               "owner: the next Undo un-rejects the redone take");
+        check ((bool) partOf (passA).getProperty ("keeper", false), "owner: the keep is still in place after those two");
+    }
+
+    // -- Keep / Again inside the COUNT-IN. There is no take yet, so stopping here ended the
+    //    pass the producer was about to sing and answered "Nothing was captured". They are
+    //    refused now, and the transport is left exactly as it was (the phone already gates
+    //    this moment as `busy`). --
+    section ("REC-KEEP-OWNER live: Keep / Again during the count-in are refused");
+    {
+        const auto refusal = String (CharPointer_UTF8 ("Still counting in \xe2\x80\x94 wait for the downbeat"));
+        check (ok (cmd (ops, "loop_home")), "count-in: the listening start is bar 1");
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 1))), "count-in: one bar");
+        const int partsBefore = partsOf (boothLoop()).size();
+        pump (200);
+        waveFrames.clear();
+        auto rec = cmd (ops, "loop_record");
+        check (ok (rec) && (bool) rec["data"].getProperty ("applied", false), "count-in: Put Me In applied");
+        const auto passId = rec["data"].getProperty ("currentId", var()).toString();
+        pump (600);   // a bar is 2 s: well inside the pre-roll
+        check (boothLoop().getProperty ("phase", var()).toString() == "count_in",
+               "count-in: the Booth shows phase count_in (got " + boothLoop().getProperty ("phase", var()).toString() + ")");
+        // The rail announces the take during the count-in, with no audio yet: that frame's
+        // punchInSec, ahead of the playhead, is how the UI knows to say COUNT IN.
+        {
+            int countInBins = 0; bool announced = false; double punchIn = -1.0;
+            for (auto& f : waveFrames)
+                if (f.trackId == takesId) { announced = true; countInBins += f.bins; punchIn = f.punchInSec; }
+            const double pos = eng.edit().getTransport().getPosition().inSeconds();
+            check (announced, "count-in: rec_wave announced the take before the downbeat");
+            check (countInBins == 0, "count-in: no bins during the count-in, the file starts at the punch-in (" + String (countInBins) + ")");
+            check (announced && std::abs (punchIn) < 0.1 && pos < punchIn,
+                   "count-in: the frame's punchInSec is bar 1 and the playhead is still before it (punchInSec "
+                       + String (punchIn, 3) + ", position " + String (pos, 3) + ")");
+        }
+
+        for (const char* name : { "loop_keep", "loop_again" })
+        {
+            auto refused = cmd (ops, name, args1 ("targetId", passId));
+            check (! ok (refused) && refused.getProperty ("error", var()).toString() == refusal,
+                   String (name) + " during the count-in is refused (got '" + refused.getProperty ("error", var()).toString() + "')");
+            check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId),
+                   String (name) + " during the count-in left the transport recording");
+            check (boothLoop().getProperty ("currentId", var()).toString() == passId,
+                   String (name) + " during the count-in left the SAME pass in flight");
+            check (partsOf (boothLoop()).size() == partsBefore, String (name) + " during the count-in landed nothing");
+        }
+
+        pump (1650 + 1500);   // through the downbeat, then a bar of take
+        check (boothLoop().getProperty ("phase", var()).toString() == "recording",
+               "count-in: past the downbeat the phase is recording (got " + boothLoop().getProperty ("phase", var()).toString() + ")");
+        auto keep = cmd (ops, "loop_keep", args1 ("targetId", passId));
+        check (ok (keep) && (bool) keep["data"].getProperty ("restarted", false),
+               "count-in: past the downbeat the same Keep works and recording restarts (error: '"
+                   + keep.getProperty ("error", var()).toString() + "')");
+        pump (600);
+        check (ok (cmd (ops, "loop_stop")), "count-in: Stop pad ok");
+        pump (300);
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 0))), "count-in: off again for the cases below");
+    }
+
+    // -- REC-WAVE, live. The owner: "we should be able to see/preview the waveform of our
+    //    audio as we're recording, right now I see nothing at all to let me know I'm
+    //    recording". The "rec_wave" rail (MoshOps.RecWave.cpp) reads Tracktion's own
+    //    recording thumbnail from the 30 Hz timer. Proven here on a real input: real bins
+    //    arrive while the take rolls, each exactly once; Keep (finalize and restart in one
+    //    command, so no `ended`) shows up as a NEW key; the frame's file is the landed
+    //    clip's sourceFile, which is how the UI hands the picture over; one `ended` on stop;
+    //    and nothing at all while stopped. --
+    section ("REC-WAVE live: the take is drawn while it records");
+    {
+        auto framesFor = [&] (const String& key)
+        {
+            std::vector<WaveFrame> out;
+            for (auto& f : waveFrames) if (f.key == key) out.push_back (f);
+            return out;
+        };
+        check (waveEvents > 0, "rec-wave: the passes above already put frames on the rail (" + String (waveEvents) + " events)");
+        check (ok (cmd (ops, "loop_home")), "rec-wave: the listening start is bar 1 (the guide is under the take)");
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 0))), "rec-wave: count-in off");
+        pump (300);
+        waveFrames.clear(); waveEvents = 0; waveEnded = 0;
+        pump (500);
+        check (waveEvents == 0, "rec-wave: silent while nothing records (" + String (waveEvents) + " events in 500 ms)");
+
+        auto rec = cmd (ops, "loop_record");
+        check (ok (rec) && (bool) rec["data"].getProperty ("applied", false), "rec-wave: Put Me In applied");
+        const auto passA = rec["data"].getProperty ("currentId", var()).toString();
+        pump (1600);   // the guide's first tone is at 0.5-1.0 s
+        check (! waveFrames.empty(), "rec-wave: frames arrived while the take rolls");
+        const auto keyA = waveFrames.empty() ? String() : waveFrames.front().key;
+        const auto fileA = waveFrames.empty() ? String() : waveFrames.front().file;
+        bool oneLane = true, oneKey = true, contiguous = true;
+        int binsA = 0; double peakA = 0.0;
+        for (auto& f : waveFrames)
+        {
+            oneLane = oneLane && f.trackId == takesId;
+            oneKey = oneKey && f.key == keyA && f.file == fileA;
+            contiguous = contiguous && f.from == binsA;
+            binsA += f.bins;
+            peakA = jmax (peakA, f.peak);
+        }
+        check (keyA.isNotEmpty() && File::isAbsolutePath (fileA), "rec-wave: a frame names its take (key) and its recording file (" + fileA + ")");
+        check (oneLane, "rec-wave: only the Takes lane is on the rail");
+        check (oneKey, "rec-wave: one take is one key and one file");
+        check (contiguous, "rec-wave: every bin is sent once, in order (each frame starts where the last ended)");
+        check (binsA >= 20 && binsA <= 45, "rec-wave: about 1.6 s of 40 ms bins arrived (" + String (binsA) + ")");
+        check (peakA > 0.05, "rec-wave: the bins are the real input, not zeros (peak " + String (peakA, 3) + ")");
+        if (! waveFrames.empty())
+        {
+            check (std::abs (waveFrames.front().startSec) < 0.1 && std::abs (waveFrames.front().punchInSec) < 0.1,
+                   "rec-wave: bin 0 is the punch-in at bar 1 (startSec " + String (waveFrames.front().startSec, 3)
+                       + ", punchInSec " + String (waveFrames.front().punchInSec, 3) + ")");
+            check (File (fileA).existsAsFile(), "rec-wave: the named file is the one being written");
+        }
+        check (waveEnded == 0, "rec-wave: no `ended` while the take rolls");
+
+        // Keep: finalize and restart inside one command. The timer never sees a stop.
+        auto keep = cmd (ops, "loop_keep", args1 ("targetId", passA));
+        check (ok (keep) && (bool) keep["data"].getProperty ("restarted", false), "rec-wave: Keep restarted recording");
+        pump (1000);
+        String keyB, fileB;
+        for (auto& f : waveFrames)
+            if (f.key != keyA) { keyB = f.key; fileB = f.file; break; }
+        check (keyB.isNotEmpty(), "rec-wave: the take after Keep has a NEW key (how the UI knows the first one ended)");
+        check (fileB.isNotEmpty() && fileB != fileA, "rec-wave: and a new file");
+        const auto framesB = framesFor (keyB);
+        check (! framesB.empty() && framesB.front().from == 0, "rec-wave: the new take starts again at bin 0");
+        check (waveEnded == 0, "rec-wave: Keep sent no `ended` (the hand-off is by key change)");
+        bool keptHasFileA = false;
+        for (auto& p : partsOf (boothLoop()))
+            if (p.getProperty ("id", var()).toString() == passA)
+            {
+                const auto clip = clipById (p.getProperty ("clipId", var()).toString());
+                keptHasFileA = p.getProperty ("trackId", var()).toString() == vocalId
+                               && clip.getProperty ("sourceFile", var()).toString() == fileA;   // the same STRING: the UI matches by it
+            }
+        check (keptHasFileA, "rec-wave: the kept clip, now on the Lead, has the first take's file as its sourceFile");
+
+        const auto passB = boothLoop().getProperty ("currentId", var()).toString();
+        check (ok (cmd (ops, "loop_stop")), "rec-wave: Stop pad ok");
+        pump (400);
+        check (waveEnded == 1, "rec-wave: exactly one `ended` after the stop (got " + String (waveEnded) + ")");
+        bool landedHasFileB = false;
+        for (auto& p : partsOf (boothLoop()))
+            if (p.getProperty ("id", var()).toString() == passB)
+                landedHasFileB = clipById (p.getProperty ("clipId", var()).toString()).getProperty ("sourceFile", var()).toString() == fileB;
+        check (passB.isNotEmpty() && landedHasFileB, "rec-wave: the take that landed on stop has the second take's file as its sourceFile");
+        const int eventsAtStop = waveEvents;
+        pump (500);
+        check (waveEvents == eventsAtStop, "rec-wave: silent again after `ended`");
+    }
+
     // -- The Stop pad is the panic button: it ends ANY recording, not only a pass the loop
     //    started. The Booth shows phase "recording" and its Stop pad for a take the TopBar
     //    started, and the phone's Stop is always live once the loop is engaged. Before
@@ -22357,6 +22855,55 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         // mid-recording can hang in Tracktion's modal "Recording" alert.
         if (eng.edit().getTransport().isRecording())
             cmd (ops, "set_transport", args1 ("action", "stop"));
+    }
+
+    // -- AUD-ROUTE live: the output route with a real device open ----------------------
+    // The watcher (CoreAudio listeners, MoshOps.AudioRoute.cpp) exists in a session with
+    // audio, the snapshot carries the route of the open output, and a device picked by hand
+    // becomes the intended output without anything being "put back". Last, because the
+    // pick re-opens the device. Nothing here touches a system setting: the device picked is
+    // the one already open. A real unplug stays an owner row (VERIFICATION START-speakers).
+    {
+        section ("AUD-ROUTE live: the watcher is up, the route is read, a pick becomes the intention");
+        pump (200);   // at least one timer tick
+        check (ops.outputRouteWatcherActiveForTest(), "route: the CoreAudio watcher was built for a session with audio");
+
+        const auto outputName = deviceManager.getAudioDeviceSetup().outputDeviceName;
+        auto audioNow = [&] { return ops.snapshot().getProperty ("audio", var()); };
+        const auto before = audioNow();   // bound, never a temporary
+        const auto route = before.getProperty ("outputRoute", var()).toString();
+        std::cerr << "  ..   output=\"" << outputName << "\" outputRoute=" << route << "\n";
+        check (route == "speakers" || route == "headphones" || route == "unknown",
+               "route: snapshot.audio.outputRoute is one of the three (got \"" + route + "\")");
+        if (outputName.containsIgnoreCase ("BlackHole"))
+            check (route == "unknown", "route: a virtual loopback device is \"unknown\", whatever it is called");
+
+        const auto intent = eng.sessionDir().getChildFile ("audio-output-intent.json");
+        auto restoreLines = [&]
+        {
+            int n = 0;
+            for (const auto& line : StringArray::fromLines (eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString()))
+                if (line.contains ("restoredIntended")) ++n;
+            return n;
+        };
+        check (! intent.existsAsFile() && ! before.hasProperty ("intendedOutputDevice"),
+               "route: no intended output before anything is picked by hand");
+        check (restoreLines() == 0, "route: nothing was put back during the smoke (the device was named in the environment)");
+
+        const int eventsBefore = routeEvents;
+        const auto picked = cmd (ops, "set_audio_device", args1 ("outputDevice", outputName));
+        check ((bool) picked.getProperty ("ok", false), "route: set_audio_device to the open output succeeds");
+        pump (300);
+        const auto after = audioNow();
+        check (after.getProperty ("outputDevice", var()).toString() == outputName, "route: the same output is open afterwards");
+        check (after.getProperty ("intendedOutputDevice", var()).toString() == outputName,
+               "route: the pick is the intended output in the snapshot");
+        check (JSON::parse (intent).getProperty ("outputDevice", var()).toString() == outputName,
+               "route: and in audio-output-intent.json");
+        check (after.getProperty ("outputRoute", var()).toString() == route, "route: the route did not move");
+        check (routeEvents == eventsBefore, "route: no audio_route event when neither the route nor the name moved");
+        check (restoreLines() == 0, "route: the intended output is the open one, so nothing is put back");
+        check (eng.audioReady(), "route: audio is still up");
     }
 
     // One machine-readable line for scripts/v3-acceptance/run.py.

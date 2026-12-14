@@ -1,7 +1,7 @@
 import { useEffect, useState, type DragEvent } from "react";
 import { useStore } from "../store";
 import { ReImagineSection } from "./ReImagineSection";
-import { midiInputOptions, trackOutputOptions, currentTrackOutput, trackOutputPatch, waveInputOptions, currentTrackInput } from "../settings/routing";
+import { midiInputOptions, trackOutputOptions, currentTrackOutput, trackOutputPatch, waveInputOptions, currentTrackInput, recordsToTrack, trackInputHint, trackInputNote, type TrackInputNote } from "../settings/routing";
 import type { Plugin, Snapshot, Track } from "../types";
 import { PresetPicker } from "../ui/PresetPicker";
 import { Range } from "./Range";
@@ -273,6 +273,10 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
   const midiInputs = useStore((s) => s.midiInputs);
   const trackOutputs = useStore((s) => s.trackOutputs);
   const buses = snapshot.buses ?? [];
+  const recording = useStore((s) => s.transport.recording);
+  // What the engine said about the last In choice made here, kept only while it still
+  // describes the track's current choice (trackInputHint checks both ids).
+  const [inputNote, setInputNote] = useState<TrackInputNote | null>(null);
 
   if (masterSelected) return <MasterInspector snapshot={snapshot} />;
 
@@ -287,6 +291,15 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
   const outs = trackOutputOptions(trackOutputs, track.id);
   const outVal = currentTrackOutput(track);
   const ins = track.isInstrument ? midiInputOptions(midiInputs) : waveInputOptions(waveInputs);
+  const inputHint = trackInputHint(track, track.isInstrument ? midiInputs : waveInputs, inputNote);
+  // A paired Lead never records itself: the loop's passes, and Record with nothing armed,
+  // go to its Takes lane, which shares this input.
+  const recordsTo = track.isInstrument ? null : recordsToTrack(track, snapshot);
+  const chooseInput = async (deviceID: string) => {
+    const trackId = track.id;
+    const result = await exec("set_track_input", { trackId, deviceID });
+    setInputNote(trackInputNote(trackId, deviceID, result));
+  };
 
   return (
     <aside className="insp" data-testid="v3-inspector" data-track-id={track.id}>
@@ -312,11 +325,19 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
               <label className="fader">
                 <span className="nm">In</span>
                 <select aria-label="Input" value={currentTrackInput(track)}
+                  disabled={recording}
+                  title={recording ? "Stop recording before changing the input" : undefined}
                   onFocus={() => { void loadRouting(); void loadMidiInputs(); }}
-                  onChange={(e) => void exec("set_track_input", { trackId: track.id, deviceID: e.target.value })}>
+                  onChange={(e) => void chooseInput(e.target.value)}>
                   {ins.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
                 </select>
               </label>
+            )}
+            {ins.length > 0 && recordsTo && (
+              <div className="set-hint" data-testid="v3-input-records-to">Records to {recordsTo.name}</div>
+            )}
+            {ins.length > 0 && inputHint && (
+              <div className="set-hint" data-testid="v3-input-hint" role="status">{inputHint}</div>
             )}
           </div>
         </details>

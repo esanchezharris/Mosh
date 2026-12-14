@@ -129,4 +129,24 @@ describe("bridge.mock set_input_monitor — result shape matches native (MoshOps
     expect(res.data?.deferred).toBeUndefined();
     expect((await snap()).tracks.find((t) => t.id === track.id)?.monitor).toBe("on");
   });
+
+  it("monitoring belongs to the input device: tracks on the same chosen input move together, others do not", async () => {
+    __resetMockForTests();
+    const made: string[] = [];
+    for (const name of ["A", "B", "C"]) {
+      const r = await mockExecute<CommandResult<{ trackId: string }>>({ command: "create_track", args: { name, type: "audio" } });
+      made.push(r.data!.trackId);
+    }
+    const [a, b, c] = made.map((id) => ({ id }));
+    for (const [t, deviceID] of [[a, "in-1-2"], [b, "in-1-2"], [c, "in-3-4"]] as const) {
+      const set = await mockExecute<CommandResult>({ command: "set_track_input", args: { trackId: t.id, deviceID } });
+      expect(set.ok).toBe(true);
+    }
+    await mockExecute<CommandResult>({ command: "set_input_monitor", args: { trackId: a.id, mode: "off" } });
+    const after = await snap();
+    const monitorOf = (id: string) => after.tracks.find((t) => t.id === id)?.monitor;
+    expect(monitorOf(a.id)).toBe("off");
+    expect(monitorOf(b.id)).toBe("off");
+    expect(monitorOf(c.id)).not.toBe("off");
+  });
 });

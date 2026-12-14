@@ -2,6 +2,8 @@
 
 #include <juce_core/juce_core.h>
 
+#include <optional>
+
 namespace mosh::recording
 {
 
@@ -80,6 +82,23 @@ inline bool shouldFinalizeBeforeLoopToggle (bool isRecording, bool currentLoopin
 inline bool shouldDeferMonitorChange (bool isRecording, bool currentModeDiffersFromRequested)
 {
     return isRecording && currentModeDiffersFromRequested;
+}
+
+/** The monitor mode the snapshot reports for a track. Monitoring belongs to the input
+    DEVICE, so a track only has one through an input: its own instance first; with none, the
+    mode queued for it (asked for before an input fed it); with nothing queued, the mode of
+    the microphone on its vocal-loop partner lane (the pair is one microphone on one lane at
+    a time -- without this the lane the microphone is NOT on reads the default "automatic"
+    while Hear is off on the other, and the speaker guard and the Booth's switch act on a
+    microphone state that does not exist). Only then the default. */
+template <typename Mode>
+Mode reportedMonitorMode (const std::optional<Mode>& ownInstance, const std::optional<Mode>& queued,
+                          const std::optional<Mode>& pairPartner, Mode whenNothingFeedsIt)
+{
+    if (ownInstance.has_value()) return *ownInstance;
+    if (queued.has_value())      return *queued;
+    if (pairPartner.has_value()) return *pairPartner;
+    return whenNothingFeedsIt;
 }
 
 /** loop_stop is the Booth's and the phone's panic button: it ends WHATEVER is recording. A

@@ -122,6 +122,11 @@ juce::var MoshOps::cmdSetTransport (const juce::var& args)
         // and the engine reads mergeRecordings/quantisation at landing time.
         applyRecordOptionsToDevices();
         eng.ensurePlaybackContext();
+        // A monitor mode asked for while no input fed the track (the speaker guard's "off")
+        // goes on NOW, before anything rolls: the context just built may have brought back
+        // an input that is still armed from the saved Edit, and a mode change during the
+        // take would be deferred to its end.
+        flushQueuedMonitorModes();
         // REC-NO-INPUT — refuse a record that can capture NOTHING. TE records only
         // from record-ACTIVE input instances (enabled AND targeted); with none —
         // no input devices at all (e.g. output switched to a mic-less loopback),

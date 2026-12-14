@@ -19,6 +19,8 @@ import { useV3 } from "./shellState";
 import { StartChecklist } from "./StartChecklist";
 import { RecordingSetup, __resetLaunchForTests } from "./RecordingSetup";
 import { PROGRESS_KEY, __resetStartMemoryForTests, useStartMemory } from "./startMemory";
+import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests } from "./speakerGuard";
+import { toggleHearTrack } from "./Arrangement";
 
 // The first-run checklist against an in-test FAKE ENGINE: a plain object whose exec mutates it and
 // answers in the native shapes, and whose refresh writes a fresh snapshot into useStore.
@@ -351,6 +353,7 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     window.localStorage.removeItem(PROGRESS_KEY);
     __resetStartMemoryForTests();
     __resetLaunchForTests();
+    __resetSpeakerGuardForTests();
     useSettings.getState().reset();
     useV3.setState({ posture: "studio" });
     host = document.createElement("div");
@@ -546,6 +549,89 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     expect(song().lead.monitor).toBe("automatic");
     await settle();
     expect(song().lead.monitor).toBe("automatic");   // not turned back off
+  });
+
+  // ── the speaker guard (speakerGuard.ts), through the checklist and the HEAR switch ─────
+  const takes = () => engine.byName("Lead vocal · Takes")!;
+  const plug = async (opts: EngineOpts, output: string) => {
+    opts.output = output;
+    await act(async () => { await engine.refresh(); });
+    await settle();
+  };
+
+  it("headphones plugged in after a song opened on speakers turn Hear myself back on, and the checklist says so", async () => {
+    const opts: EngineOpts = { output: "MacBook Pro Speakers" };
+    await boot(opts);
+    expect(takes().monitor).toBe("off");
+    const from = engine.calls.length;
+    await plug(opts, "External Headphones");
+    expect(argsOf("set_input_monitor", from)).toEqual([{ trackId: takes().id, mode: "automatic" }]);
+    expect(takes().monitor).toBe("automatic");
+    expect(must("v3-check-note").textContent).toBe(HEADPHONES_BACK_NOTE);
+  });
+
+  it("headphones pulled out mid-song turn Hear myself off, with a note that starts 'Hear myself is off'", async () => {
+    const opts: EngineOpts = {};
+    await boot(opts);
+    expect(takes().monitor).toBe("automatic");
+    const from = engine.calls.length;
+    await plug(opts, "MacBook Pro Speakers");
+    expect(argsOf("set_input_monitor", from)).toEqual([{ trackId: takes().id, mode: "off" }]);
+    expect(must("v3-check-note").textContent).toMatch(/^Hear myself is off: sound is playing through MacBook Pro Speakers/);
+    // …and back in: on again, once.
+    await plug(opts, "External Headphones");
+    expect(argsOf("set_input_monitor", from)).toEqual([
+      { trackId: takes().id, mode: "off" }, { trackId: takes().id, mode: "automatic" },
+    ]);
+  });
+
+  it("a Hear myself the rapper turned off by hand is not turned back on by the headphones", async () => {
+    const opts: EngineOpts = { output: "MacBook Pro Speakers" };
+    await boot(opts);
+    await click("v3-check-item-voice");
+    await click("v3-check-monitor");                 // on, over speakers: their call
+    expect(takes().monitor).toBe("automatic");
+    await click("v3-check-monitor");                 // and off again
+    expect(takes().monitor).toBe("off");
+    const from = engine.calls.length;
+    await plug(opts, "External Headphones");
+    expect(argsOf("set_input_monitor", from)).toEqual([]);
+    expect(takes().monitor).toBe("off");
+  });
+
+  it("Hear myself turned on over HEADPHONES is no override: the next unplug still mutes (checklist button)", async () => {
+    const opts: EngineOpts = {};
+    await boot(opts);
+    await click("v3-check-item-voice");
+    await click("v3-check-monitor");                 // off
+    await click("v3-check-monitor");                 // on again, on headphones
+    expect(takes().monitor).toBe("automatic");
+    await plug(opts, "MacBook Pro Speakers");
+    expect(takes().monitor).toBe("off");
+  });
+
+  it("the track header's HEAR switch on headphones is no override either (it used to disable the guard for good)", async () => {
+    const opts: EngineOpts = {};
+    await boot(opts);
+    await act(async () => { await toggleHearTrack({ id: takes().id, monitor: "automatic" }); });
+    await settle();
+    await act(async () => { await toggleHearTrack({ id: takes().id, monitor: "off" }); });
+    await settle();
+    expect(takes().monitor).toBe("automatic");
+    await plug(opts, "MacBook Pro Speakers");
+    expect(takes().monitor).toBe("off");
+  });
+
+  it("the HEAR switch turned on over speakers stands the guard down, and the next unplug re-arms it", async () => {
+    const opts: EngineOpts = { output: "MacBook Pro Speakers" };
+    await boot(opts);
+    await act(async () => { await toggleHearTrack({ id: takes().id, monitor: "off" }); });
+    await settle();
+    expect(takes().monitor).toBe("automatic");       // left on: the singer chose it
+    await plug(opts, "External Headphones");
+    expect(takes().monitor).toBe("automatic");
+    await plug(opts, "MacBook Pro Speakers");
+    expect(takes().monitor).toBe("off");
   });
 
   // ── phone ───────────────────────────────────────────────────────────────────────────

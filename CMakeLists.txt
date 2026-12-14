@@ -285,6 +285,7 @@ if (MOSH_BUILD_APP)
         src/app/selftest/VocalPresetSelfTest.cpp
         src/app/selftest/TunedLeadPresetSelfTest.cpp
         src/app/selftest/StartFlowSelfTest.cpp
+        src/app/selftest/RecordingTargetSelfTest.cpp
         src/app/selftest/PluginPanelsSelfTest.cpp
         src/multiplayer/AudioRefValidation.cpp
         src/webview/WebBridge.cpp
@@ -307,6 +308,9 @@ if (MOSH_BUILD_APP)
         # aggregate instead of through JUCE's two-device FIFO (see CombinedAudioDevice.h).
         src/audio/CombinedAudioDevice.cpp
         src/audio/MacCoreAudioAggregateType.cpp
+        # Speakers or headphones (OutputRoute.h is the pure classifier); the CoreAudio
+        # listeners behind the audio_route event. A stub off macOS.
+        src/audio/MacOutputRouteWatcher.cpp
         # Opt-in, privacy-respecting crash reporting + telemetry (self-contained
         # module; see docs/telemetry/PRIVACY.md). Installed from ONE line at the
         # top of Main.cpp's initialise().
@@ -329,6 +333,8 @@ if (MOSH_BUILD_APP)
         src/moshops/MoshOps.Live.cpp
         src/moshops/MoshOps.Record.cpp
         src/moshops/MoshOps.Loop.cpp
+        src/moshops/MoshOps.RecWave.cpp
+        src/moshops/MoshOps.AudioRoute.cpp
         src/moshops/MoshOps.Clips.cpp
         src/moshops/MoshOps.Tracks.cpp
         src/moshops/MoshOps.TempoProject.cpp

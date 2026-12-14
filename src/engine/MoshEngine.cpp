@@ -669,8 +669,13 @@ juce::String MoshEngine::openAudioDeviceBounded()
                "Running WITHOUT audio \xe2\x80\x94 playback and recording are off. Press Retry."));
     }
 
+    // Per device, not per run: the user may pick another output by hand after this, and
+    // that one's unplug / replug must still be restored (audio/OutputRoute.h TimedOutOutputs).
+    const auto launchOutput = launchSetup != nullptr
+        ? launchSetup->getStringAttribute ("audioOutputDeviceName") : juce::String();
     if (probe.status == audiostartup::ProbeProcessStatus::timedOut)
     {
+        timedOutOutputs.timedOut (launchOutput);
         audioOpen = false;
         return audiostartup::timeoutMessage (label, timeoutMs);
     }
@@ -698,6 +703,8 @@ juce::String MoshEngine::openAudioDeviceBounded()
              + juce::String (juce::CharPointer_UTF8 (". Running WITHOUT audio \xe2\x80\x94 playback and recording are off. Press Retry."));
     }
 
+    timedOutOutputs.opened (launchOutput);   // it answers now (a Retry after an earlier stall)
+
     // The HAL answered within the bound, so the real open is safe to do inline, exactly
     // where Tracktion has always done it (message thread, all its device bookkeeping in
     // the order it expects). Residual risk is the millisecond gap between probe and
@@ -723,6 +730,53 @@ juce::String MoshEngine::openAudioDeviceBounded()
         return audioReadinessError();
     }
 
+    return {};
+}
+
+juce::String MoshEngine::probeOutputOpen (const juce::String& outputName)
+{
+    if (! audioWanted || outputName.isEmpty())
+        return "no audio output to probe";
+
+    auto& manager = enginePtr->getDeviceManager().deviceManager;
+    auto probeSetup = audiostartup::outputOnlySetup (
+        std::unique_ptr<juce::XmlElement> (manager.createStateXml()).get());
+    if (probeSetup == nullptr)
+        probeSetup = std::make_unique<juce::XmlElement> ("DEVICESETUP");
+    probeSetup->setAttribute ("audioOutputDeviceName", outputName);
+
+    const int timeoutMs = audiostartup::timeoutMsFromEnv (
+        juce::SystemStats::getEnvironmentVariable ("MOSH_AUDIO_OPEN_TIMEOUT_MS", {}));
+    const auto nonce = juce::Uuid().toString();
+    const auto arguments = audiostartup::probeChildArguments (
+        juce::File::getSpecialLocation (juce::File::currentExecutableFile),
+        nonce,
+        probeSetup.get(),
+        0,
+        te::DeviceManager::defaultNumChannelsToOpen,
+        juce::SystemStats::getEnvironmentVariable ("MOSH_AUDIO_OPEN_STALL_MS", {})
+            .trim().getIntValue());
+    if (arguments.isEmpty())
+        return "The audio output setup is invalid or too large";
+
+    const auto probe = audiostartup::runProbeProcess (arguments, timeoutMs);
+    if (probe.status == audiostartup::ProbeProcessStatus::failedToStart)
+        return "The audio output safety probe could not start";
+    if (probe.status == audiostartup::ProbeProcessStatus::timedOut)
+    {
+        timedOutOutputs.timedOut (outputName);
+        return "Audio output \"" + outputName + "\" did not open within "
+             + juce::String (timeoutMs / 1000.0, 1) + "s";
+    }
+    if (probe.status == audiostartup::ProbeProcessStatus::failedToTerminate)
+        return "The audio output safety probe could not be terminated";
+
+    const auto response = audiostartup::parseProbeResponse (probe.output, nonce);
+    const bool exitMatches = (probe.exitCode == 0) == response.error.isEmpty();
+    if (! response.valid || ! exitMatches)
+        return "The audio output safety probe exited without a valid result";
+    if (response.error.isNotEmpty())
+        return "Audio output \"" + outputName + "\" could not open: " + response.error;
     return {};
 }
 

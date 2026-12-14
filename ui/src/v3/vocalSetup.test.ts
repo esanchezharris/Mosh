@@ -106,6 +106,10 @@ describe("setInputMonitor", () => {
       async () => ({ ok, command: "set_input_monitor", data, error: ok ? undefined : "nope" }) as CommandResult;
     expect(await setInputMonitor(answer({ applied: true }), "T", "off")).toEqual({ ok: true, deferred: false, reason: null });
     expect(await setInputMonitor(answer({ applied: false, deferred: true }), "T", "off")).toEqual({ ok: true, deferred: true, reason: null });
+    // No input feeds the track yet: the engine keeps the mode and writes it before the input
+    // is armed. For the caller (the speaker guard above all) that is a mute that landed.
+    expect(await setInputMonitor(answer({ applied: false, queued: true, reason: "no input device" }), "T", "off"))
+      .toEqual({ ok: true, deferred: false, reason: null });
     expect(await setInputMonitor(answer({ applied: false, reason: "no input device" }), "T", "off"))
       .toEqual({ ok: false, deferred: false, reason: "no input device" });
     expect(await setInputMonitor(answer(undefined, false), "T", "off")).toEqual({ ok: false, deferred: false, reason: "nope" });

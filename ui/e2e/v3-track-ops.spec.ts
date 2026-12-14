@@ -156,4 +156,21 @@ test.describe("audio routing in Settings (set_audio_device / set_track_input)", 
     await expect(keysInput).toHaveValue("in-3-4");
     expect((await byName(page, "Keys")).input?.deviceID).toBe("in-3-4");
   });
+
+  // PR2 decision 6: the same sentence the Inspector's In menu shows.
+  test("a choice that could only be saved says so under the picker, and a live one does not", async ({ page }) => {
+    const keysInput = page.getByLabel("Input for Keys", { exact: true });
+    const hints = page.getByTestId("settings-input-hint");
+    await keysInput.selectOption("Input 3-4");
+    await expect(keysInput).toHaveValue("in-3-4");
+    await expect(hints).toHaveCount(0);
+
+    await keysInput.selectOption("Input 5 (disabled)");
+    await expectDispatched(page, "set_track_input", { deviceID: "in-5" });
+    await expect(hints).toHaveCount(1);                                     // Keys only, not every track
+    await expect(hints).toHaveText("Saved, not active yet: that input is switched off");
+
+    await keysInput.selectOption("None");
+    await expect(hints).toHaveCount(0);
+  });
 });
