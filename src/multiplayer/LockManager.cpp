@@ -90,6 +90,9 @@ LockManager::Scope LockManager::classify (const juce::String& command)
         // Master-bus plugins — popping a native editor window is viewer-local (no state
         // to sync), same posture as open_plugin_editor above.
         "open_master_plugin_editor",
+        // Out-of-process hosting: a restart replaces this machine's helper process (no
+        // song state changes) and the hosting mode is a machine preference.
+        "restart_plugin", "restart_master_plugin", "set_plugin_hosting",
         "mp_serialize_track", "apply_remote_track", "mp_sync_locks",
         "mp_create_session", "mp_join_session", "mp_leave_session",
         "mp_claim_track", "mp_commit_track", "mp_broadcast_selection",

@@ -19,6 +19,8 @@ export interface ChainCommands {
   /** A normalised 0-1 value; one `gesture` id per drag makes the drag one undo step. */
   setParam: (index: number, paramIndex: number, value: number, gesture?: string) => ChainCall;
   openEditor: (index: number) => ChainCall;
+  /** A plug-in in its own process (snapshot `sandbox`): start a new helper. */
+  restart: (index: number) => ChainCall;
 }
 
 export function chainCommands(chain: V3PluginChain): ChainCommands {
@@ -31,6 +33,7 @@ export function chainCommands(chain: V3PluginChain): ChainCommands {
       bypass: (index, bypassed) => ["bypass_master_plugin", { index, bypassed }],
       setParam: (index, paramIndex, value, gesture) => ["set_master_plugin_param", { index, paramIndex, value, ...g(gesture) }],
       openEditor: (index) => ["open_master_plugin_editor", { index }],
+      restart: (index) => ["restart_master_plugin", { index }],
     };
   }
   const trackId = chain.trackId;
@@ -41,5 +44,6 @@ export function chainCommands(chain: V3PluginChain): ChainCommands {
     bypass: (index, bypassed) => ["bypass_plugin", { trackId, index, bypassed }],
     setParam: (index, paramIndex, value, gesture) => ["set_plugin_param", { trackId, index, paramIndex, value, ...g(gesture) }],
     openEditor: (index) => ["open_plugin_editor", { trackId, index }],
+    restart: (index) => ["restart_plugin", { trackId, index }],
   };
 }
