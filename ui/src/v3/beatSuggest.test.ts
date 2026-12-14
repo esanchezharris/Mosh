@@ -2,8 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { __resetMockForTests, mockExecute, mockSnapshot } from "../bridge.mock";
 import type { CommandResult, Snapshot, Track } from "../types";
 import {
-  BEAT_BATCH_NAME, KEY_PREFILL_MARGIN, KEY_SURE, KEY_SURE_MARGIN, MIN_BEAT_SECONDS, MIN_BEAT_SECONDS_ON_BEAT_TRACK,
-  beatFloorSeconds, keyTooUnsureToFill, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
+  BEAT_BATCH_NAME, KEY_SURE, KEY_SURE_MARGIN, MIN_BEAT_SECONDS, MIN_BEAT_SECONDS_ON_BEAT_TRACK,
+  beatFloorSeconds, acceptLabel, acceptSuggestion, analyseBeat, formatKey, isFirstBeat,
   keyFromName, keyLabelOf, keyOfChoice, proposeBeat, proposeKey, relativeKey, sessionVoiceKey, suggestionLine,
   tunedTrackHolding, tunerLanes,
   type AcceptIO, type BeatKey, type BeatProposal, type DetectedKey,
@@ -207,22 +207,10 @@ describe("the words", () => {
   });
 });
 
-describe("a key too unsure to fill the form with", () => {
-  it("a heard key carries its margin; under KEY_PREFILL_MARGIN it is too unsure, at the line it is not", () => {
-    const weak = proposeKey(heard("D", "major", 0.4, KEY_PREFILL_MARGIN - 0.001), "beat.wav")!;
-    expect(weak).toMatchObject({ source: "detected", sure: false, margin: KEY_PREFILL_MARGIN - 0.001 });
-    expect(keyTooUnsureToFill(weak)).toBe(true);
-    expect(keyTooUnsureToFill(proposeKey(heard("D", "major", 0.4, KEY_PREFILL_MARGIN), "beat.wav")!)).toBe(false);
-    // unsure (under KEY_SURE_MARGIN) but not that unsure: still filled in
-    expect(keyTooUnsureToFill(proposeKey(heard("D", "major", 0.9, 0.03), "beat.wav")!)).toBe(false);
-  });
-
-  it("a key the file name confirmed is never too unsure, however weak the hearing was", () => {
-    const named = proposeKey(heard("F", "minor", 0.2, 0), "drill Fmin.wav")!;
-    expect(named.source).toBe("name");
-    expect(keyTooUnsureToFill(named)).toBe(false);
-    // a proposal remembered from before the margin was kept (no margin on it)
-    expect(keyTooUnsureToFill({ tonic: "F", mode: "minor", source: "detected", sure: false })).toBe(false);
+describe("a weak key", () => {
+  it("a heard key carries its margin and asks (sure:false) when the margin is small", () => {
+    const weak = proposeKey(heard("D", "major", 0.4, 0.001), "beat.wav")!;
+    expect(weak).toMatchObject({ tonic: "D", mode: "major", source: "detected", sure: false, margin: 0.001 });
   });
 });
 

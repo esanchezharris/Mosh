@@ -227,6 +227,10 @@ const MOCK_FRESH = MOCK_SEED === "fresh";
 //   error there, it is ok with bpm 0 (bpm-fail); bpm-half is half the tempo, bpmConfidence 0.2.
 //   key-fail
 //       detect_clip_analysis hears no key (unpitched drums): ok, with key null.
+//   key-unsure
+//       detect_clip_analysis hears the key, but barely: confidence 0.4 and margin 0.01 over
+//       the runner-up (a near coin toss). The pop-up asks rather than tells, and still fills
+//       the menus with it (the owner's 2026-12-14 case).
 //   analysis-slow
 //       detect_clip_analysis answers 1.5 s late. Native listens on a worker (about 0.2 s for
 //       a four-minute file) while the app stays usable; a refusal still answers at once,
@@ -4206,7 +4210,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         : mockFault("bpm-half") ? { bpm: heard / 2, bpmConfidence: 0.2 }
           : { bpm: heard, bpmConfidence: 0.8 };
       const inKey = mockClipKey.get(f.clip.id) ?? mockKeyFromName(f.clip.name) ?? MOCK_BEAT_KEY;
-      const key = mockFault("key-fail") ? null : { tonic: inKey.tonic, mode: inKey.mode, confidence: 0.78, margin: 0.12 };
+      const key = mockFault("key-fail") ? null
+        : mockFault("key-unsure") ? { tonic: inKey.tonic, mode: inKey.mode, confidence: 0.4, margin: 0.01 }
+          : { tonic: inKey.tonic, mode: inKey.mode, confidence: 0.78, margin: 0.12 };
       return ok(command, { clipId: f.clip.id, ...tempo, key });
     }
 

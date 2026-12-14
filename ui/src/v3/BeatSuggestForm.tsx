@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { clampBpm, doubleBpm, formatBpm, halveBpm, MAX_BPM, MIN_BPM } from "./beatImport";
 import {
-  acceptLabel, keyLabelOf, keyOfChoice, keyTooUnsureToFill, sessionVoiceKey, suggestionLine,
+  acceptLabel, keyLabelOf, keyOfChoice, sessionVoiceKey, suggestionLine,
   type BeatKey, type BeatProposal,
 } from "./beatSuggest";
 import { AUTOTUNE_KEYS } from "./startFlow";
@@ -30,36 +30,44 @@ export interface BeatFormValue {
 
 export interface BeatFormIds {
   root: string; line: string; bpm: string; half: string; double: string;
-  key: string; scale: string; accept: string; keep: string;
+  key: string; scale: string; accept: string; keep: string; hear: string;
 }
 /** The checklist's ids: the ones its tests have always used, plus the two key menus. */
 export const CHECK_BEAT_IDS: BeatFormIds = {
   root: "v3-check-tempo", line: "v3-check-tempo-line", bpm: "v3-check-bpm", half: "v3-check-bpm-half",
   double: "v3-check-bpm-double", key: "v3-check-beat-key", scale: "v3-check-beat-scale",
-  accept: "v3-check-bpm-confirm", keep: "v3-check-beat-keep",
+  accept: "v3-check-bpm-confirm", keep: "v3-check-beat-keep", hear: "v3-check-beat-hear",
 };
 /** The pop-up's ids. */
 export const SUGGEST_BEAT_IDS: BeatFormIds = {
   root: "v3-beat-suggest-form", line: "v3-beat-suggest-line", bpm: "v3-beat-suggest-bpm", half: "v3-beat-suggest-half",
   double: "v3-beat-suggest-double", key: "v3-beat-suggest-key", scale: "v3-beat-suggest-scale",
-  accept: "v3-beat-suggest-accept", keep: "v3-beat-suggest-keep",
+  accept: "v3-beat-suggest-accept", keep: "v3-beat-suggest-keep", hear: "v3-beat-suggest-hear",
 };
 
 const FALLBACK_KEY_LABEL = AUTOTUNE_KEYS[0];
 
-/** The key half of the form for a proposal: what was heard, else (nothing analysed yet) the
- *  key somebody already chose for the song, else No key. A beat that WAS listened to and
- *  had no key starts on No key, whatever the song's key is. So does one whose key was
- *  little better than a coin toss (keyTooUnsureToFill): the Key menu rests on the guess,
- *  the line names it, but Scale is No key, so the button writes no key until one is picked. */
-export function beatFormKey(proposal: BeatProposal | null, sessionKey: SessionKey | null | undefined): Pick<BeatFormValue, "keyLabel" | "scale"> {
+/** The key half of the form. A CONFIRMED beat shows the key the song has now (session.key,
+ *  once somebody chose it): what was accepted, not what was heard, so reopening the Beat step
+ *  after Accept reads "G Major" with both menus live. Otherwise what was heard, with its own
+ *  scale even when the guess was weak (the line still asks, and "Hear the scale" checks it by
+ *  ear); else (nothing analysed yet) the song's chosen key; else No key. A beat that WAS
+ *  listened to and had no key starts on No key, whatever the song's key is. */
+export function beatFormKey(proposal: BeatProposal | null, sessionKey: SessionKey | null | undefined,
+  opts: { confirmed?: boolean } = {}): Pick<BeatFormValue, "keyLabel" | "scale"> {
+  const chosen = sessionVoiceKey(sessionKey);
+  if (opts.confirmed && chosen) return chosen;
   if (proposal?.key) {
-    const keyLabel = keyLabelOf(proposal.key.tonic);
-    if (keyTooUnsureToFill(proposal.key)) return { keyLabel, scale: NO_KEY };
-    return { keyLabel, scale: proposal.key.mode === "major" ? "Major" : "Minor" };
+    return { keyLabel: keyLabelOf(proposal.key.tonic), scale: proposal.key.mode === "major" ? "Major" : "Minor" };
   }
-  const chosen = proposal ? null : sessionVoiceKey(sessionKey);
-  return chosen ?? { keyLabel: FALLBACK_KEY_LABEL, scale: NO_KEY };
+  return (proposal ? null : chosen) ?? { keyLabel: FALLBACK_KEY_LABEL, scale: NO_KEY };
+}
+
+/** Picking a Key while Scale is No key means "this key": the scale comes with it, the one the
+ *  beat was heard in, else Major. */
+export function keyPickPatch(value: BeatFormValue, keyLabel: string, proposal: BeatProposal | null | undefined): Partial<BeatFormValue> {
+  if (value.scale !== NO_KEY) return { keyLabel };
+  return { keyLabel, scale: proposal?.key?.mode === "minor" ? "Minor" : "Major" };
 }
 
 export interface BeatFormReading {
@@ -106,6 +114,12 @@ export function BeatSuggestForm(props: {
   /** Hints of the host's own, under the buttons. */
   children?: ReactNode;
   className?: string;
+  /** What was heard: a Key picked on No key takes its scale. */
+  proposal?: BeatProposal | null;
+  /** "▶ Hear the scale" (scalePreview.ts). Omit to show no button. */
+  onHearScale?: () => void;
+  /** The scale is playing: the button reads "■ Stop". */
+  hearing?: boolean;
 }) {
   const { ids, value, onChange, disabled } = props;
   const reading = readBeatForm(value, props.fallbackTempo);
@@ -128,8 +142,8 @@ export function BeatSuggestForm(props: {
       </div>
       <div className="start-key">
         <label className="set-hint">Key
-          <select className="field" data-testid={ids.key} value={value.keyLabel} disabled={disabled || noKey}
-            onChange={(e) => onChange({ keyLabel: e.target.value })}>
+          <select className="field" data-testid={ids.key} value={value.keyLabel} disabled={disabled}
+            onChange={(e) => onChange(keyPickPatch(value, e.target.value, props.proposal))}>
             {AUTOTUNE_KEYS.map((k) => <option key={k} value={k}>{k}</option>)}
           </select>
         </label>
@@ -141,6 +155,12 @@ export function BeatSuggestForm(props: {
             <option value={NO_KEY}>No key</option>
           </select>
         </label>
+        {props.onHearScale && (
+          <button type="button" className={`btn sm${props.hearing ? " on" : ""}`} data-testid={ids.hear}
+            aria-pressed={!!props.hearing} disabled={!props.hearing && (disabled || noKey)}
+            title={noKey ? "Pick a key to hear its scale" : "Plays the scale once over the beat, one note a beat"}
+            onClick={props.onHearScale}>{props.hearing ? "■ Stop" : "▶ Hear the scale"}</button>
+        )}
       </div>
       {(props.extras || props.onAccept || props.onKeep) && (
         <div className="start-actions">
