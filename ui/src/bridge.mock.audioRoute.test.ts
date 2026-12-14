@@ -124,6 +124,25 @@ describe("bridge mock: the output route", () => {
     expect((await audio()).outputDevice).toBe("MacBook Pro Speakers");
   });
 
+  // A HEAR click asks for the chosen output back with {restoreIntended:true}; native decides
+  // by the automatic restore's rules (audio::restoreOnRequestRefusal): never mid-take.
+  it("set_audio_device {restoreIntended} is refused while a take records, and allowed after it", async () => {
+    __mockOutputHardwareChangedForTests("External Headphones");
+    __mockOutputHardwareChangedForTests("MacBook Pro Speakers");               // pulled: adopted as the intention
+    __mockOutputReturnedForTests("External Headphones", { restore: false });   // back, but the restore waits (mid-take)
+    await exec("set_transport", { action: "record" });
+    const refused = await exec("set_audio_device", { outputDevice: "External Headphones", restoreIntended: true });
+    expect(refused.ok).toBe(false);
+    expect(refused.error).toMatch(/^A take is recording/);
+    expect((await audio()).outputDevice).toBe("MacBook Pro Speakers");          // the device was not re-opened
+    await exec("set_transport", { action: "stop" });
+    const other = await exec("set_audio_device", { outputDevice: "MacBook Pro Speakers", restoreIntended: true });
+    expect(other.ok).toBe(false);                                                // only the chosen output
+    const back = await exec("set_audio_device", { outputDevice: "External Headphones", restoreIntended: true });
+    expect(back.ok).toBe(true);
+    expect((await audio()).outputDevice).toBe("External Headphones");
+  });
+
   it("set_audio_device answers with the selection it opened, route included (as native)", async () => {
     const r = await exec("set_audio_device", { outputDevice: "External Headphones" });
     expect(r.data).toMatchObject({ outputDevice: "External Headphones", outputRoute: "headphones", intendedOutputDevice: "External Headphones" });

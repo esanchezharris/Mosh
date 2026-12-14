@@ -449,11 +449,13 @@ async function laneX(page: Pg, sec: number): Promise<number> {
   const lane = page.locator('[data-testid="v3-track"]').first().locator(".lane");
   return (await lane.boundingBox())!.x + 1 + sec * 80;
 }
-async function drag(page: Pg, handle: ReturnType<Pg["getByTestId"]>, toX: number, steps = 12): Promise<void> {
+/** Drag `handle` to client x `toX`, grabbing it `atY` px below its top (default: its middle). */
+async function drag(page: Pg, handle: ReturnType<Pg["getByTestId"]>, toX: number, steps = 12, atY?: number): Promise<void> {
   const box = (await handle.boundingBox())!;
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  const y = box.y + (atY ?? box.height / 2);
+  await page.mouse.move(box.x + box.width / 2, y);
   await page.mouse.down();
-  await page.mouse.move(toX, box.y + box.height / 2, { steps });
+  await page.mouse.move(toX, y, { steps });
   await page.mouse.up();
 }
 
@@ -469,6 +471,38 @@ test("a plain click on an empty lane moves the playhead there, snapped like the 
   expect((await transportCalls(page)).length).toBe(before);
 });
 
+// The lane click's guards: people click an empty lane to SELECT a track, mid-take too, and a
+// modified click is a selection gesture. Neither may jump the playhead.
+test("an empty-lane click mid-take, or with Shift / Cmd / Ctrl / Alt held, sends no set_transport", async ({ page }) => {
+  await bootV3(page);
+  const keys = page.locator('[data-testid="v3-track"]').filter({ hasText: "Keys" }).locator(".lane");
+  const box = (await keys.boundingBox())!;
+  const y = box.y + box.height / 2;
+  let before = (await transportCalls(page)).length;
+  for (const modifier of ["Shift", "Meta", "Control", "Alt"] as const) {
+    await page.keyboard.down(modifier);
+    await page.mouse.click(await laneX(page, 1) + 7, y);
+    await page.keyboard.up(modifier);
+  }
+  expect((await transportCalls(page)).slice(before)).toEqual([]);
+  expect((await tp(page)).position).toBe(0);
+  // Anti-vacuity: the same spot, clicked plainly, does seek (it is empty lane, not a clip).
+  await page.mouse.click(await laneX(page, 1) + 7, y);
+  await expect.poll(async () => (await tp(page)).position).toBe(1);
+  await run(page, "set_transport", { position: 0 });
+
+  await run(page, "set_transport", { action: "record" });
+  await expect.poll(async () => (await tp(page)).recording).toBe(true);
+  before = (await transportCalls(page)).length;
+  await page.mouse.click(await laneX(page, 1) + 7, y);
+  // The click still selects the track; it just does not seek.
+  await expect(page.getByTestId("v3-inspector")).toHaveAttribute("data-track-id",
+    (await page.locator('[data-testid="v3-track"]').filter({ hasText: "Keys" }).getAttribute("data-track-id"))!);
+  expect((await transportCalls(page)).slice(before)).toEqual([]);
+  expect((await tp(page)).recording).toBe(true);
+  await run(page, "set_transport", { action: "stop" });
+});
+
 test("the start marker sits on the ruler, distinct from the green playhead; dragging it stopped moves both in one command", async ({ page }) => {
   await bootV3(page);
   const marker = page.getByTestId("v3-start-marker");
@@ -477,13 +511,53 @@ test("the start marker sits on the ruler, distinct from the green playhead; drag
   const flag = await marker.evaluate((el) => getComputedStyle(el, "::after").backgroundColor);
   const accent = await page.getByTestId("v3-playhead").evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(flag).not.toBe(accent);
-  const before = (await transportCalls(page)).length;
-  await drag(page, page.getByTestId("v3-ruler-marker"), await laneX(page, 3));
-  const calls = (await transportCalls(page)).slice(before);
+  // Stopped, the two handles overlap and the playhead's (z 7, 12 px) covers the lower part
+  // of the 20 px start marker: the marker is grabbed by its top, which only it occupies.
+  let before = (await transportCalls(page)).length;
+  await drag(page, marker, await laneX(page, 3), 12, 3);
+  let calls = (await transportCalls(page)).slice(before);
   expect(calls.map((c) => c.args)).toEqual([{ position: 3 }]);              // one, on release
   await expect.poll(async () => (await tp(page)).position).toBe(3);
   expect((await tp(page)).startMarker).toBe(3);
   await expect.poll(async () => Number(await marker.getAttribute("data-sec"))).toBe(3);
+  // The playhead's own handle, stopped: the same single {position}.
+  before = (await transportCalls(page)).length;
+  await drag(page, page.getByTestId("v3-ruler-marker"), await laneX(page, 4));
+  calls = (await transportCalls(page)).slice(before);
+  expect(calls.map((c) => c.args)).toEqual([{ position: 4 }]);
+  await expect.poll(async () => Number(await marker.getAttribute("data-sec"))).toBe(4);
+});
+
+test("the start marker is a keyboard slider: arrows move it one grid step, Home to the start", async ({ page }) => {
+  await bootV3(page);
+  const marker = page.getByRole("slider", { name: "Start marker" });
+  await expect(marker).toHaveAttribute("tabindex", "0");
+  await run(page, "set_transport", { position: 2 });
+  await expect.poll(async () => Number(await marker.getAttribute("aria-valuenow"))).toBe(2);
+  await marker.focus();
+  const before = (await transportCalls(page)).length;
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(async () => (await tp(page)).startMarker).toBeGreaterThan(2);
+  await page.keyboard.press("Home");
+  await expect.poll(async () => (await tp(page)).startMarker).toBe(0);
+  const calls = (await transportCalls(page)).slice(before);
+  expect(calls).toHaveLength(2);
+  expect(calls[1].args).toEqual({ position: 0 });
+});
+
+test("while playing, a click on the start marker without dragging seeks there, like the ruler", async ({ page }) => {
+  await bootV3(page);
+  await run(page, "set_transport", { position: 2 });
+  await run(page, "set_transport", { action: "play" });
+  await expect.poll(async () => (await tp(page)).position).toBeGreaterThan(2.3);   // the playhead's handle has moved off it
+  const marker = page.getByTestId("v3-start-marker");
+  const box = (await marker.boundingBox())!;
+  const before = (await transportCalls(page)).length;
+  await page.mouse.click(box.x + box.width / 2, box.y + 3);
+  const calls = (await transportCalls(page)).slice(before);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].args).toEqual({ position: 2 });                            // snapped: "back at the start"
+  await run(page, "set_transport", { action: "stop" });
 });
 
 test("while playing: dragging the marker moves only the return point; dragging the playhead jumps playback, throttled, and keeps the marker", async ({ page }) => {

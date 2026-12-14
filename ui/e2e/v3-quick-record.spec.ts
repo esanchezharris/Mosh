@@ -95,7 +95,7 @@ test("a song with no Takes lane: Record is dark, the setup button adds the lane,
   // ── not set up: nothing to press but the explicit setup ──────────────────────────
   for (const action of PADS) await expect(pad(page, action)).toBeDisabled();
   await expect(setup).toHaveText("Set up takes on Keys");
-  await expect(status).toContainText("no Takes lane");
+  await expect(status).toContainText("no recording lane");
   await pad(page, "record").click({ force: true });           // a dark Record does nothing
   await expect(tracks).toHaveCount(3);
   expect(await loopCommands(page)).toEqual([]);
@@ -183,8 +183,10 @@ test("a Record that does not roll says why in the strip and in the workspace's e
   await expect(pad(page, "record")).toBeEnabled();
 
   await pad(page, "record").click();
-  await expect(page.getByTestId("v3-quick-status")).toContainText("Not recording: The Takes lane has no usable input");
-  await expect(page.getByRole("alert").filter({ hasText: "The Takes lane has no usable input" })).toBeVisible();
+  // Named by the lane's own track name (in a template song that is "Recording"), never a
+  // "Takes lane" the singer cannot find.
+  await expect(page.getByTestId("v3-quick-status")).toContainText('Not recording: "Keys · Takes" has no usable input');
+  await expect(page.getByRole("alert").filter({ hasText: '"Keys · Takes" has no usable input' })).toBeVisible();
   await expect(page.getByTestId("v3-record")).not.toHaveClass(/on/);
   await expect(pad(page, "record")).toBeEnabled();            // not stuck dark
   await expect(pad(page, "record")).toHaveAttribute("aria-pressed", "false");
@@ -289,7 +291,7 @@ type QrWindow = Window & { __moshStore: { getState: () => {
 const run = (page: Page, command: string, args: Record<string, unknown> = {}) => page.evaluate(async ([c, a]) =>
   (await (window as unknown as QrWindow).__moshStore.getState().exec(c as string, a as Record<string, unknown>)).data ?? {}, [command, args] as const);
 
-test("Again leaves no clip and one Undo brings it back; after deleting takes, a click at bar 1 then Record starts at bar 1", async ({ page }) => {
+test("Again leaves no clip and Undo brings the same clip back (the mock: one step); after deleting takes, a click at bar 1 then Record starts at bar 1", async ({ page }) => {
   await bootV3(page);
   await page.getByLabel("Count-in").selectOption("0");
   await selectKeys(page);
@@ -312,6 +314,10 @@ test("Again leaves no clip and one Undo brings it back; after deleting takes, a 
   await expect(takesRow().locator(`[data-testid="v3-clip"][data-clip-id="${part1}"]`)).toHaveCount(0);
   await pad(page, "stop").click();
   await expect(takesRow().locator(`[data-testid="v3-clip"][data-clip-id="${part1}"]`)).toHaveCount(0);
+  // WHAT THIS PINS IS THE MOCK (as v3-record.spec.ts explains): the mock's `loop_stop`
+  // landing pushes no undo step, so this one ⌘Z reverses the Again. Natively the Stop above
+  // landed the restarted pass as its own `loop_capture` step: the first ⌘Z removes that
+  // pass and the SECOND brings Part 1 back (docs/PHONE_PAD.md, VERIFICATION REC-again-playhead).
   await page.keyboard.press("ControlOrMeta+z");
   await expect(takesRow().locator(`[data-testid="v3-clip"][data-clip-id="${part1}"]`)).toHaveCount(1);
   const passes = await page.evaluate(() => (window as unknown as QrWindow).__moshStore.getState().snapshot.tracks

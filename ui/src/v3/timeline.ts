@@ -85,6 +85,17 @@ export function startMarkerSec(t: { position: number; startMarker?: number }): n
   return Math.max(0, t.startMarker ?? t.position);
 }
 
+/** The start marker from the keyboard (it is a focusable slider): Left / Right move it one
+ *  grid step (`step`, seconds), Home puts it at the start. Other keys: null (not handled).
+ *  The result goes through scrubArgs like a drag, so it is refused while recording. */
+export function markerKeyTarget(key: string, sec: number, step: number): number | null {
+  const s = Number.isFinite(step) && step > 0 ? step : 0;
+  if (key === "Home") return 0;
+  if (key === "ArrowRight" && s > 0) return Math.max(0, sec) + s;
+  if (key === "ArrowLeft" && s > 0) return Math.max(0, Math.max(0, sec) - s);
+  return null;
+}
+
 /** Seeks a playhead drag sends WHILE playing, at most one per this many ms (~10 Hz): every
  *  set_transport is a synchronous command plus a log line, so never one per pointermove. */
 export const SCRUB_SEEK_MS = 100;

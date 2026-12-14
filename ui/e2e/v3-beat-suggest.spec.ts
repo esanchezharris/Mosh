@@ -106,7 +106,7 @@ test("the first beat dropped on the Beat lane asks once: Suggested 88 BPM, F min
   await expect(keep(page)).toHaveText("Keep current");
   await expect(keep(page)).toBeFocused();                 // the choice that changes nothing
   // The lanes whose tuning will follow are named; the beat is on Beat, which is not tuned.
-  await expect(page.getByTestId("v3-beat-suggest-tuner")).toHaveText("The tuning on Lead vocal and Recording follows this key.");
+  await expect(page.getByTestId("v3-beat-suggest-tuner")).toHaveText("The tuning on the Lead vocal and Recording tracks follows this key.");
   await expect(page.getByTestId("v3-beat-suggest-tuned")).toHaveCount(0);
 
   // It landed on Beat, where it was dropped, and listening changed nothing else.

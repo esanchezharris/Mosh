@@ -45,7 +45,7 @@ export const quickSetupLabel = (lead: Track | undefined): string =>
  *  loop stands. */
 export function quickStatusText(loop: LoopState | null | undefined, note: string | null): string {
   if (note) return note;
-  if (!loop?.engaged) return "This song has no Takes lane yet. Set one up to record takes here.";
+  if (!loop?.engaged) return "This song has no recording lane yet. Set one up to record takes here.";
   if (loop.blockReason) return loop.blockReason;
   if (loopCountingIn(loop)) return "Counting in";
   return takeCountLabel(loop);

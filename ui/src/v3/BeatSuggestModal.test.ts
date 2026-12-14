@@ -640,7 +640,7 @@ describe("BeatSuggestModal", () => {
     expect(q<HTMLSelectElement>("v3-beat-suggest-scale")!.value).toBe("Minor");
     expect(q("v3-beat-suggest-accept")!.textContent).toBe("Use 88 BPM, F minor");
     expect(q("v3-beat-suggest-keep")!.textContent).toBe("Keep current");
-    expect(q("v3-beat-suggest-tuner")!.textContent).toBe("The tuning on Lead vocal and Recording follows this key.");
+    expect(q("v3-beat-suggest-tuner")!.textContent).toBe("The tuning on the Lead vocal and Recording tracks follows this key.");
     expect(q("v3-beat-suggest-tuned")).toBeNull();        // the beat is on Beat, which is not tuned
     expect(q("v3-beat-suggest-error")).toBeNull();
     // Focus starts on the choice that changes nothing.
@@ -780,7 +780,7 @@ describe("BeatSuggestModal", () => {
     await settle(sync);
     expect(named("Recording").frozen).toBe(true);
     expect(q("v3-beat-suggest-frozen")!.textContent).toBe("Recording is frozen, so the tuning there keeps its key.");
-    expect(q("v3-beat-suggest-tuner")!.textContent).toBe("The tuning on Lead vocal follows this key.");
+    expect(q("v3-beat-suggest-tuner")!.textContent).toBe("The tuning on the Lead vocal track follows this key.");
   });
 
   it("the import undone under it, or another project: it closes by itself", async () => {

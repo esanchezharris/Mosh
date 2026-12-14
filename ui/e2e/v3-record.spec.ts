@@ -20,7 +20,7 @@ test("count-in writes the engine setting and reads back through the snapshot", a
   await expect(select).toHaveValue("0");
 });
 
-test("set up a Lead, keep one pass and redo another — every pass is preserved, and undo reverses the redo", async ({ page }) => {
+test("set up a Lead, keep one pass and delete-and-redo another; one undo (on the mock) brings the deleted pass back", async ({ page }) => {
   await bootV3(page);
   await page.getByLabel("Count-in").selectOption("0");
 

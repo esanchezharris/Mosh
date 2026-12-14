@@ -180,7 +180,7 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
         {!loop?.engaged ? (
           <div className="booth-pads">
             <div className="set-hint">
-              Pick the track you sing on, and Moshi keeps a Takes lane beside it. Nothing is recorded over.
+              Pick the track you sing on, and Moshi keeps a recording lane beside it for your takes. Nothing is recorded over.
             </div>
             <button type="button" className="btn pri" data-testid="v3-booth-setup" disabled={pending}
               onClick={() => void (leadTrack ? setupLoop(leadTrack.id) : addVocalTrack())}>

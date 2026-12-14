@@ -119,7 +119,7 @@ describe("V3 grid virtualization: gridMarks windowed by the visible range", () =
 
 // Friends round 2: the start marker and the two drag handles. One set_transport per drag,
 // shaped by the transport's state (MoshOps.TempoProject.cpp cmdSetTransport marker/keepMarker).
-import { SCRUB_SEEK_MS, scrubArgs, startMarkerSec } from "./timeline";
+import { SCRUB_SEEK_MS, markerKeyTarget, scrubArgs, startMarkerSec } from "./timeline";
 
 describe("V3 start marker + drags (scrubArgs)", () => {
   const stopped = { playing: false, recording: false };
@@ -150,5 +150,20 @@ describe("V3 start marker + drags (scrubArgs)", () => {
   it("throttles playback seeks to about 10 Hz", () => {
     expect(SCRUB_SEEK_MS).toBeGreaterThanOrEqual(80);
     expect(SCRUB_SEEK_MS).toBeLessThanOrEqual(150);
+  });
+});
+
+describe("V3 start marker from the keyboard (markerKeyTarget)", () => {
+  it("Left / Right move one grid step, never below 0; Home goes to the start", () => {
+    expect(markerKeyTarget("ArrowRight", 2, 0.5)).toBe(2.5);
+    expect(markerKeyTarget("ArrowLeft", 2, 0.5)).toBe(1.5);
+    expect(markerKeyTarget("ArrowLeft", 0.2, 0.5)).toBe(0);
+    expect(markerKeyTarget("Home", 7, 0.5)).toBe(0);
+  });
+  it("other keys, and a step that cannot be used, are not handled", () => {
+    expect(markerKeyTarget(" ", 2, 0.5)).toBeNull();          // Space stays the transport's
+    expect(markerKeyTarget("Enter", 2, 0.5)).toBeNull();
+    expect(markerKeyTarget("ArrowRight", 2, 0)).toBeNull();
+    expect(markerKeyTarget("ArrowRight", 2, Number.NaN)).toBeNull();
   });
 });

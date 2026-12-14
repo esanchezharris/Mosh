@@ -944,6 +944,8 @@
   content: ""; position: absolute; left: 4px; top: 0; width: 6px; height: 5px; pointer-events: none;
   background: var(--text); border-radius: 0 1px 1px 0;
 }
+.v3-shell .start-marker:focus { outline: none; }
+.v3-shell .start-marker:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent); border-radius: 2px; }
 .v3-shell .ph-marker[data-disabled="1"], .v3-shell .start-marker[data-disabled="1"] { cursor: default; }
 .v3-shell .ruler { cursor: pointer; }
 .v3-shell .sections { position: relative; height: 18px; background: var(--top); }

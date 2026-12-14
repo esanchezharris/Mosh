@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { CommandResult, Snapshot } from "../types";
 import {
-  HEADPHONES_BACK_NOTE, HEAR_CONFIRM_MS, __resetSpeakerGuardForTests, hearOverSpeakersNote, hearRepickFailedNote,
+  HEADPHONES_BACK_NOTE, HEAR_CONFIRM_MS, __resetSpeakerGuardForTests, hearAfterTakeNote, hearOverSpeakersNote, hearRepickFailedNote,
   isGuardNote, isSpeakerNote, planHearOn, requestHearOn, speakerMuteFailedNote, speakerMutedNote, useSpeakerGuardStore,
 } from "./speakerGuard";
 
@@ -20,6 +20,13 @@ describe("planHearOn", () => {
   });
   it("over speakers with the chosen output plugged in: re-pick it", () => {
     expect(planHearOn({ ...base, route: "speakers", intendedOutputDevice: PHONES })).toEqual({ kind: "repick", outputDevice: PHONES });
+  });
+  it("while a take records: never a re-pick (re-opening the device would end the take); the note says when", () => {
+    expect(planHearOn({ ...base, route: "speakers", intendedOutputDevice: PHONES, recording: true }))
+      .toEqual({ kind: "confirm", note: hearAfterTakeNote(PHONES, SPEAKERS) });
+    // the deliberate second click still turns it on
+    expect(planHearOn({ ...base, route: "speakers", intendedOutputDevice: PHONES, recording: true,
+      pending: { trackId: "7", at: 9_000 } })).toEqual({ kind: "on", override: true });
   });
   it("over speakers with the chosen output missing, or none chosen: confirm first", () => {
     expect(planHearOn({ ...base, route: "speakers", intendedOutputDevice: PHONES, listedOutputs: [SPEAKERS] }))
@@ -43,12 +50,14 @@ describe("planHearOn", () => {
 describe("requestHearOn", () => {
   beforeEach(() => __resetSpeakerGuardForTests());
 
-  function rig(audio: Snapshot["audio"], answers: Partial<Record<string, CommandResult | null>> = {}) {
+  function rig(audio: Snapshot["audio"], answers: Partial<Record<string, CommandResult | null>> = {},
+               session: { recording?: boolean; phase?: string } = {}) {
     const calls: { command: string; args: Record<string, unknown> }[] = [];
     const turnedOn: string[] = [];
     let clock = 50_000;
     const io = {
-      snapshot: () => ({ audio } as unknown as Snapshot),
+      snapshot: () => ({ audio, transport: { recording: session.recording === true },
+        ...(session.phase ? { loop: { phase: session.phase } } : {}) } as unknown as Snapshot),
       exec: async (command: string, args?: Record<string, unknown>) => {
         calls.push({ command, args: args ?? {} });
         return answers[command] ?? { ok: true, command, data: {} };
@@ -92,8 +101,25 @@ describe("requestHearOn", () => {
       { list_audio_devices: listed, set_audio_device: { ok: true, command: "set_audio_device", data: { outputDevice: PHONES, outputRoute: "headphones" } } });
     expect(await requestHearOn("7", r.io)).toEqual({ on: true, note: null });
     expect(r.calls.map((c) => c.command)).toEqual(["list_audio_devices", "set_audio_device"]);
-    expect(r.calls[1].args).toEqual({ outputDevice: PHONES });
+    // restoreIntended: native decides the re-open by the automatic restore's rules.
+    expect(r.calls[1].args).toEqual({ outputDevice: PHONES, restoreIntended: true });
     expect(r.turnedOn).toEqual(["7"]);
+  });
+
+  // The review's scenario: headphones pulled mid-take (the guard turned Hear off), plugged
+  // back in while the take still records (native's restore waits), then HEAR. A re-pick
+  // would close and re-open the device mid-take and end it.
+  it.each([
+    ["the transport records", { recording: true }],
+    ["the loop counts in", { phase: "count_in" }],
+    ["the loop records", { phase: "recording" }],
+  ])("while %s, a HEAR click over speakers sends no set_audio_device", async (_what, session) => {
+    const r = rig({ type: "CoreAudio", outputDevice: SPEAKERS, inputDevice: "", sampleRate: 48000, bufferSize: 256, outputRoute: "speakers", intendedOutputDevice: PHONES },
+      { list_audio_devices: listed, set_audio_device: { ok: true, command: "set_audio_device", data: { outputDevice: PHONES, outputRoute: "headphones" } } }, session);
+    expect(await requestHearOn("7", r.io)).toEqual({ on: false, note: hearAfterTakeNote(PHONES, SPEAKERS) });
+    expect(r.calls.map((c) => c.command)).not.toContain("set_audio_device");
+    expect(r.turnedOn).toEqual([]);
+    expect(isGuardNote(hearAfterTakeNote(PHONES, SPEAKERS))).toBe(true);
   });
 
   it("a re-pick that leaves the speakers open does not turn Hear on: it asks for the second click", async () => {
@@ -110,6 +136,9 @@ describe("guard notes", () => {
     expect(isGuardNote(HEADPHONES_BACK_NOTE)).toBe(true);
     expect(isGuardNote(hearOverSpeakersNote(SPEAKERS))).toBe(true);
     expect(isGuardNote(speakerMuteFailedNote(SPEAKERS))).toBe(false);   // a real warning stays an alert
+    // A failed HEAR change and a failed re-pick are failures: alerts, not calm status.
+    expect(isGuardNote("Hear myself did not change: no such track")).toBe(false);
+    expect(isGuardNote(hearRepickFailedNote(PHONES, SPEAKERS))).toBe(false);
     expect(isGuardNote("Export failed: disk full")).toBe(false);
     expect(isSpeakerNote(speakerMutedNote(SPEAKERS))).toBe(true);
     expect(isSpeakerNote(hearOverSpeakersNote(SPEAKERS))).toBe(true);

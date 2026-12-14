@@ -47,7 +47,7 @@ describe("bridge mock: Again deletes the take", () => {
     expect(s.loop!.contributions.map((p) => p.id)).toContain(pass);
   });
 
-  it("applies to a kept pass too, and the last/review ids move to the newest surviving pass", async () => {
+  it("applies to a kept pass too; the last/review ids never move to another pass", async () => {
     const { leadId } = await vocalSong();
     const first = data(await exec("loop_record")).currentId as string;
     const kept = await exec("loop_keep", { targetId: first });
@@ -64,12 +64,32 @@ describe("bridge mock: Again deletes the take", () => {
     const third = data(again).currentId as string;  // Again recorded again
     await exec("loop_stop");
     expect((await snap()).loop!.lastId).toBe(third);
-    // Again on the NEWEST pass: last/review move to the newest one left (`second`).
+    // Again on the NEWEST pass: the ids are NOT re-pointed at `second`. They would survive
+    // an Undo (they are preferences) and leave an older pass, often a keeper, as what the
+    // next Again deletes; while `third` is gone they read null instead.
     const again2 = await exec("loop_again", { targetId: third });
     expect(data(again2).deletedId).toBe(third);
     const after = (await snap()).loop!;
-    expect(after.lastId).toBe(second);
-    expect(after.reviewId).toBe(second);
+    expect(after.lastId).toBeNull();
+    expect(after.reviewId).toBeNull();
+    await exec("loop_stop");
+  });
+
+  it("an Undo of a stopped Again makes the restored pass the target again (lastId / reviewId)", async () => {
+    const { leadId } = await vocalSong();
+    const first = data(await exec("loop_record")).currentId as string;
+    await exec("loop_keep", { targetId: first });   // Part 1 kept on the Lead
+    await exec("loop_stop");                         // Part 2 lands on Takes: lastId = Part 2
+    const second = (await snap()).loop!.lastId!;
+    expect(second).not.toBe(first);
+    await exec("loop_again", { targetId: second });  // deletes Part 2, restarts
+    expect((await snap()).loop!.lastId).not.toBe(first);   // never the keeper
+    await exec("undo");                               // the mock's undo: back to before the Again
+    const s = (await snap()).loop!;
+    expect(s.contributions.map((p) => p.id)).toContain(second);
+    expect(s.lastId).toBe(second);
+    expect(s.reviewId).toBe(second);
+    expect((await clipsOn(leadId)).length).toBe(1);  // the keeper untouched
   });
 
   it("says Deleted, not Redoing, in its receipt", async () => {

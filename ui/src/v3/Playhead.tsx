@@ -1,7 +1,8 @@
 import { useRef } from "react";
 import { create } from "zustand";
 import { useStore } from "../store";
-import { SCRUB_SEEK_MS, type ScrubKind, playheadLeftPx, scrubArgs, secondsAtLaneX, startMarkerSec } from "./timeline";
+import { meterFrom, snapStep } from "../time";
+import { SCRUB_SEEK_MS, type ScrubKind, markerKeyTarget, playheadLeftPx, scrubArgs, secondsAtLaneX, startMarkerSec } from "./timeline";
 
 /** A drag in progress: which handle and where it is (snapped seconds). The 30 Hz transport
  *  telemetry keeps arriving during a drag; the handles draw THIS while it is set, so the two
@@ -19,7 +20,9 @@ function scrubbedSec(scrub: Scrub, kind: ScrubKind, playing: boolean): number | 
 /** Pointer handlers that drag a handle along the lane scale. `originX` is the client x of
  *  lane second 0 for the handle's element. Nothing moves while recording. One set_transport
  *  on release; while PLAYING, a playhead drag also seeks at most every SCRUB_SEEK_MS so the
- *  audio follows the hand. A press without a move sends nothing. */
+ *  audio follows the hand. A press without a move is a ruler click: it seeks there (the
+ *  handle swallows the click, so the Ruler's own seek never runs; clicking "back at the
+ *  start" while playing must not silently do nothing). */
 function useScrubDrag(kind: ScrubKind, originX: (el: HTMLElement) => number) {
   const drag = useRef<{ origin: number; startX: number; moved: boolean; lastSeek: number } | null>(null);
   const secAt = (clientX: number) => {
@@ -59,7 +62,9 @@ function useScrubDrag(kind: ScrubKind, originX: (el: HTMLElement) => number) {
       e.currentTarget.releasePointerCapture?.(e.pointerId);
       const sec = useScrub.getState().scrub?.sec;
       const { transport, exec } = useStore.getState();
-      const args = d.moved && sec !== undefined ? scrubArgs(kind, transport, sec) : null;
+      // No movement: the Ruler's click-to-seek, which this handle's onClick stops.
+      const args = !d.moved ? (transport.recording ? null : { position: Math.max(0, secAt(e.clientX)) })
+        : sec !== undefined ? scrubArgs(kind, transport, sec) : null;
       drag.current = null;
       if (!args) { finish(); return; }
       void exec("set_transport", args).finally(() => { if (!drag.current) useScrub.setState({ scrub: null }); });
@@ -111,8 +116,22 @@ export function StartMarker() {
   const scrubbed = scrubbedSec(useScrub((s) => s.scrub), "marker", transport.playing);
   const handlers = useScrubDrag("marker", rulerOrigin);
   const sec = scrubbed ?? startMarkerSec(transport);
-  return <div className="start-marker" data-testid="v3-start-marker" aria-hidden="true"
+  // A focusable slider, so the return point can be moved without a pointer: Left / Right by
+  // one grid step, Home to the start (the same set_transport a drag sends; refused mid-take).
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const { snapshot, effectiveSnapDivision, snapTime, exec } = useStore.getState();
+    const target = markerKeyTarget(e.key, sec, snapStep(meterFrom(snapshot?.session), effectiveSnapDivision()));
+    if (target === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const args = scrubArgs("marker", useStore.getState().transport, e.key === "Home" ? 0 : snapTime(target));
+    if (args) void exec("set_transport", args);
+  };
+  return <div className="start-marker" data-testid="v3-start-marker"
+    role="slider" tabIndex={0} aria-label="Start marker" aria-orientation="horizontal"
+    aria-valuemin={0} aria-valuenow={Number(sec.toFixed(3))} aria-valuetext={`${sec.toFixed(1)} seconds`}
+    aria-disabled={transport.recording ? true : undefined}
     data-sec={sec.toFixed(3)} data-disabled={transport.recording ? "1" : undefined}
-    title={transport.recording ? undefined : "Start marker: play starts here and Stop returns here. Drag to move it."}
-    style={{ left: sec * pxPerSec }} {...handlers} />;
+    title={transport.recording ? undefined : "Start marker: play starts here and Stop returns here. Drag it, or use the arrow keys."}
+    style={{ left: sec * pxPerSec }} onKeyDown={onKeyDown} {...handlers} />;
 }

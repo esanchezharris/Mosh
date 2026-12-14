@@ -126,7 +126,8 @@ export function BeatSuggestModal({ snapshot }: { snapshot: Snapshot }) {
             {recording && <p className="set-hint warn" data-testid="v3-beat-suggest-recording">Stop the take first.</p>}
             {chosenKey && lanes.length > 0 && (
               <p className="set-hint" data-testid="v3-beat-suggest-tuner">
-                The tuning on {names(lanes.map((l) => l.name))} follows this key.
+                {/* "Recording" is a track name, not an activity: name them as tracks. */}
+                The tuning on the {names(lanes.map((l) => l.name))} {lanes.length > 1 ? "tracks" : "track"} follows this key.
               </p>
             )}
             {chosenKey && skipped.length > 0 && (

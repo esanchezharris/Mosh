@@ -57,7 +57,37 @@ describe("mock set_transport — the start marker", () => {
     await exec("set_transport", { position: 2 });
     await exec("set_transport", { action: "play" });
     await exec("new_project");
+    // Observed WITHOUT re-stamping the marker (a play would set it to the playhead, 0,
+    // whether or not the reset ran): a Stop returns to it.
+    await exec("set_transport", { action: "stop" });
+    expect((await transport()).position).toBe(0);
+  });
+});
+
+// The loop's follow-seek goes where native's goes: the NEW marker (MoshOps::loopFollowSeek
+// (insertMarkerSec) after the position / to_start blocks), in the stop branch and after a
+// finalize too.
+describe("mock set_transport — the loop follows the new marker", () => {
+  beforeEach(() => __resetMockForTests());
+  const loop = async () => (await mockSnapshot<Snapshot>()).loop!;
+  const secToQn = (sec: number, bpm = 120) => sec * bpm / 60;
+
+  it("{action:'stop', position} while playing (the drum grid's shape) moves the listening start there", async () => {
+    await exec("new_project", { template: "vocal" });
+    await exec("set_transport", { position: 2 });
     await exec("set_transport", { action: "play" });
-    expect((await transport()).startMarker).toBe(0);
+    await exec("set_transport", { action: "stop", position: 8 });
+    expect((await transport()).position).toBe(8);
+    expect((await loop()).listening.qn).toBeCloseTo(secToQn(8));
+  });
+
+  it("to_start while recording: the take lands, then the listening start follows to 0", async () => {
+    await exec("new_project", { template: "vocal" });
+    await exec("set_transport", { position: 4 });
+    await exec("loop_record");
+    expect((await transport()).recording).toBe(true);
+    await exec("set_transport", { action: "to_start" });
+    expect((await transport()).recording).toBe(false);
+    expect((await loop()).listening.qn).toBe(0);
   });
 });

@@ -2346,8 +2346,10 @@ function mockLoopState(): LoopState {
       leadQn: mockLoop.leadQn,
     },
     currentId: mockLoop.current?.passId ?? null,
-    lastId: mockLoop.lastId,
-    reviewId: mockLoop.reviewId,
+    // An id naming a pass that is not in the song (Again deleted it) reads as null, and the
+    // same id is live again once an Undo brings the pass back (recording::loopLiveId).
+    lastId: mockLoop.lastId && loopFind(mockLoop.lastId) ? mockLoop.lastId : null,
+    reviewId: mockLoop.reviewId && loopFind(mockLoop.reviewId) ? mockLoop.reviewId : null,
     auditionedId: mockLoop.auditionedId,
     contributions,
     // No phone ever polls the mock, so the presence verdict stays false and the stamp
@@ -2634,7 +2636,9 @@ function loopClaimRecordTarget(): MockLoopStart {
   const present = (deviceID: string | undefined): deviceID is string => !!deviceID && live.includes(deviceID);
   const deviceID = [takes.input?.deviceID, loopLeadTrack()?.input?.deviceID].find(present) ?? live[0];
   if (!deviceID)
-    return { applied: false, reason: "The Takes lane has no usable input — pick one in the track's In menu" };
+    // Named by the lane's own name, as recording::loopNoInputReason (a friends-build song
+    // calls it "Recording"; there is no "Takes lane" for the singer to find).
+    return { applied: false, reason: `"${takes.name}" has no usable input — pick one in the track's In menu` };
   const disarmed: string[] = [];
   for (const track of snapshot.tracks) {
     if (track.id === takes.id || !track.armed || track.isInstrument) continue;
@@ -2828,8 +2832,14 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
           if (!stopped.applied) return err(command, stopped.reason ?? "could not land recording take");
 
           const next = { ...snapshot.transport };
-          if (action === "to_start") next.position = 0;
-          if ("position" in args) next.position = Math.max(0, num(args.position));
+          // As native's position / to_start blocks: an explicit seek moves the insert marker
+          // here too, so the loop's follow-seek below goes to the NEW place, not the take's
+          // record-start marker.
+          if (action === "to_start") { next.position = 0; mockInsertMarker = 0; }
+          if ("position" in args) {
+            next.position = Math.max(0, num(args.position));
+            if (!args.keepMarker) mockInsertMarker = next.position;
+          }
           applyMockLoopArgs(next, args);
           snapshot.transport = next;
           emit("transport", snapshot.transport);
@@ -2867,6 +2877,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         }
         if (action === "toggle" || action === "stop" || action === "continue") {
           stopPlayback();
+          // {action:"stop", position} (the drum grid sends it): the seek moves the marker, as
+          // native's position block does after its stop.
+          if (posArg != null && !args.keepMarker) mockInsertMarker = posArg;
           const position = posArg ?? (mockViaContinue ? t.position : mockInsertMarker);
           mockViaContinue = false;
           snapshot.transport = { ...t, playing: false, recording: false, position };
@@ -4863,14 +4876,11 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       } else {
         // AGAIN DELETES THE PASS (friends round 2; MoshOps.Loop.cpp cmdLoopAgain): one undo
         // step (the pushUndo above) brings it back, same pass id and clip id; its file is
-        // left alone (Undo needs it). Applies to a kept pass too. The last/review ids that
-        // named it move to the newest surviving pass (recording::loopIdsAfterDelete).
+        // left alone (Undo needs it). Applies to a kept pass too. The last/review ids are
+        // left naming it: loop state reports them as null while it is gone, and an Undo that
+        // brings it back makes it the target again (never an older pass, often a keeper).
         found.track.clips = found.track.clips.filter((c) => c.id !== found.clip.id);
         mockLoop.listeningQn = Math.max(0, found.clip.moshLoopEntryQn ?? 0);
-        const survivors = loopPasses();
-        const newest = survivors[survivors.length - 1]?.clip.moshLoopPassId ?? null;
-        if (mockLoop.lastId === targetId) mockLoop.lastId = newest;
-        if (mockLoop.reviewId === targetId) mockLoop.reviewId = newest;
         if (mockLoop.auditionedId === targetId) mockLoop.auditionedId = null;
       }
       mockLoop.entryQn = mockLoop.listeningQn;
@@ -5361,6 +5371,19 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // Machine preference (undoable:false on the backend) — reflect into the mock
       // selection so the next list_audio_devices shows the new device.
       const routeBefore = mockRouteNow();
+      // {restoreIntended:true} (a HEAR click over the speakers): native re-opens the chosen
+      // output only by the automatic restore's rules (audio::restoreOnRequestRefusal):
+      // never while a take rolls, never one that is not plugged in.
+      if (args.restoreIntended === true) {
+        const intended = mockIntendedOutput;
+        const asked = typeof args.outputDevice === "string" ? args.outputDevice : "";
+        if (!intended) return err(command, "No output was chosen to switch back to");
+        if (asked && asked !== intended)
+          return err(command, `restoreIntended names ${asked}, but the chosen output is ${intended}`);
+        if (snapshot.transport.recording || mockLoop.current)
+          return err(command, `A take is recording: Mosh switches back to ${intended} when it ends`);
+        if (mockUnpluggedOutputs.has(intended)) return err(command, `${intended} is not plugged in`);
+      }
       // A device picked by hand is the new INTENDED output (MoshOps::rememberIntendedOutput).
       if (typeof args.outputDevice === "string") {
         mockAudioSel.outputDevice = args.outputDevice;
