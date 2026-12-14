@@ -5,10 +5,10 @@
 >
 > - Mosh opens into the regular V3 workspace with a **recording template** already made:
 >   **Recording** (the takes lane, first; named "Lead vocal · Takes" and under Lead vocal until
->   2026-12-14, friends round 2), **Lead vocal** (Tuned Lead), **Ad-libs** and **Beat** (empty). The takes lane is
->   (armed, heard live through the same chain; owner decision 2026-11-20: the lane is part
->   of the song from the start, and pairing a phone reuses it) and **Ad-libs** (Clean Lead,
->   not armed). One `new_project {template:"vocal"}`; its undo history starts empty.
+>   2026-12-14, friends round 2), **Lead vocal** (Tuned Lead), **Ad-libs** (Clean Lead, not armed) and **Beat** (empty).
+>   The takes lane is armed and heard live through the Lead's chain (owner decision
+>   2026-11-20: the lane is part of the song from the start, and pairing a phone reuses it).
+>   One `new_project {template:"vocal"}`; its undo history starts empty.
 > - The page's steps are a **first-run checklist** over the workspace
 >   (`ui/src/v3/StartChecklist.tsx`): a small panel, not a modal, with three items (Beat, Voice,
 >   Phone). Each can be skipped; progress is remembered across launches; it closes for good with

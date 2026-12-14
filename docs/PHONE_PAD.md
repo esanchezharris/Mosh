@@ -61,8 +61,9 @@ after 60 s without a phone explains same Wi-Fi, VPNs and the local-network promp
 
 - **LEAD** holds whole, playable contributions: the current keeper plus older ones
   still marked as kept and audible.
-- **Takes** holds the collapsed history — rejected passes and older unkept passes,
-  muted so they never sound in a normal playback, but never deleted.
+- **Takes** holds the collapsed history — older unkept passes, muted so they never sound
+  in a normal playback. Since 2026-12-14 Again deletes the pass it redoes (below), so a
+  rejected pass is found only in songs recorded before then.
 - The **listening start** (`listening.qn` / `listening.bar`) is where the next
   `Play All` or count-in begins; **entry** (`listening.entryQn`) is where the most
   recent pass's own recording began; **lead-in** (`listening.leadQn`) is how many
@@ -76,9 +77,13 @@ no count-in. "Again" DELETES the pass from the song (friends round 2, 2026-12-14
 pass too: the owner's rule is "the take just recorded"), rewinds to that pass's own entry
 point and restarts. Its recording file stays in `<song> Recordings/` (Undo needs it), and
 the result names it (`deletedId`, `clipId`, `file`; `rejectedId` kept for older clients).
-The phone has no Undo: the Mac's one undo step brings the same clip back. Both are one
-undoable Tracktion transaction (Again while recording is two steps on the Mac: the landing,
-then the delete). A Mac seek (ruler or lane click) also moves the listening start, so the
+The phone has no Undo: on the Mac the delete is one undo step that brings the same clip
+back (Keep is one too). Again pressed while recording first lands the pass, as its own
+step BELOW the delete, so a ⌘Z right after Again still brings the clip back at once. But
+Again restarts capture, and the Stop that ends the restarted pass lands it as a step on
+top: after that Stop the first ⌘Z removes the restarted pass and the second brings the
+deleted clip back (same pass id, same clip id). Pressing Again mid-take adds no extra ⌘Z
+before the clip returns. A Mac seek (ruler or lane click) also moves the listening start, so the
 next Record starts at the playhead. Navigation and lead-in are non-undoable preferences (Tracktion's
 `UndoManager` never sees them, matching the `set_count_in` posture elsewhere in
 MoshOps).
@@ -198,8 +203,9 @@ all go through one claim (`loopClaimRecordTarget`, planned by the pure `planLoop
 - After `startRecord()` the start is verified: the transport records and the Takes
   instance records. If not, the transport is stopped, the count-in is put back, **no
   current pass is minted**, and the answer is `ok:true, applied:false` with a `reason`
-  ("Recording did not start on the Takes lane", or "The Takes lane has no usable input —
-  pick one in the track's In menu"). `set_transport` record keeps its `data.recording`
+  (`Recording did not start on "<lane>"`, or `"<lane>" has no usable input — pick one in
+  the track's In menu`, where `<lane>` is the recording lane's own track name: "Recording"
+  in a friends-build song since 2026-12-14, "<Lead> · Takes" in an older one). `set_transport` record keeps its `data.recording`
   field and is not turned into an error.
 - **Keep and Again during the count-in are refused** with the transport untouched:
   `Still counting in — wait for the downbeat`. Before, the engine stopped the transport and
@@ -208,7 +214,7 @@ all go through one claim (`loopClaimRecordTarget`, planned by the pure `planLoop
   `phase === "count_in"`) now has the same gate, and the parity test covers it. Stop stays
   live.
 - If a take ever lands anywhere but Takes, the error says where:
-  `The take landed on "<track>", not the Takes lane`. Nothing is adopted from the Lead.
+  `The take landed on "<track>", not "<lane>"`. Nothing is adopted from the Lead.
 - An external stop (the transport left record with no command executing) drops the stale
   capture on the next timer tick and emits `loop`, so the pad does not sit in `recording`.
 
