@@ -1196,8 +1196,11 @@ static constexpr double kBpmDetectConfidence = 0.10;
 // up toward 1 == a strong periodic pulse), halved when the beat is not one steady tempo.
 // The read and the estimate are detect_clip_analysis's own (src/audio/ClipAnalysis.h), so
 // detect_clip_bpm, set_clip_warp detect:true and detect_clip_analysis agree. This runs on
-// the message thread: about 0.2 s (decode 11 ms + tempo 190 ms) for a 250 s WAV, measured
-// 2026-12-14 with the [.timing] tag on Life2.wav.
+// the message thread. Decode + tempo, best of five with the [.timing] tag on an M1 Max,
+// 2026-12-14: 0.20 s for the 250 s Life2.wav (decode 11 ms), 0.33 s for a 115 s MP3 (read
+// whole, decode 148 ms) and 0.40 s for a 265 s MP3 (8 seeked windows, decode 215 ms). Under
+// a second, but a visible hitch on a long MP3; the UI's own beat read goes through
+// detect_clip_analysis, which runs on a worker.
 static std::pair<double, double> detectBpmFromFile (const juce::File& file)
 {
     const auto est = mosh::clipanalysis::tempoOf (mosh::clipanalysis::decodeWindows (file));

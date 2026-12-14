@@ -15520,10 +15520,10 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             }
             return f;
         };
-        // 8 s (16 beats): the exact-tempo checks below need more than two bars. A 4 s loop
-        // whose first hit is on sample 0 reads 121, because that hit has no frame before it
-        // (an onset lead-in fixed it but cost the real-music corpus; see the round-2 report).
-        auto clickFile = makeClickWav (120.0, 8.0, "click120.wav");
+        // 4 s: a 2-bar loop with its first hit on sample 0, the shortest a dropped loop gets.
+        // It read 121 while the refine dropped grid phases with fewer than 8 points; held
+        // exact here and in MoshTests "2- and 4-bar loops ..." (tests/test_bpm_estimate.cpp).
+        auto clickFile = makeClickWav (120.0, 4.0, "click120.wav");
         check (clickFile.existsAsFile(), "detect: synthesized a 120bpm click WAV");
         auto imp = cmd (ops, "import_clip", objN ({{ "trackId", st }, { "file", clickFile.getFullPathName() }}));
         check (ok (imp), "detect: import click track ok");

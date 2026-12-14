@@ -197,11 +197,12 @@ TEST_CASE ("bpm estimate: a 240 second trap beat at 140 reads exactly 140", "[bp
     CHECK (e.confidence > 0.0);
 }
 
-TEST_CASE ("bpm estimate: whole-number tempos from 70 to 180 over 200 s read exactly", "[bpm]")
+TEST_CASE ("bpm estimate: whole-number tempos from 70 to 176 over 200 s read exactly, or exactly their octave", "[bpm]")
 {
     // Spread across the range, odd ones included: the hop-lag bias pulled most whole tempos
-    // to a 0.5-grid neighbour. (A trap beat at 180 reads 120, a 2:3 level the coarse stage
-    // and its 120 BPM prior choose; the refine keeps the level it is given. Known limit.)
+    // to a 0.5-grid neighbour. The metrical level is the coarse stage's (70, 77 and 88 read
+    // double, 160 half: one ÷2/×2 tap); the number itself must be exact. 180 is the case
+    // below, a known wrong level.
     for (const double bpm : { 70.0, 77.0, 84.0, 88.0, 93.0, 99.0, 104.0, 110.0, 117.0, 128.0, 133.0, 140.0, 151.0, 160.0, 171.0, 176.0 })
     {
         const auto kind = bpm < 100.0 ? Kind::boomBap : bpm < 125.0 ? Kind::house : Kind::trap;
@@ -209,6 +210,74 @@ TEST_CASE ("bpm estimate: whole-number tempos from 70 to 180 over 200 s read exa
         INFO ("truth " << bpm << " -> " << e.bpm << " (coarse " << e.coarseBpm << ", fit " << e.fit << ", steady " << e.steady << ")");
         CHECK (exactOrOctave (e.bpm, bpm));
     }
+}
+
+// Known limit, kept visible: a trap beat at 180 reads 120, a 2:3 level the coarse stage and
+// its 120 BPM prior choose (the refine keeps the level it is given). [!shouldfail] turns red
+// the day it starts reading 180 (or 90), so this note gets updated. VERIFICATION.md START-beat.
+TEST_CASE ("bpm estimate: a trap beat at 180 reads its own tempo (known to fail: reads 120)", "[bpm][!shouldfail]")
+{
+    const auto e = estimateOf (beat (Kind::trap, 180.0, 200.0));
+    INFO ("180 -> " << e.bpm);
+    CHECK (exactOrOctave (e.bpm, 180.0));
+}
+
+namespace
+{
+/** The selftest's click: a 10 ms ping on every beat, the first on sample 0. */
+std::vector<float> clickLoop (double bpm, double seconds)
+{
+    std::vector<float> y ((size_t) (seconds * kSr), 0.0f);
+    const int len = (int) (0.01 * kSr);
+    for (double t = 0.0; t < seconds; t += 60.0 / bpm)
+    {
+        const auto s0 = (size_t) (t * kSr);
+        for (int i = 0; i < len && s0 + (size_t) i < y.size(); ++i)
+            y[s0 + (size_t) i] = (1.0f - (float) i / (float) len) * std::sin ((float) i * 0.9f);
+    }
+    return y;
+}
+} // namespace
+
+TEST_CASE ("bpm estimate: 2- and 4-bar loops whose first hit is on sample 0 read the exact tempo", "[bpm]")
+{
+    // A dropped sample-pack loop. The first hit has no frame before it, so it gives no onset;
+    // the refine once dropped every grid phase with fewer than 8 points, which threw away the
+    // true phase of a 2-bar loop and read 121 for 120 and 141 for 140. (A 2-bar trap loop at
+    // 90 reads 120, a 4:3 level the coarse stage picks on so little; not asserted.)
+    for (const double bpm : { 90.0, 120.0, 140.0 })
+        for (const int bars : { 2, 4 })
+        {
+            const double seconds = bars * 4 * 60.0 / bpm;
+            const auto check = [&] (const char* what, const std::vector<float>& y)
+            {
+                const auto e = estimateOf (y);
+                INFO (what << " " << bpm << " BPM, " << bars << " bars (" << seconds << " s) -> " << e.bpm
+                           << " (coarse " << e.coarseBpm << ", fit " << e.fit << ")");
+                CHECK (e.bpm == bpm);
+            };
+            check ("click", clickLoop (bpm, seconds));
+            check ("house", beat (Kind::house, bpm, seconds));
+            check ("bare kick", beat (Kind::sparse, bpm, seconds));
+            check ("boom bap", beat (Kind::boomBap, bpm, seconds));
+            if (bpm > 100.0) check ("trap", beat (Kind::trap, bpm, seconds));
+        }
+}
+
+TEST_CASE ("bpm estimate: a fractional tempo on a short loop is not snapped either", "[bpm]")
+{
+    // The snap window is 0.5 BPM, so 92.5 sits exactly between 92 and 93 and 123.4 is 0.4 from
+    // 123. Over 20-41 s the fit is broader than over 200 s, but those grids are still an eighth
+    // of a beat or more out by the end, and the 0.95 test refuses them.
+    for (const double bpm : { 92.5, 123.4 })
+        for (const double seconds : { 20.0, 30.0, 41.0 })
+            for (const auto kind : { Kind::boomBap, Kind::house, Kind::trap })
+            {
+                const auto e = estimateOf (beat (kind, bpm, seconds));
+                INFO ("kind " << (int) kind << ", truth " << bpm << " over " << seconds << " s -> " << e.bpm << " (fit " << e.fit << ")");
+                CHECK_FALSE (e.snapped);
+                CHECK (std::abs (e.bpm - bpm) <= 0.03);
+            }
 }
 
 TEST_CASE ("bpm estimate: a fractional tempo held steady is not snapped", "[bpm]")

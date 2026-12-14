@@ -42,9 +42,18 @@
 //      explains; otherwise it is the fit, to 0.01 BPM. Over a long beat the fit is sharp and
 //      the 95% test alone decides (a 140 grid on a 139.85 beat is half a beat out after
 //      200 s); on a short loop the fit is broad and the distance bounds it. kSnapBpm was
-//      0.2 in the first cut; 0.5 scored better on half A of the 2026-12-14 labelled corpus
-//      (exact 55 -> 57, close 7 -> 4 of 138 WAVs) and held on half B (exact 63 -> 64,
-//      octave 12 -> 14, close 14 -> 11 of 142); ~/Library/Mosh/task-evidence/2026-12-14-round2/key-bpm.
+//      0.2 in the first cut (and in the round-2 spec); 0.5 scored better on half A of the
+//      2026-12-14 labelled corpus (exact 55 -> 57, close 7 -> 4 of 138 WAVs) and held on half
+//      B (exact 63 -> 64, octave 12 -> 14, close 14 -> 11 of 142), and after the 2-bar fix
+//      below 0.2 gives 119 exact of 280 WAVs against 122; ~/Library/Mosh/task-evidence/
+//      2026-12-14-round2/key-bpm. A half-integer tempo is not snapped to a neighbour on a
+//      short span either: 92.5 and 123.4 held for 20-41 s keep their fraction (the 0.95 test
+//      refuses a grid a third of a beat out by the end), pinned in tests/test_bpm_estimate.cpp.
+//   8. SHORT LOOPS: the refine scores every phase of a grid by its mean, however many grid
+//      points it has, and needs kMinRefineBeats beats in all. A 2-bar loop whose first hit is
+//      on sample 0 has no onset for that hit; when the refine dropped phases with fewer than
+//      8 points, the true phase (7 points) lost to a faster grid with 8, and 4 s at 120 read
+//      121. Now 2- and 4-bar loops at 90, 120 and 140 read exactly.
 // Known limits: a pure steady tone (no beat at all) still reports a tempo with high
 // confidence, from window-leakage ripple in near-silent bands; real beats are unaffected.
 // The refine cannot fix a wrong metrical level (a 3:2 or 4:3 reading); the snap refuses
@@ -88,7 +97,7 @@ constexpr double kHalfSnapBelow = 90.0;  // below this, the nearest half is a ca
 constexpr double kSteadySpread = 0.01;   // stretches disagreeing by more than 1% are unsteady
 constexpr double kPulsedChunk = 0.2;     // a stretch's own autocorrelation for it to count
 constexpr double kForeignFit = 0.7;      // the whole's grid fitting a stretch this much worse than its own: another pulse
-constexpr int kMinRefineBeats = 8;
+constexpr int kMinRefineBeats = 7;      // grid beats the refine needs: a 2-bar loop, less its first hit (no frame precedes it)
 
 /** A part of the signal, and where it starts in the whole (in samples). */
 struct Segment
@@ -398,7 +407,11 @@ inline double gridFit (const std::vector<const Piece*>& pieces, double hopsPerSe
                 ++count;
             }
         }
-        if (count < kMinRefineBeats) continue;
+        // Every phase is scored, whatever its grid-point count: a gate on the count here
+        // dropped the right phase of a 2-bar loop (its last beat falls just past the
+        // envelope's end) and let a faster grid with one more point win, so a 4 s 120 BPM
+        // loop read 121. The span's length is checked once, by the caller (kMinRefineBeats).
+        if (count == 0) continue;
         const double v = acc / (double) count;
         if (v > best) { best = v; bestBeats = count; }
     }
