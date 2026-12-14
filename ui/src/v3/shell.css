@@ -920,10 +920,31 @@
 }
 /* The ruler's scroll follower: sections + ruler + marker move together under the clip. */
 .v3-shell .ruler-scroll { position: relative; will-change: transform; }
+/* The playhead's ruler handle: a 10 px grab box (centred on the position) around the green
+   triangle. It is how the green line is dragged (friends round 2); the line takes no pointer. */
 .v3-shell .ph-marker {
-  position: absolute; bottom: 0; width: 0; height: 0; margin-left: -5px; pointer-events: none;
+  position: absolute; bottom: 0; width: 10px; height: 12px; margin-left: -5px; z-index: 7;   /* over the ruler (z 5, ui/mosh.css) */
+  cursor: ew-resize; touch-action: none;
+}
+.v3-shell .ph-marker::after {
+  content: ""; position: absolute; left: 0; bottom: 0; width: 0; height: 0; pointer-events: none;
   border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 6px solid var(--accent);
 }
+/* The start marker: where play starts / Stop returns. Neutral (the text colour, never the
+   playhead's green): a thin stem down the ruler under a small square flag at its top. */
+.v3-shell .start-marker {
+  position: absolute; bottom: 0; height: 20px; width: 10px; margin-left: -5px; z-index: 6;
+  cursor: ew-resize; touch-action: none;
+}
+.v3-shell .start-marker::before {
+  content: ""; position: absolute; left: 4px; top: 0; bottom: 0; width: 1.5px; pointer-events: none;
+  background: color-mix(in srgb, var(--text) 70%, transparent);
+}
+.v3-shell .start-marker::after {
+  content: ""; position: absolute; left: 4px; top: 0; width: 6px; height: 5px; pointer-events: none;
+  background: var(--text); border-radius: 0 1px 1px 0;
+}
+.v3-shell .ph-marker[data-disabled="1"], .v3-shell .start-marker[data-disabled="1"] { cursor: default; }
 .v3-shell .ruler { cursor: pointer; }
 .v3-shell .sections { position: relative; height: 18px; background: var(--top); }
 .v3-shell .section {
@@ -1280,3 +1301,26 @@
 .v3-shell .ai-detail { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 10px; color: var(--muted); max-height: 120px; overflow-y: auto; }
 .v3-shell .ai-settings-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .v3-shell .receipt > [data-testid="v3-ai-tools-offer"] { align-self: flex-start; }
+
+/* ── the workspace notice (friends round 2) ───────────────────────────────────────────
+   lastError's bar. Its old .v2-errbar class lost its CSS with the v2 shell, so it sat
+   unstyled on the window's edge. Now: inset from the edges, wraps inside the window (never
+   wider than it), a dismiss on the right, warn-tinted for errors, calm for guard notes. */
+.v3-shell .v3-notice {
+  flex-shrink: 0; display: flex; gap: 10px; align-items: flex-start; min-width: 0;
+  margin: 6px 16px 0; padding: 7px 8px 7px 12px; border-radius: 6px;
+  font-size: 12px; line-height: 1.4; color: var(--text); overflow-wrap: anywhere;
+  max-height: 30vh; overflow-y: auto;
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+}
+.v3-shell .v3-notice[data-kind="info"] {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  border-color: var(--line);
+}
+.v3-shell .v3-notice-text { flex: 1; min-width: 0; padding-top: 1px; }
+.v3-shell .v3-notice-x {
+  flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px;
+  background: transparent; color: var(--muted); font-size: 15px; line-height: 20px; cursor: pointer;
+}
+.v3-shell .v3-notice-x:hover { color: var(--text); background: color-mix(in srgb, var(--text) 10%, transparent); }

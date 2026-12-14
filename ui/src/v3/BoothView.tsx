@@ -10,14 +10,15 @@ import { PADS, pickLeadTrack } from "./loopPads";
 import { useLoopRunner } from "./useLoopRunner";
 import { phoneStatusLine } from "./phoneStatus";
 import { outputRouteOf, setupVocalLoop, type VocalSetupIO } from "./vocalSetup";
-import { heardMonitorOf, speakerGuard, useSpeakerGuardStore } from "./speakerGuard";
+import { heardMonitorOf, requestHearOn, speakerGuard, useSpeakerGuardStore } from "./speakerGuard";
 import { InputMeter } from "./InputMeter";
 
 // The Booth is the DESKTOP phone pad: the same eleven commands, the same availability
 // model (loopPolicy.ts, a port of ui/src/phonepad/src/policy.ts), so a producer who
-// learns one has learned the other. Every pass is preserved — Keep promotes one to the
-// Lead track and rolls straight into the next, Again marks one as a redo and rewinds,
-// and neither ever deletes audio.
+// learns one has learned the other. Keep promotes a pass to the Lead track and rolls
+// straight into the next; Again deletes the pass from the song (one undo step brings it
+// back, and its recording file stays in the song's Recordings folder) and rewinds to
+// record it again. Neither ever deletes audio files.
 //
 // It does NOT create tracks on its own: entering the Booth is a navigation, not an edit,
 // so the un-engaged state offers the setup rather than performing it.
@@ -124,9 +125,18 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
 
   const toggleHearMyself = async () => {
     if (!loop?.takesTrackId) return;
-    const targetMode: "off" | "automatic" = hearingMyself ? "off" : "automatic";
-    speakerGuard.userToggled(loop.takesTrackId, targetMode === "automatic");
-    await setMonitor(loop.takesTrackId, targetMode);
+    if (hearingMyself) {
+      speakerGuard.userToggled(loop.takesTrackId, false);
+      await setMonitor(loop.takesTrackId, "off");
+      return;
+    }
+    // Over speakers: back to the chosen output when it is plugged in, else a second click.
+    const said = await requestHearOn(loop.takesTrackId, {
+      snapshot: () => useStore.getState().snapshot,
+      exec: (command, args) => exec(command, args ?? {}),
+      turnOn: async (trackId) => { await setMonitor(trackId, "automatic"); },
+    });
+    if (said.note) setNote(said.note);
   };
 
   // The same recipe the Start page runs (vocalSetup.ts): loop_setup, then Hear myself off on

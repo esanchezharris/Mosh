@@ -189,8 +189,9 @@ describe("notifyAudioImported: which import raises the suggestion", () => {
 
   it("a take recorded first does not make the beat a later one, on a track of its own", async () => {
     mountBeatSuggestHost();
-    // A scratch take on the Takes lane (a wave clip there), not announced: it was recorded.
-    const takes = snap().tracks.find((t) => t.name.includes("Takes"))!;
+    // A scratch take on the takes lane (a wave clip there), not announced: it was recorded.
+    // Found by the loop's pair, never by name (the template calls it "Recording").
+    const takes = snap().tracks.find((t) => t.id === snap().loop!.takesTrackId)!;
     await importFile("/Users/you/take 1.wav", { trackId: takes.id }, false);
     expect(snap().tracks.find((t) => t.id === takes.id)!.clips).toHaveLength(1);
     const beat = await importFile(BEAT, { newTrack: true });
@@ -224,7 +225,7 @@ describe("notifyAudioImported: which import raises the suggestion", () => {
     expect(commands().at(-1)).toBe("set_key");
     expect(tunerBefore).not.toBe("D Major");
     expect(tunerOn("Lead vocal")).toBe("D Major");
-    expect(tunerOn("Lead vocal · Takes")).toBe("D Major");
+    expect(tunerOn("Recording")).toBe("D Major");
     expect(snap().session.key).toMatchObject({ tonic: "D", mode: "major", explicit: true });
   });
 
@@ -459,7 +460,7 @@ describe("Accept", () => {
     expect(snap().session.tempo).toBe(88);
     expect(snap().session.key).toMatchObject({ tonic: "F", mode: "minor", explicit: true });
     expect(tunerOn("Lead vocal")).toBe("F Minor");
-    expect(tunerOn("Lead vocal · Takes")).toBe("F Minor");
+    expect(tunerOn("Recording")).toBe("F Minor");
     // No loop change from the pop-up.
     expect(snap().transport).toMatchObject({ looping: loopBefore.looping, loopStart: loopBefore.loopStart, loopEnd: loopBefore.loopEnd });
 
@@ -471,7 +472,7 @@ describe("Accept", () => {
     await sync();
     expect(snap().session.tempo).toBe(120);
     expect(tunerOn("Lead vocal")).toBe(tunerBefore);
-    expect(tunerOn("Lead vocal · Takes")).toBe(tunerBefore);
+    expect(tunerOn("Recording")).toBe(tunerBefore);
     expect(snap().session.key).toMatchObject({ tonic: "F", mode: "minor", explicit: true });
     expect(named("Beat").clips).toHaveLength(1);
     await mockExecute({ command: "undo", args: {} });
@@ -639,7 +640,7 @@ describe("BeatSuggestModal", () => {
     expect(q<HTMLSelectElement>("v3-beat-suggest-scale")!.value).toBe("Minor");
     expect(q("v3-beat-suggest-accept")!.textContent).toBe("Use 88 BPM, F minor");
     expect(q("v3-beat-suggest-keep")!.textContent).toBe("Keep current");
-    expect(q("v3-beat-suggest-tuner")!.textContent).toBe("The tuning on Lead vocal and Lead vocal · Takes follows this key.");
+    expect(q("v3-beat-suggest-tuner")!.textContent).toBe("The tuning on Lead vocal and Recording follows this key.");
     expect(q("v3-beat-suggest-tuned")).toBeNull();        // the beat is on Beat, which is not tuned
     expect(q("v3-beat-suggest-error")).toBeNull();
     // Focus starts on the choice that changes nothing.
@@ -773,12 +774,12 @@ describe("BeatSuggestModal", () => {
     expect(q("v3-beat-suggest-frozen")).toBeNull();
 
     // Freeze the Takes lane (the mock, like the engine, only freezes a track that holds a clip).
-    const takesId = named("Lead vocal · Takes").id;
+    const takesId = named("Recording").id;
     expect((await mockExecute<CommandResult>({ command: "add_test_tone_clip", args: { trackId: takesId, start: 0, seconds: 2 } })).ok).toBe(true);
     expect((await mockExecute<CommandResult>({ command: "freeze_track", args: { trackId: takesId } })).ok).toBe(true);
     await settle(sync);
-    expect(named("Lead vocal · Takes").frozen).toBe(true);
-    expect(q("v3-beat-suggest-frozen")!.textContent).toBe("Lead vocal · Takes is frozen, so the tuning there keeps its key.");
+    expect(named("Recording").frozen).toBe(true);
+    expect(q("v3-beat-suggest-frozen")!.textContent).toBe("Recording is frozen, so the tuning there keeps its key.");
     expect(q("v3-beat-suggest-tuner")!.textContent).toBe("The tuning on Lead vocal follows this key.");
   });
 

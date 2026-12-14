@@ -116,3 +116,39 @@ describe("V3 grid virtualization: gridMarks windowed by the visible range", () =
     expect(gridMarks(8, 40, 1, { startBeat: 0, endBeat: 8 })).toEqual(gridMarks(8, 40, 1));
   });
 });
+
+// Friends round 2: the start marker and the two drag handles. One set_transport per drag,
+// shaped by the transport's state (MoshOps.TempoProject.cpp cmdSetTransport marker/keepMarker).
+import { SCRUB_SEEK_MS, scrubArgs, startMarkerSec } from "./timeline";
+
+describe("V3 start marker + drags (scrubArgs)", () => {
+  const stopped = { playing: false, recording: false };
+  const playing = { playing: true, recording: false };
+  const recording = { playing: true, recording: true };
+  it("stopped: either handle moves the playhead and the marker together", () => {
+    expect(scrubArgs("playhead", stopped, 3.5)).toEqual({ position: 3.5 });
+    expect(scrubArgs("marker", stopped, 3.5)).toEqual({ position: 3.5 });
+  });
+  it("playing: the playhead seeks and keeps the marker; the marker moves alone", () => {
+    expect(scrubArgs("playhead", playing, 2)).toEqual({ position: 2, keepMarker: true });
+    expect(scrubArgs("marker", playing, 2)).toEqual({ marker: 2 });
+  });
+  it("recording: nothing is dragged", () => {
+    expect(scrubArgs("playhead", recording, 2)).toBeNull();
+    expect(scrubArgs("marker", recording, 2)).toBeNull();
+    expect(scrubArgs("marker", { playing: false, recording: true }, 2)).toBeNull();
+  });
+  it("clamps at the start and ignores a non-number", () => {
+    expect(scrubArgs("playhead", stopped, -4)).toEqual({ position: 0 });
+    expect(scrubArgs("marker", playing, Number.NaN)).toEqual({ marker: 0 });
+  });
+  it("draws the engine's startMarker, else the playhead (an older backend)", () => {
+    expect(startMarkerSec({ position: 7, startMarker: 2 })).toBe(2);
+    expect(startMarkerSec({ position: 7 })).toBe(7);
+    expect(startMarkerSec({ position: -1 })).toBe(0);
+  });
+  it("throttles playback seeks to about 10 Hz", () => {
+    expect(SCRUB_SEEK_MS).toBeGreaterThanOrEqual(80);
+    expect(SCRUB_SEEK_MS).toBeLessThanOrEqual(150);
+  });
+});

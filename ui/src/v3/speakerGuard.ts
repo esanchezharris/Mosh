@@ -316,6 +316,118 @@ export function speakerMuteFailedNote(outputDevice: string): string {
   return `Hear myself could not be turned off, and sound is playing through ${outputDevice || "the speakers"}. Turn HEAR off on the track before you record.`;
 }
 
+/** Is this workspace notice one of the guard's / the HEAR switch's own notes? Those are
+ *  information (role "status"), not errors; a failed mute stays an alert. */
+export function isGuardNote(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return text.startsWith("Hear myself is off: sound is playing through")
+    || text === SPEAKER_MUTE_PENDING_NOTE || text === HEADPHONES_BACK_NOTE || text === HEADPHONES_BACK_PENDING_NOTE
+    || text.startsWith("Sound is playing through ") || text.startsWith("Mosh could not switch back to ")
+    || text.startsWith("Hear myself turns ") || text.startsWith("Hear myself did not change");
+}
+/** A note that is only true while sound plays through the speakers: cleared when it stops. */
+export function isSpeakerNote(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return text.startsWith("Hear myself is off: sound is playing through") || text === SPEAKER_MUTE_PENDING_NOTE
+    || text.startsWith("Sound is playing through ") || text.startsWith("Mosh could not switch back to ");
+}
+
+// ── Turning Hear ON over speakers (friends round 2) ───────────────────────────────────
+// The owner's case: headphones replugged, Mosh still on the speakers, HEAR clicked -- and
+// the mic fed back through the speakers, because a HEAR click over speakers was the guard's
+// silent override. Now every HEAR-on goes through requestHearOn:
+//  - not on speakers: Hear goes on, as it always did;
+//  - on speakers, and the output the singer chose is plugged in (listed): re-pick it first
+//    with set_audio_device (their own choice, a machine preference), then Hear goes on once
+//    the route has left the speakers;
+//  - otherwise the first click sends nothing and says why; a second click on the same track
+//    within HEAR_CONFIRM_MS turns Hear on anyway (the old override, now deliberate).
+
+export const HEAR_CONFIRM_MS = 5000;
+
+export function hearOverSpeakersNote(outputDevice: string): string {
+  return `Sound is playing through ${outputDevice || "the speakers"}, so Hear myself would feed back. Plug in headphones, or click HEAR again to turn it on anyway.`;
+}
+export function hearRepickFailedNote(intended: string, outputDevice: string): string {
+  return `Mosh could not switch back to ${intended}; sound is still playing through ${outputDevice || "the speakers"}. Click HEAR again to turn it on anyway.`;
+}
+
+/** A first HEAR click over speakers, waiting for its confirming second click. */
+export type HearConfirm = { trackId: string; at: number } | null;
+
+export type HearOnPlan =
+  | { kind: "on"; override: boolean }
+  | { kind: "repick"; outputDevice: string }
+  | { kind: "confirm"; note: string };
+
+/** What a HEAR-on click does. `listedOutputs` is the open device type's outputs, or null
+ *  when they could not be read (then no re-pick is tried). Pure. */
+export function planHearOn(p: {
+  route: OutputRoute; outputDevice: string; intendedOutputDevice?: string;
+  listedOutputs: readonly string[] | null; pending: HearConfirm; trackId: string; now: number;
+}): HearOnPlan {
+  if (p.route !== "speakers") return { kind: "on", override: false };
+  if (p.pending && p.pending.trackId === p.trackId && p.now - p.pending.at >= 0 && p.now - p.pending.at <= HEAR_CONFIRM_MS)
+    return { kind: "on", override: true };
+  const intended = p.intendedOutputDevice ?? "";
+  if (intended && intended !== p.outputDevice && (p.listedOutputs ?? []).includes(intended))
+    return { kind: "repick", outputDevice: intended };
+  return { kind: "confirm", note: hearOverSpeakersNote(p.outputDevice) };
+}
+
+export interface HearOnIO {
+  snapshot: () => Snapshot | null;
+  /** Read-only and preference commands: list_audio_devices, set_audio_device. */
+  exec: (command: string, args?: Record<string, unknown>) => Promise<CommandResult | null>;
+  /** Turns the track's monitoring on (set_input_monitor through its usual caller). */
+  turnOn: (trackId: string) => Promise<void>;
+  now?: () => number;
+}
+
+/** The outputs of the open device type, or null. */
+async function listedOutputsOf(io: HearOnIO, audio: AudioSelection | undefined): Promise<string[] | null> {
+  const r = await io.exec("list_audio_devices", {}).catch(() => null);
+  if (!r?.ok) return null;
+  const types = (r.data as { types?: { name: string; outputs: string[] }[] } | undefined)?.types ?? [];
+  const type = types.find((t) => t.name === audio?.type) ?? types[0];
+  return type ? type.outputs : null;
+}
+
+/** A HEAR switch was clicked ON for `trackId`. Returns the note to show, or null when Hear
+ *  went on. Every HEAR-on in the app goes through here (track header, checklist, Booth). */
+export async function requestHearOn(trackId: string, io: HearOnIO): Promise<{ on: boolean; note: string | null }> {
+  const now = (io.now ?? Date.now)();
+  const audio = io.snapshot()?.audio;
+  const route = outputRouteOf(audio);
+  const store = useSpeakerGuardStore.getState();
+  const pending = store.hearConfirm;
+  const needList = route === "speakers" && !!audio?.intendedOutputDevice && audio.intendedOutputDevice !== audio.outputDevice;
+  const listedOutputs = needList ? await listedOutputsOf(io, audio) : null;
+  const plan = planHearOn({
+    route, outputDevice: audio?.outputDevice ?? "", intendedOutputDevice: audio?.intendedOutputDevice,
+    listedOutputs, pending, trackId, now,
+  });
+  const turnOn = async () => {
+    useSpeakerGuardStore.setState({ hearConfirm: null });
+    store.userToggled(trackId, true);
+    await io.turnOn(trackId);
+    return { on: true, note: null };
+  };
+  if (plan.kind === "on") return turnOn();
+  if (plan.kind === "repick") {
+    const r = await io.exec("set_audio_device", { outputDevice: plan.outputDevice }).catch(() => null);
+    const data = r?.ok ? r.data as Partial<AudioSelection> | undefined : undefined;
+    // The answer may carry the new route; otherwise trust the device it opened.
+    const after = data && (data.outputRoute || data.outputDevice) ? outputRouteOf(data)
+      : r?.ok ? outputRouteOf({ outputDevice: plan.outputDevice }) : "speakers";
+    if (after !== "speakers") return turnOn();
+    useSpeakerGuardStore.setState({ hearConfirm: { trackId, at: now } });
+    return { on: false, note: hearRepickFailedNote(plan.outputDevice, audio?.outputDevice ?? "") };
+  }
+  useSpeakerGuardStore.setState({ hearConfirm: { trackId, at: now } });
+  return { on: false, note: plan.note };
+}
+
 // ── The one instance ────────────────────────────────────────────────────────────────
 
 export interface GuardIO {
@@ -329,6 +441,8 @@ export interface SpeakerGuardStore {
   noteSeq: number;
   /** The session as last seen; `null` before the first look. */
   view: GuardView | null;
+  /** A HEAR click over speakers waiting for its confirming second click (requestHearOn). */
+  hearConfirm: HearConfirm;
   observe: (view: GuardView) => void;
   /** A Hear switch was used by hand on this track (`on`: it was turned on). */
   userToggled: (trackId: string, on: boolean) => void;
@@ -368,7 +482,7 @@ export function createSpeakerGuard(io: GuardIO) {
       }
     };
     return {
-      guard: GUARD_INITIAL, note: null, noteSeq: 0, view: null,
+      guard: GUARD_INITIAL, note: null, noteSeq: 0, view: null, hearConfirm: null,
       observe: (view) => {
         const { state, actions } = guardObserve(get().guard, view);
         set({ guard: state, view });
@@ -376,7 +490,7 @@ export function createSpeakerGuard(io: GuardIO) {
       },
       userToggled: (trackId, on) => set((s) => ({ guard: guardUserToggled(s.guard, deviceOf(trackId), on) })),
       adopt: (trackId) => set((s) => ({ guard: guardAdopt(s.guard, deviceOf(trackId), trackId) })),
-      reset: () => set({ guard: GUARD_INITIAL, note: null, view: null }),
+      reset: () => set({ guard: GUARD_INITIAL, note: null, view: null, hearConfirm: null }),
     };
   });
 }

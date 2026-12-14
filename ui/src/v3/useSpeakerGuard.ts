@@ -1,7 +1,8 @@
 import { useEffect } from "react";
 import { useStore } from "../store";
 import type { Snapshot } from "../types";
-import { guardViewOf, useSpeakerGuardStore } from "./speakerGuard";
+import { guardViewOf, isSpeakerNote, useSpeakerGuardStore } from "./speakerGuard";
+import { outputRouteOf } from "./vocalSetup";
 import { useStartMemory } from "./startMemory";
 
 // The speaker guard's one mount (RecordingSetup.tsx calls this; nothing else may). The
@@ -28,4 +29,13 @@ export function useSpeakerGuard(snapshot: Snapshot): void {
     if (useStartMemory.getState().open) useStartMemory.getState().setNote(note);
     else useStore.getState().setLastError(note);
   }, [noteSeq]);
+
+  // A speaker note is only true while sound plays through the speakers: once the output is
+  // somewhere else (headphones back, or picked by hand in Settings) it goes, whoever moved it.
+  const route = outputRouteOf(snapshot.audio);
+  useEffect(() => {
+    if (route === "speakers") return;
+    if (isSpeakerNote(useStore.getState().lastError)) useStore.getState().setLastError(null);
+    if (isSpeakerNote(useStartMemory.getState().note)) useStartMemory.getState().setNote(null);
+  }, [route]);
 }

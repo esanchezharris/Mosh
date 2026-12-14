@@ -17,7 +17,7 @@ import {
 } from "./startFlow";
 import { useStartMemory } from "./startMemory";
 import { createRecordingSong, friendlyError, startIO, startRun } from "./startSong";
-import { heardMonitorOf, speakerGuard } from "./speakerGuard";
+import { heardMonitorOf, requestHearOn, speakerGuard } from "./speakerGuard";
 import { micFromEngineError, micFromPermission, type MicReport } from "./micCheck";
 import { AUDIO_FILTERS, DROP_CAP_BYTES, formatBpm, importBeat, loopBeat, type BeatSource } from "./beatImport";
 import { acceptSuggestion, analyseBeat, proposeBeat, sessionVoiceKey } from "./beatSuggest";
@@ -39,7 +39,7 @@ import {
 // commands the rapper could run from the workspace; it adds none. Every edit goes through
 // store.exec (startSong.ts).
 //
-// The song itself (Beat, Lead vocal, Ad-libs) is made by createRecordingSong, at launch
+// The song itself (Recording, Lead vocal, Ad-libs, Beat) is made by createRecordingSong, at launch
 // (RecordingSetup.tsx) or from this panel's "New song".
 
 const STATE_LABEL: Record<CheckChoice, string> = { todo: "To do", done: "Done", skipped: "Skipped" };
@@ -460,11 +460,20 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
 
   const toggleHearMyself = () => busyWhile(async () => {
     if (!lane) return;
-    const target = hearingMyself ? "off" : "automatic";
-    // The singer's own choice: the guard no longer owns this lane's mute, and turning it ON
-    // over speakers stands the guard down until the output changes (speakerGuard.ts).
-    speakerGuard.userToggled(lane.id, target === "automatic");
-    await startIO.setMonitor(lane.id, target);
+    // The singer's own choice: the guard no longer owns this lane's mute. Turning it ON goes
+    // through requestHearOn (speakerGuard.ts): over speakers it switches back to the chosen
+    // output when that is plugged in, else it asks for a second click before feeding them.
+    if (hearingMyself) {
+      speakerGuard.userToggled(lane.id, false);
+      await startIO.setMonitor(lane.id, "off");
+      return;
+    }
+    const said = await requestHearOn(lane.id, {
+      snapshot: () => useStore.getState().snapshot,
+      exec: (command, args) => useStore.getState().exec(command, args ?? {}),
+      turnOn: async (trackId) => { await startIO.setMonitor(trackId, "automatic"); },
+    });
+    if (said.note) setNote(said.note);
   });
 
   const confirmVoice = () => {
@@ -571,7 +580,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
           <section className="check-card" data-testid="v3-check-song">
             {settingUp ? (
               <p className="set-hint" role="status" data-testid="v3-check-song-busy">
-                Setting up your song: a track for your beat, one for your lead vocal, one for ad-libs.
+                Setting up your song: a Recording lane for your takes, one for your lead vocal, one for ad-libs, and one for your beat.
               </p>
             ) : (
               <>
@@ -845,7 +854,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
         </label>
         {lead && (
           <button type="button" className="btn ghost sm" data-testid="v3-check-new-song" disabled={disabledAll || mpActive}
-            title={mpActive ? "A shared session keeps its own song" : "A new song with Beat, Lead vocal and Ad-libs tracks"}
+            title={mpActive ? "A shared session keeps its own song" : "A new song with Recording, Lead vocal, Ad-libs and Beat tracks"}
             onClick={newSong}>New song</button>
         )}
       </footer>

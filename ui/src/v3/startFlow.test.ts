@@ -567,6 +567,19 @@ describe("resolveIds / micLaneOf", () => {
     expect(resolveIds(elsewhere, { backingTrackId: "B", leadTrackId: "L", takesTrackId: null }).takesTrackId).toBeNull();
   });
 
+  // Friends round 2: the template's takes lane is now "Recording", at the top. Pairing is by
+  // id (snapshot.loop), never by name, so a song saved before the rename still works.
+  it.each([
+    ["the new template (Recording on top)", [track("T", { name: "Recording", armed: true }), track("L", { name: "Lead vocal" }), track("A", { name: "Ad-libs" }), track("B", { name: "Beat" })]],
+    ["an old song (Lead vocal · Takes under the Lead)", [track("B", { name: "Beat" }), track("L", { name: "Lead vocal" }), track("T", { name: "Lead vocal · Takes", armed: true }), track("A", { name: "Ad-libs" })]],
+  ])("%s resolves the same ids, is ready, and puts the mic on the takes lane", (_label, tracks) => {
+    const s = snap({ tracks, loop: loop({ leadTrackId: "L", takesTrackId: "T" }) });
+    const ids = resolveIds(s, none);
+    expect(ids).toEqual({ backingTrackId: "B", leadTrackId: "L", takesTrackId: "T" });
+    expect(songReady(s, ids)).toBe(true);
+    expect(micLaneOf(s, ids)?.id).toBe("T");
+  });
+
   it("drops remembered tracks that no longer exist, and answers nothing for no snapshot", () => {
     const s = snap({ tracks: [track("X", { name: "Guitar", clips: [clip("g", 0, 4)] as Track["clips"] })], loop: null });
     expect(resolveIds(s, { backingTrackId: "gone", leadTrackId: "gone", takesTrackId: "gone" })).toEqual(none);

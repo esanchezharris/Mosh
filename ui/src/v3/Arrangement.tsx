@@ -11,7 +11,7 @@ import { passedDragThreshold } from "../interaction/feel";
 import { EditorAction as EA, type Mods } from "../interaction/actions";
 import { pushEscapeHandler } from "../hooks/escapeStack";
 import { beatPx, clipBeats, clipBox, gridBeatCount, gridDensity, gridMarks, laneContentPx, secondsAtLaneX, visibleBeatWindow, type GridMark } from "./timeline";
-import { Playhead, RulerMarker } from "./Playhead";
+import { Playhead, RulerMarker, StartMarker } from "./Playhead";
 import { SectionStrip } from "./SectionStrip";
 import { isTrackLockedByOther, lockOwnerOfTrack } from "../multiplayer/sync";
 import type { Clip, Snapshot, Track } from "../types";
@@ -24,24 +24,36 @@ import { useAgentTaskLive } from "./agentTask";
 import { IconSnap, IconZoomIn, IconZoomOut } from "./icons";
 import { SNAP_DIVISIONS, type SnapDiv } from "../time";
 import { setInputMonitor } from "./vocalSetup";
-import { speakerGuard } from "./speakerGuard";
+import { isGuardNote, requestHearOn, speakerGuard } from "./speakerGuard";
 import { useStartMemory } from "./startMemory";
 import { LiveTake } from "./LiveTake";
 
 /** The track header's Hear switch: live mic through this track, on or off. Either way it
  *  is the singer's own choice now, so the speaker guard will not put back what it muted
- *  here; turning it ON over speakers also stands the guard down until the output changes
- *  (on headphones there is nothing to stand down from: the next unplug must still mute). */
+ *  here. Turning it ON goes through requestHearOn: over speakers it first switches back to
+ *  the singer's chosen output when that is plugged in, else asks for a second click before
+ *  it feeds the speakers (friends round 2). */
 export async function toggleHearTrack(track: Pick<Track, "id" | "monitor">): Promise<void> {
   const store = useStore.getState();
-  const target = track.monitor === "off" ? "automatic" : "off";
-  speakerGuard.userToggled(track.id, target === "automatic");
-  if (target === "automatic") {
-    useStartMemory.getState().setNote(null);   // the guard's "Hear myself is off" note is now stale
+  const set = async (trackId: string, target: "off" | "automatic") => {
+    const r = await setInputMonitor(store.exec, trackId, target);
+    if (r.deferred) store.setLastError(`Hear myself turns ${target === "off" ? "off" : "on"} when this take ends.`);
+    else if (!r.ok) store.setLastError(`Hear myself did not change: ${r.reason}`);
+  };
+  if (track.monitor !== "off") {
+    speakerGuard.userToggled(track.id, false);
+    await set(track.id, "off");
+    return;
   }
-  const r = await setInputMonitor(store.exec, track.id, target);
-  if (r.deferred) store.setLastError(`Hear myself turns ${target === "off" ? "off" : "on"} when this take ends.`);
-  else if (!r.ok) store.setLastError(`Hear myself did not change: ${r.reason}`);
+  const said = await requestHearOn(track.id, {
+    snapshot: () => useStore.getState().snapshot, exec: store.exec,
+    turnOn: async (trackId) => {
+      useStartMemory.getState().setNote(null);   // the guard's "Hear myself is off" note is now stale
+      if (isGuardNote(useStore.getState().lastError)) store.setLastError(null);
+      await set(trackId, "automatic");
+    },
+  });
+  if (said.note) store.setLastError(said.note);
 }
 
 const modsOf = (e: { shiftKey?: boolean; altKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }): Mods =>
@@ -231,9 +243,16 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
             onClick={() => void exec("set_track_solo", { trackId: track.id, solo: !track.solo })}>S</button>
         </div>
       </div>
-      <div className="lane" style={{ width: lanePx }} onClick={() => {
+      <div className="lane" style={{ width: lanePx }} onClick={(e) => {
         useStore.getState().setSelectedTrack(track.id);
         useStore.getState().clearSelection();
+        // A plain click on empty lane also moves the playhead there, snapped like the ruler
+        // (friends round 2: Record then starts where you clicked). Clips stop their own
+        // clicks; nothing moves mid-take or on a modified click.
+        const st = useStore.getState();
+        if (st.transport.recording || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+        const x = e.clientX - e.currentTarget.getBoundingClientRect().left - e.currentTarget.clientLeft;
+        void st.exec("set_transport", { position: st.snapTime(secondsAtLaneX(x, pxPerSec)) });
       }}>
         <LaneGrid marks={marks} />
         {clips.map((clip) => (
@@ -508,6 +527,7 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
           <div className="ruler-scroll" ref={rulerRef} style={{ width: lanePx }}>
             <SectionStrip sections={snapshot.sections} tempo={snapshot.session.tempo} pxPerSec={pxPerSec} />
             <Ruler marks={marks} widthPx={lanePx} pxPerSec={pxPerSec} beatLabels={beatLabels} />
+            {tracks.length > 0 && <StartMarker />}
             {tracks.length > 0 && <RulerMarker />}
           </div>
         </div>

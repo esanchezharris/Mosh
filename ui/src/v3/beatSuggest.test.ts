@@ -421,7 +421,7 @@ describe("acceptSuggestion", () => {
     const leadBefore = await tunerOn(s.leadId);
     expect(leadBefore).not.toBe("F Minor");
     const r = await acceptSuggestion(s.io, { bpm: 88, key: F_MINOR, ids: s.ids });
-    expect(r).toEqual({ ok: true, error: null, tempoSet: true, tuned: ["Lead vocal", "Lead vocal · Takes"], skipped: [], keySet: true });
+    expect(r).toEqual({ ok: true, error: null, tempoSet: true, tuned: ["Lead vocal", "Recording"], skipped: [], keySet: true });
 
     const names = s.calls.map((c) => c.command);
     expect(names[0]).toBe("batch_begin");
@@ -466,7 +466,7 @@ describe("acceptSuggestion", () => {
     s.calls.length = 0;
 
     const r = await acceptSuggestion(s.io, { bpm: 88, key: F_MINOR, ids: s.ids });
-    expect(r).toMatchObject({ ok: true, tempoSet: false, tuned: ["Lead vocal", "Lead vocal · Takes"], keySet: true });
+    expect(r).toMatchObject({ ok: true, tempoSet: false, tuned: ["Lead vocal", "Recording"], keySet: true });
     const names = s.calls.map((c) => c.command);
     expect(names).not.toContain("set_tempo");
     expect(names[0]).toBe("batch_begin");
@@ -534,7 +534,7 @@ describe("acceptSuggestion", () => {
     await s.io.run("get_snapshot");
     s.calls.length = 0;
     const r = await acceptSuggestion(s.io, { bpm: 88, key: F_MINOR, ids: s.ids });
-    expect(r).toEqual({ ok: true, error: null, tempoSet: true, tuned: ["Lead vocal · Takes"], skipped: ["Lead vocal"], keySet: true });
+    expect(r).toEqual({ ok: true, error: null, tempoSet: true, tuned: ["Recording"], skipped: ["Lead vocal"], keySet: true });
     expect(s.calls.some((c) => c.command === "set_plugin_param" && c.args!.trackId === s.leadId)).toBe(false);
     expect(await tunerOn(s.leadId)).toBe(leadBefore);
     expect(await tunerOn(s.takesId)).toBe("F Minor");
@@ -582,7 +582,7 @@ describe("acceptSuggestion", () => {
     const s = await song((call) => (call.command === "set_key" ? "tonic must be one of the voice.js NOTE_PC names (C..B incl. enharmonics)" : null));
     const r = await acceptSuggestion(s.io, { bpm: 88, key: F_MINOR, ids: s.ids });
     expect(r).toMatchObject({ ok: false, error: expect.stringContaining("tonic must be"), tempoSet: true, keySet: false });
-    expect(r.tuned).toEqual(["Lead vocal", "Lead vocal · Takes"]);
+    expect(r.tuned).toEqual(["Lead vocal", "Recording"]);
     expect(s.calls.map((c) => c.command)).not.toContain("undo");
     expect((await snap()).session.tempo).toBe(88);
   });
