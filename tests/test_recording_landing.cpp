@@ -573,3 +573,52 @@ TEST_CASE ("the monitor mode a track reports: its input, else what is queued, el
     REQUIRE (reportedMonitorMode<Mode> (Mode::on, Mode::off, Mode::off, Mode::automatic) == Mode::on);
     REQUIRE (reportedMonitorMode<Mode> (Mode::automatic, none, Mode::off, Mode::off) == Mode::automatic);
 }
+
+// ── Friends round 2: Again deletes the pass; Record starts where the producer seeked ──
+TEST_CASE ("again: the last/review ids that named the deleted pass move to the newest survivor", "[recording][loop-again]")
+{
+    using mosh::recording::LoopPassRef;
+    using mosh::recording::loopIdsAfterDelete;
+    const std::vector<LoopPassRef> survivors { { "p1", 1 }, { "p3", 3 }, { "p2", 2 } };
+
+    SECTION ("both named the deleted pass: both move to the newest by capture order, not list order")
+    {
+        const auto ids = loopIdsAfterDelete (survivors, "p4", "p4", "p4");
+        CHECK (ids.lastId == "p3");
+        CHECK (ids.reviewId == "p3");
+    }
+    SECTION ("an id naming another pass is left as the producer pointed it")
+    {
+        const auto ids = loopIdsAfterDelete (survivors, "p4", "p4", "p1");
+        CHECK (ids.lastId == "p3");
+        CHECK (ids.reviewId == "p1");
+    }
+    SECTION ("the deleted pass in the survivors list (called before removal) is never chosen")
+    {
+        const std::vector<LoopPassRef> withDeleted { { "p1", 1 }, { "p9", 9 } };
+        const auto ids = loopIdsAfterDelete (withDeleted, "p9", "p9", "p9");
+        CHECK (ids.lastId == "p1");
+        CHECK (ids.reviewId == "p1");
+    }
+    SECTION ("nothing survives: both are cleared")
+    {
+        const auto ids = loopIdsAfterDelete ({}, "p1", "p1", "p1");
+        CHECK (ids.lastId.isEmpty());
+        CHECK (ids.reviewId.isEmpty());
+    }
+    SECTION ("unset ids stay unset")
+    {
+        const auto ids = loopIdsAfterDelete (survivors, "p1", {}, {});
+        CHECK (ids.lastId.isEmpty());
+        CHECK (ids.reviewId.isEmpty());
+    }
+}
+
+TEST_CASE ("record from the playhead: a marker-moving seek moves the loop cursor, only when it may", "[recording][loop-seek]")
+{
+    using mosh::recording::loopCursorFollowsSeek;
+    CHECK (loopCursorFollowsSeek (/*recording=*/ false, /*engaged=*/ true,  /*markerMoved=*/ true));
+    CHECK_FALSE (loopCursorFollowsSeek (true,  true,  true));    // a pass in flight owns the cursor
+    CHECK_FALSE (loopCursorFollowsSeek (false, false, true));    // no loop pair, no cursor
+    CHECK_FALSE (loopCursorFollowsSeek (false, true,  false));   // keepMarker playhead drag
+}

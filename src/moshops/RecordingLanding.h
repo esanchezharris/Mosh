@@ -3,6 +3,7 @@
 #include <juce_core/juce_core.h>
 
 #include <optional>
+#include <vector>
 
 namespace mosh::recording
 {
@@ -115,6 +116,44 @@ inline LoopStopRoute loopStopRoute (bool recording, bool passInFlight, bool play
     if (recording)
         return passInFlight ? LoopStopRoute::finalizePass : LoopStopRoute::landTake;
     return playing ? LoopStopRoute::stopPlayback : LoopStopRoute::nothing;
+}
+
+/** AGAIN DELETES THE PASS (friends round 2, 2026-12-14). The loop's last/review ids are
+    preferences that name a pass; once Again has removed one, an id still naming it would
+    keep the Booth's and the phone's Again/Review buttons live against a clip that is gone.
+    Each id that named the deleted pass moves to the NEWEST surviving pass (capture order,
+    which is what "Part N" means), or is cleared (empty) when none survives. An id that named
+    some other pass is left exactly as it was: the producer pointed at that one. */
+struct LoopPassRef { juce::String id; int order = 0; };
+struct LoopIdsAfterDelete { juce::String lastId, reviewId; };
+
+inline LoopIdsAfterDelete loopIdsAfterDelete (const std::vector<LoopPassRef>& survivors,
+                                              const juce::String& deletedId,
+                                              const juce::String& lastId,
+                                              const juce::String& reviewId)
+{
+    juce::String newest;
+    int newestOrder = 0;
+    for (const auto& pass : survivors)
+        if (pass.id.isNotEmpty() && pass.id != deletedId && (newest.isEmpty() || pass.order > newestOrder))
+        {
+            newest = pass.id;
+            newestOrder = pass.order;
+        }
+    auto repoint = [&] (const juce::String& id) { return id == deletedId ? newest : id; };
+    return { repoint (lastId), repoint (reviewId) };
+}
+
+/** RECORD STARTS WHERE THE PRODUCER PUT THE PLAYHEAD (friends round 2). A Mac seek that
+    moves the insert marker (the ruler, a lane click, to_start, a start-marker drag) also
+    moves the loop's listening start, so the strip's Record, the phone's Put Me In and the
+    Booth all start there. Never while recording (the pass in flight owns the cursor), and
+    only once a loop pair exists (an unpaired project has no cursor to move). A playhead drag
+    while playing that keeps the marker (keepMarker) is not a marker move, so it does not
+    follow: the stop returns to the marker, and the cursor is already there. */
+inline bool loopCursorFollowsSeek (bool recording, bool engaged, bool markerMoved)
+{
+    return markerMoved && engaged && ! recording;
 }
 
 /** loop_stop's receipt: the one sentence the Booth and the phone show. It never says
