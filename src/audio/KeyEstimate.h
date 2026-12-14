@@ -27,8 +27,8 @@
 // the scale and the profile picks the tonic within it. Relative keys share a scale, so the
 // profile alone chooses between them, as before. Measured on the owner's 300 labelled loops
 // and beats (2026-12-14; filename keys, A/B halves by manifest order): exact or relative went
-// from 61 to 75 of 150 on half A (where the weight was chosen) and 73 to 82 on half B, with
-// "sure" answers right 71 % of the time instead of 60 %.
+// from 61 to 73 of 150 on half A (where the weight was chosen) and 73 to 82 on half B, with
+// "sure" answers right 70 % of the time instead of 60 %.
 //
 // Why the gate is not the correlation: the best of 24 correlations over twelve random
 // bins is typically 0.5 to 0.7, so "r below some floor" cannot tell noise from music.
@@ -69,7 +69,7 @@
 //     that moves between two keys reports a blend (often one of them, sometimes a
 //     neighbour of both).
 //   - On the owner's labelled corpus (300 files, mostly loops of 2 to 30 s, filename keys)
-//     157 get the labelled key or its relative, 50 give no key (vocals that glide,
+//     155 get the labelled key or its relative, 50 give no key (vocals that glide,
 //     one-shots, drum stems) and the rest are a fifth off or wrong. The unit tests are synthesised; whether
 //     the key is right on a real beat by ear is the owner's START-key row.
 
