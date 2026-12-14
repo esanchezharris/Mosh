@@ -3894,4 +3894,101 @@ void MoshOps::ensureDefaultInstrument (te::AudioTrack& track, bool drum)
     }
 }
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Out-of-process hosting (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md, slice S1).
+//
+// None of these three is an edit to the song, so none opens a transaction and all three
+// are honestly undoable:false: a restart only replaces the helper process (the restored
+// state and parameter values are the ones the Edit already holds), and the hosting mode
+// is a machine preference for plug-ins loaded from now on.
+
+namespace
+{
+juce::var sandboxResult (te::Plugin& plugin)
+{
+    auto* data = new juce::DynamicObject();
+    data->setProperty ("plugin", plugin.getName());
+    if (auto* ext = dynamic_cast<te::ExternalPlugin*> (&plugin))
+        data->setProperty ("sandbox", mosh::sandbox::describe (ext->getAudioPluginInstance()));
+    return juce::var (data);
+}
+} // namespace
+
+juce::var MoshOps::restartSandboxedPlugin (const juce::String& name, te::Plugin* plugin, const juce::var& args)
+{
+    auto* ext = dynamic_cast<te::ExternalPlugin*> (plugin);
+    if (ext == nullptr) return errResult (name, "no plugin");
+    const auto error = mosh::sandbox::restart (ext->getAudioPluginInstance());
+    if (error.isNotEmpty()) return errResult (name, error);
+    logLine (name, args, true, {}, false);
+    return okResult (name, sandboxResult (*plugin));
+}
+
+juce::var MoshOps::cmdRestartPlugin (const juce::var& args)
+{
+    return restartSandboxedPlugin ("restart_plugin",
+                                   findPlugin (args.getProperty ("trackId", var()).toString(),
+                                               (int) args.getProperty ("index", -1)),
+                                   args);
+}
+
+juce::var MoshOps::cmdRestartMasterPlugin (const juce::var& args)
+{
+    return restartSandboxedPlugin ("restart_master_plugin",
+                                   findMasterPlugin ((int) args.getProperty ("index", -1)), args);
+}
+
+juce::var MoshOps::cmdSetPluginHosting (const juce::var& args)
+{
+    mosh::sandbox::HostingMode mode;
+    if (! mosh::sandbox::parseHostingMode (args.getProperty ("mode", var()).toString(), mode))
+        return errResult ("set_plugin_hosting", "mode must be inProcess or sandboxEffects");
+    if (mode == mosh::sandbox::HostingMode::sandboxEffects && ! mosh::sandbox::available())
+        return errResult ("set_plugin_hosting", "plug-in sandboxing needs macOS 14.4 or later");
+    if (! eng.pluginHostingFile().replaceWithText (mosh::sandbox::toString (mode)))
+        return errResult ("set_plugin_hosting", "could not save the setting");
+    mosh::sandbox::setHostingMode (mode);
+    logLine ("set_plugin_hosting", args, true, {}, false);
+    emitSnapshotInvalidated();
+    return okResult ("set_plugin_hosting", pluginHostingToVar());
+}
+
+juce::var MoshOps::pluginHostingToVar()
+{
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("mode", mosh::sandbox::toString (mosh::sandbox::hostingMode()));
+    o->setProperty ("available", mosh::sandbox::available());
+    // Applies to plug-ins loaded (or reopened) after the change; loaded ones keep their host.
+    o->setProperty ("appliesTo", "newly loaded plugins");
+    return juce::var (o);
+}
+
+// The supervisor reports a state change (running / late / restarting / stopped) on the
+// message thread; this finds which slot holds that instance and tells the UI.
+void MoshOps::onSandboxStateChanged (juce::AudioPluginInstance& inst)
+{
+    auto describeSlot = [&] (te::Plugin& plugin, const juce::String& trackId, int index)
+    {
+        auto* p = new juce::DynamicObject();
+        if (trackId.isNotEmpty()) p->setProperty ("trackId", trackId);
+        else                      p->setProperty ("master", true);
+        p->setProperty ("index", index);
+        p->setProperty ("name", plugin.getName());
+        p->setProperty ("sandbox", mosh::sandbox::describe (&inst));
+        emit ("plugin_sandbox_state", juce::var (p));
+        emitSnapshotInvalidated();
+    };
+    for (auto* track : te::getAudioTracks (eng.edit()))
+    {
+        auto plugins = track->pluginList.getPlugins();
+        for (int i = 0; i < plugins.size(); ++i)
+            if (auto* ext = dynamic_cast<te::ExternalPlugin*> (plugins[i].get()); ext != nullptr && ext->getAudioPluginInstance() == &inst)
+                return describeSlot (*ext, track->itemID.toString(), i);
+    }
+    auto master = eng.edit().getMasterPluginList().getPlugins();
+    for (int i = 0; i < master.size(); ++i)
+        if (auto* ext = dynamic_cast<te::ExternalPlugin*> (master[i].get()); ext != nullptr && ext->getAudioPluginInstance() == &inst)
+            return describeSlot (*ext, {}, i);
+}
 } // namespace mosh

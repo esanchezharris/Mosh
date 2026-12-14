@@ -14,6 +14,7 @@
 #include "engine/SessionPaths.h"
 #include "moshops/MoshOps.h"
 #include "plugins/hosting/Vst3ScanWorker.h"
+#include "plugins/hosting/sandbox/SandboxHelper.h"
 #include "state/ProjectName.h"
 #include "remote/RemoteCompanionServer.h"
 #include "brain/BrainProxy.h"
@@ -85,6 +86,23 @@ public:
 
     void initialise (const juce::String& commandLine) override
     {
+        // Plug-in sandbox helper (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md §3): this
+        // launch hosts ONE third-party plug-in for the Mosh that spawned it. It is
+        // dispatched BEFORE the crash handler below, which is not signal-safe and counts a
+        // launch with a heartbeat: a plug-in crash in a helper keeps macOS's default
+        // behaviour (the system writes the report) and sends no telemetry. No engine,
+        // MoshOps or window is ever built in a helper.
+        if (const auto args = juce::JUCEApplicationBase::getCommandLineParameterArray();
+            mosh::sandbox::isPluginHostCommand (args))
+        {
+            if (const int rc = mosh::sandbox::startPluginHost (args); rc != 0)
+            {
+                setApplicationReturnValue (rc);
+                quit();
+            }
+            return;
+        }
+
         // Crash/telemetry module (src/telemetry/, opt-in, privacy-respecting — see
         // docs/telemetry/PRIVACY.md). Installed as the very first statement so it
         // covers as much of the app's lifetime as possible. This is the ONE line

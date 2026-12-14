@@ -155,6 +155,21 @@ export function SettingsModal({ snapshot }: { snapshot: Snapshot }) {
 
           <AiToolsSettings />
 
+          {snapshot.pluginHosting?.available && (
+            <div className="set-sec">
+              <div className="set-label">Plug-ins</div>
+              <label className="set-row" data-testid="v3-plugin-hosting"
+                title="Run third-party VST3 effects in their own process: if one crashes or hangs, Mosh keeps playing and restarts it. Applies to effects loaded or reopened after the change.">
+                <span>Third-party effects</span>
+                <select value={snapshot.pluginHosting.mode}
+                  onChange={(e) => void useStore.getState().exec("set_plugin_hosting", { mode: e.target.value }).then(() => useStore.getState().refresh())}>
+                  <option value="inProcess">Inside Mosh</option>
+                  <option value="sandboxEffects">Own process</option>
+                </select>
+              </label>
+            </div>
+          )}
+
           <EngineSettings snapshot={snapshot} />
           <AudioRouting snapshot={snapshot} />
           <ProjectSettings snapshot={snapshot} />

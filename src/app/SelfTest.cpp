@@ -2,6 +2,7 @@
 #include "selftest/MultiplayerAudioRefSelfTest.h"
 #include "selftest/RecordingTargetSelfTest.h"
 #include "selftest/StartFlowSelfTest.h"
+#include "selftest/PluginSandboxSelfTest.h"
 #include "selftest/UserPresetSelfTest.h"
 #include "selftest/MoshGateSelfTest.h"
 #include "selftest/MoshOttSelfTest.h"
@@ -20764,6 +20765,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // Tuned Lead project. Opens its own vocal-template project, so it runs here, after the
     // preset sections, equally unable to shift ids earlier sections assert on.
     runStartFlowSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Out-of-process hosting, S1: the fixture in a real helper process; null against
+    // in-process, crash, hang, reopen, restart budget. Opens its own project.
+    runPluginSandboxSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });

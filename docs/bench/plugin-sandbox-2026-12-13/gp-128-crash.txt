@@ -1,0 +1,28 @@
+17:07  up 45 days, 28 mins, 1 user, load averages: 7.99 8.46 10.11
+plugin  /Library/Audio/Plug-Ins/VST3/Cradle The God Particle.vst3
+rate    48000 Hz, block 128 (period 2666.7 us), 7500 blocks per phase, spin 0 us
+
+[inproc]
+  processBlock               mean   162.7 us  p50   111.3  p99   590.3  p99.9   679.7  max    708.0  (>25% of period: 11, >period: 0 of 7500)
+  CPU: audio thread 6.42% of a core, whole process 9.16%
+  plug-in footprint in this process: 26.7 MB
+
+[oop]  helper start-up (spawn -> plug-in ready): 204.1 ms
+  round trip (host view)     mean   157.4 us  p50   116.0  p99   614.7  p99.9   723.6  max    796.6  (>25% of period: 39, >period: 0 of 7500)
+  processBlock in helper     mean   141.5 us  p50   104.0  p99   569.8  p99.9   658.8  max    691.3  (>25% of period: 4, >period: 0 of 7500)
+  hand-off overhead          mean    15.9 us  p50    12.2  p99    65.5  p99.9    82.7  max    105.2  (>25% of period: 0, >period: 0 of 7500)
+  blocks that missed their deadline (passed dry): 0
+  CPU: host audio thread 0.65%, host process 2.03%, helper audio thread 5.60%, helper process 7.82%
+  helper process footprint: 28.6 MB
+
+[null]  5 s, in-process vs helper on identical input
+  largest sample difference 0 (-240.0 dBFS), dry blocks 0; in peak 0.261, out peak 0.896, largest change the plug-in made 1.087
+
+[fault: crash at 2.0 s, stall limit 300 ms]
+  first dry block          +2.6 ms
+  old helper reaped        3.9
+  old helper SIGKILLed     (not needed)
+  new helper ready         169.9 ms after spawn
+  state restored, live     +178.0 ms
+  restarts 1, dry blocks 67 (178.7 ms of dry signal), driver kept time throughout
+  last 1 s, in-process vs restored helper: largest difference 0.143 (-16.9 dBFS)

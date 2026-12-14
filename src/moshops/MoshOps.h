@@ -619,6 +619,13 @@ private:
     juce::var cmdSetTrackAutomationMode (const juce::var& args);
     juce::var cmdWriteAutomationCurve   (const juce::var& args);
     juce::var cmdOpenPluginEditor (const juce::var& args);
+    // Out-of-process hosting, S1 (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md): undoable:false.
+    juce::var cmdRestartPlugin       (const juce::var& args);
+    juce::var cmdRestartMasterPlugin (const juce::var& args);
+    juce::var cmdSetPluginHosting    (const juce::var& args);
+    juce::var restartSandboxedPlugin (const juce::String& name, te::Plugin*, const juce::var& args);
+    juce::var pluginHostingToVar();
+    void onSandboxStateChanged (juce::AudioPluginInstance&);
     juce::var cmdAddMidiClip    (const juce::var& args);
     juce::var cmdAddDrumPattern (const juce::var& args);  // DRM-002: whole grid, one command
     juce::var cmdTranscribeClip (const juce::var& args);  // audio->MIDI (Basic Pitch)
