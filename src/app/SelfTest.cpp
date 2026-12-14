@@ -12496,10 +12496,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         auto sc = cmd (ops, "add_test_tone_clip", objN ({{ "trackId", st }, { "seconds", 4.0 }, { "freq", 220.0 }}))["data"]
                       .getProperty ("clipId", var()).toString();
         const double clipStart = [&] {
-            for (auto& t : *ops.snapshot().getProperty ("tracks", var()).getArray())
-                if (auto* cs = t.getProperty ("clips", var()).getArray())
-                    for (auto& c : *cs)
-                        if (c.getProperty ("id", var()).toString() == sc) return (double) c.getProperty ("start", -1.0);
+            // Hold the snapshot: ranging over a temporary's array would dangle.
+            const auto snap = ops.snapshot();
+            if (auto* tracks = snap.getProperty ("tracks", var()).getArray())
+                for (auto& t : *tracks)
+                    if (auto* cs = t.getProperty ("clips", var()).getArray())
+                        for (auto& c : *cs)
+                            if (c.getProperty ("id", var()).toString() == sc) return (double) c.getProperty ("start", -1.0);
             return -1.0;
         }();
         check (sc.isNotEmpty() && clipStart >= 0.0, "preview_scale: fixture clip exists");
@@ -15517,7 +15520,10 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             }
             return f;
         };
-        auto clickFile = makeClickWav (120.0, 4.0, "click120.wav");
+        // 8 s (16 beats): the exact-tempo checks below need more than two bars. A 4 s loop
+        // whose first hit is on sample 0 reads 121, because that hit has no frame before it
+        // (an onset lead-in fixed it but cost the real-music corpus; see the round-2 report).
+        auto clickFile = makeClickWav (120.0, 8.0, "click120.wav");
         check (clickFile.existsAsFile(), "detect: synthesized a 120bpm click WAV");
         auto imp = cmd (ops, "import_clip", objN ({{ "trackId", st }, { "file", clickFile.getFullPathName() }}));
         check (ok (imp), "detect: import click track ok");
