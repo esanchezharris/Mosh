@@ -1,0 +1,24 @@
+[fault: crash at 2.0 s, stall limit 300 ms; restore = state taken right after setup only]
+  first dry block          +4.9 ms
+  old helper reaped        2.4
+  old helper SIGKILLed     (not needed)
+  new helper ready         183.6 ms after spawn
+  state restored, live     +189.0 ms
+  restarts 1, dry blocks 36 (192.0 ms of dry signal), driver kept time throughout
+  last 1 s, in-process vs restored helper: largest difference 0.143 (-16.9 dBFS)
+[fault: crash at 2.0 s, stall limit 300 ms; restore = state taken 1 s in only]
+  first dry block          +5.2 ms
+  old helper reaped        4.3
+  old helper SIGKILLed     (not needed)
+  new helper ready         209.4 ms after spawn
+  state restored, live     +218.5 ms
+  restarts 1, dry blocks 42 (224.0 ms of dry signal), driver kept time throughout
+  last 1 s, in-process vs restored helper: largest difference 0 (-240.0 dBFS)
+[fault: crash at 2.0 s, stall limit 300 ms; restore = state taken right after setup + parameter values re-applied]
+  first dry block          +5.8 ms
+  old helper reaped        0.7
+  old helper SIGKILLed     (not needed)
+  new helper ready         196.1 ms after spawn
+  state restored, live     +200.1 ms
+  restarts 1, dry blocks 38 (202.7 ms of dry signal), driver kept time throughout
+  last 1 s, in-process vs restored helper: largest difference 0 (-240.0 dBFS)

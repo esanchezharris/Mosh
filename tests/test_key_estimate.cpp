@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -252,10 +253,11 @@ TEST_CASE ("key estimate: the profile rotation, on hand-made pitch-class profile
         CHECK (b.tonic == tonic);
         CHECK (b.minor);
         CHECK (b.confidence > 0.999);
-        // The margin is against the best key that is NOT the relative: C major's own
-        // relative (A minor) correlates at about 0.65, the next best key lower.
-        CHECK (a.margin > 1.0 - detail::correlate (major, kMinorProfile, (tonic + 9) % 12));
-        CHECK (b.margin > 1.0 - detail::correlate (minor, kMajorProfile, (tonic + 3) % 12));
+        // The margin is against the best key that is NOT the relative (which shares the
+        // scale), on the weighted scores: about 0.16 for a major profile and 0.21 for a
+        // minor one, well clear of the card's "sure" margin (beatSuggest.ts, 0.05).
+        CHECK (a.margin > 0.15);
+        CHECK (b.margin > 0.15);
     }
     // An empty or flat profile names no key.
     CHECK (detail::keyOfChroma ({}).tonic == -1);
@@ -636,6 +638,69 @@ TEST_CASE ("key estimate: one sustained note reports that note", "[key]")
         INFO ("note " << kNames[midi % 12] << " heard as " << name (e));
         CHECK (e.tonic == midi % 12);
     }
+}
+
+/** A single-note line, one note at a time, over and over: (semitones over the tonic, seconds). */
+static std::vector<float> melodyLine (int tonic, std::initializer_list<std::pair<int, double>> notes, double sr = 44100.0,
+                               double seconds = 14.4)
+{
+    std::vector<float> y ((size_t) (seconds * sr), 0.0f);
+    for (double at = 0.0; at < seconds;)
+        for (const auto& [step, length] : notes)
+        {
+            if (at >= seconds) break;
+            tone (y, sr, 60 + tonic + step, at, length, 0.3, 440.0);
+            at += length;
+        }
+    return y;
+}
+
+// The commonest miss on the owner's loops (2026-12-14): a line that dwells on its fifth
+// was read as the key a fifth up, by the profile alone, although the line plays the one
+// note that key does not have. The scale term (kScaleWeight) puts it back.
+TEST_CASE ("key estimate: a melody that dwells on its fifth keeps its own key", "[key]")
+{
+    for (int tonic = 0; tonic < 12; ++tonic)
+    {
+        // Minor: the fifth held, then down the scale through the flat sixth.
+        const auto m = keyOf (melodyLine (tonic, { { 7, 1.35 }, { 8, 0.45 }, { 7, 0.9 }, { 5, 0.45 }, { 3, 0.45 },
+                                                   { 2, 0.45 }, { 0, 0.45 }, { 10, 0.45 } }));
+        INFO ("minor line on " << kNames[tonic] << ", heard " << name (m));
+        CHECK (m.tonic == tonic);
+        CHECK (m.minor);
+        // Major: the fifth held, then down through the fourth.
+        const auto M = keyOf (melodyLine (tonic, { { 7, 1.35 }, { 5, 0.45 }, { 7, 0.9 }, { 4, 0.45 }, { 2, 0.45 },
+                                                   { 0, 0.45 }, { 11, 0.45 } }));
+        INFO ("major line on " << kNames[tonic] << ", heard " << name (M));
+        CHECK (M.tonic == tonic);
+        CHECK_FALSE (M.minor);
+    }
+}
+
+TEST_CASE ("key estimate: the scale decides between keys a fifth apart, the profile within a scale", "[key]")
+{
+    using namespace mosh::key;
+    // An A minor fragment, weighted as the line above folds: E far the loudest, every other
+    // note of A minor present, F (A minor's flat sixth, not in E minor) as loud as the rest.
+    // C C# D D# E F F# G G# A A# B
+    const std::array<double, 12> fragment { 0.09, 0, 0.10, 0, 0.47, 0.09, 0, 0.07, 0, 0.08, 0, 0.10 };
+    // The profile alone prefers E minor (E is its tonic) ...
+    CHECK (detail::correlate (fragment, kMinorProfile, 4) > detail::correlate (fragment, kMinorProfile, 9));
+    // ... the weighted score does not.
+    const auto e = detail::keyOfChroma (fragment);
+    INFO ("heard " << name (e));
+    CHECK (e.tonic == 9);
+    CHECK (e.minor);
+    // Confidence is still the chosen key's own profile correlation; the margin is on the
+    // weighted scores, against the best key that is not the relative.
+    CHECK (e.confidence == detail::correlate (fragment, kMinorProfile, 9));
+    double other = -1.0;
+    for (int k = 0; k < 24; ++k)
+        if (k != 12 + 9 && k != 0) other = std::max (other, detail::keyScore (fragment, k));
+    CHECK (std::abs (e.margin - (detail::keyScore (fragment, 12 + 9) - other)) < 1.0e-12);
+    // Relative keys share a scale: the scale term is the same for both, so A minor against
+    // C major is the profile's call alone.
+    CHECK (detail::correlate (fragment, kMajorScale, 0) == detail::correlate (fragment, kMajorScale, (9 + 3) % 12));
 }
 
 TEST_CASE ("key estimate: i-VI-VII gives the key or its relative major", "[key]")

@@ -132,6 +132,8 @@ public:
         the read-only dir a not-yet-written catalog is seeded from (empty when this
         engine owns the machine-wide copy). See sessionpaths::resolvePluginStateDirs. */
     juce::File pluginStateDir() const { return pluginStateDirectory; }
+    /** The plug-in hosting setting (inProcess | sandboxEffects), one line of text. */
+    juce::File pluginHostingFile() const { return pluginStateDirectory.getChildFile ("plugin-hosting.txt"); }
     juce::File pluginSeedDir()  const { return pluginSeedDirectory; }
 
     /** Attach the Edit to the audio device so the transport can play (01 §5). */

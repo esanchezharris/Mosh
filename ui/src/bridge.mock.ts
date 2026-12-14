@@ -842,7 +842,7 @@ function applyMockLoopArgs(next: Transport, args: Record<string, unknown>): void
   }
 }
 
-const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_recording", "set_input_monitor", "undo", "redo", "jump_to_history", "save", "reload", "new_project", "render_layer", "reset_render_layer", "open_plugin_editor", "export_audio", "mark_take", "import_training_source", "approve_training_source", "build_training_corpus", "submit_training_job", "cancel_training_job", "import_lora_adapter", "get_rhymes", "render_lora_take", "promote_lora_checkpoint", "save_track_preset", "delete_track_preset", "set_default_track_preset",
+const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_recording", "set_input_monitor", "undo", "redo", "jump_to_history", "save", "reload", "new_project", "render_layer", "reset_render_layer", "open_plugin_editor", "restart_plugin", "restart_master_plugin", "set_plugin_hosting", "export_audio", "mark_take", "import_training_source", "approve_training_source", "build_training_corpus", "submit_training_job", "cancel_training_job", "import_lora_adapter", "get_rhymes", "render_lora_take", "promote_lora_checkpoint", "save_track_preset", "delete_track_preset", "set_default_track_preset",
   "complete_lyrics", "fill_lyric_gap", "suggest_next_line", "regenerate_lyric",
   "cancel_lyric_job", "reject_lyric_proposal", "analyze_lyrics", "get_lyric_corpus_stats",
   "agent_memory_write", "agent_memory_delete", "agent_memory_clear",
@@ -5846,6 +5846,15 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       invalidate(); return ok(command, { key, value });
     }
     case "open_plugin_editor": return ok(command);
+    // Out-of-process hosting: the mock hosts nothing out of process, so there is never a
+    // sandboxed instance to restart (the native refusal, word for word).
+    case "restart_plugin": return err(command, "this plugin is not sandboxed");
+    case "restart_master_plugin": return err(command, "this plugin is not sandboxed");
+    case "set_plugin_hosting": {
+      const mode = str(args.mode);
+      if (mode !== "inProcess" && mode !== "sandboxEffects") return err(command, "mode must be inProcess or sandboxEffects");
+      return ok(command, { mode, available: true, appliesTo: "newly loaded plugins" });
+    }
 
     // Master-bus plugins — mirrors load_builtin/load_plugin/bypass_plugin/remove_plugin/
     // reorder_plugin/set_plugin_param/open_plugin_editor above one level up, on

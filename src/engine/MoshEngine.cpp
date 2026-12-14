@@ -11,6 +11,7 @@
 #include "state/TakeIdentity.h"
 #include "plugins/mixer/TrackMutePlugin.h"
 #include "plugins/MoshPluginTypes.h"
+#include "plugins/hosting/sandbox/Sandbox.h"
 #include "plugins/moshfx/MoshCompressorPlugin.h"
 #include "plugins/moshfx/MoshDelayLinePlugins.h"
 #include "plugins/moshfx/MoshFourOscPlugin.h"
@@ -411,6 +412,18 @@ MoshEngine::MoshEngine (bool openAudioDevice, bool freshSession, const juce::Str
     // (MoshPluginTypes.h). The Engine ctor has already run pluginManager->initialise(),
     // and registerBuiltInType ignores a duplicate type, so PluginHost's pass is a no-op.
     mosh::registerMoshPluginTypes (enginePtr->getPluginManager());
+
+    // Out-of-process hosting (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md): Mosh's factory
+    // goes in front of Tracktion's before the persisted Edit loads, so every
+    // ExternalPlugin instance, a reopened one included, is created through the policy.
+    // Under the default "inProcess" setting it changes nothing. The setting is a machine
+    // preference in this engine's plug-in state directory (a private one for harness runs).
+    {
+        mosh::sandbox::HostingMode mode;
+        if (mosh::sandbox::parseHostingMode (pluginHostingFile().loadFileAsString().trim(), mode))
+            mosh::sandbox::setHostingMode (mode);
+        mosh::sandbox::installFactory (enginePtr->getPluginManager());
+    }
 
     // Session directory: a stable per-app-data folder so save/reload round-trips.
     // Each harness run gets its own dir so it can't be polluted by (or clobber) a real

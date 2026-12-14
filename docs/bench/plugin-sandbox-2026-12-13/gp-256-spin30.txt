@@ -1,0 +1,19 @@
+17:11  up 45 days, 32 mins, 1 user, load averages: 6.14 7.04 9.10
+plugin  /Library/Audio/Plug-Ins/VST3/Cradle The God Particle.vst3
+rate    48000 Hz, block 256 (period 5333.3 us), 3750 blocks per phase, spin 30 us
+
+[inproc]
+  processBlock               mean   343.6 us  p50   212.7  p99  1145.8  p99.9  1225.8  max   1328.8  (>25% of period: 0, >period: 0 of 3750)
+  CPU: audio thread 6.70% of a core, whole process 9.59%
+  plug-in footprint in this process: 26.4 MB
+
+[oop]  helper start-up (spawn -> plug-in ready): 188.1 ms
+  round trip (host view)     mean   407.7 us  p50   241.3  p99  1219.0  p99.9  1292.8  max   1312.2  (>25% of period: 0, >period: 0 of 3750)
+  processBlock in helper     mean   379.2 us  p50   221.7  p99  1170.5  p99.9  1224.8  max   1231.2  (>25% of period: 0, >period: 0 of 3750)
+  hand-off overhead          mean    28.5 us  p50    21.1  p99    77.2  p99.9    91.7  max     94.1  (>25% of period: 0, >period: 0 of 3750)
+  blocks that missed their deadline (passed dry): 0
+  CPU: host audio thread 1.18%, host process 2.89%, helper audio thread 7.32%, helper process 10.07%
+  helper process footprint: 28.6 MB
+
+[null]  5 s, in-process vs helper on identical input
+  largest sample difference 0 (-240.0 dBFS), dry blocks 0; in peak 0.261, out peak 0.896, largest change the plug-in made 1.087
