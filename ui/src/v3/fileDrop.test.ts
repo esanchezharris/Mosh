@@ -11,7 +11,7 @@ import { useV3 } from "./shellState";
 import {
   __resetBeatSuggestForTests, __setBeatListenForTests, beatAmongLanded, keepBeatSuggest, mountBeatSuggestHost, setBeatIntake, useBeatSuggest,
 } from "./beatSuggestStore";
-import { __resetStartMemoryForTests } from "./startMemory";
+import { __resetStartMemoryForTests, useStartMemory } from "./startMemory";
 import { DROP_CAP_BYTES } from "./beatImport";
 import { useStore } from "../store";
 import { useTaskStore } from "../agent/loop/taskStore";
@@ -408,6 +408,25 @@ describe("routeFileDrop / routeSampleDrop", () => {
     expect(importTargetForSelection()).toEqual({ newTrack: true });
     useStore.setState({ selectedTrackId: "gone" });
     expect(importTargetForSelection()).toEqual({ newTrack: true });
+  });
+
+  it("the browser's Import button with the loop's takes lane selected: the empty Beat track, else a new track", () => {
+    const loop = { engaged: true, leadTrackId: "vox", takesTrackId: "takes" };
+    const songTracks = (beatClips: Track["clips"]) => [
+      track("takes", { name: "Recording" }), track("vox", { name: "Lead vocal" }),
+      track("adlibs", { name: "Ad-libs" }), track("song-beat", { name: "Beat", clips: beatClips }),
+    ];
+    useStartMemory.setState({ ids: { backingTrackId: "song-beat", leadTrackId: "vox", takesTrackId: "takes" } });
+    useStore.setState({ selectedTrackId: "takes", masterSelected: false, snapshot: { tracks: songTracks([]), loop } as never });
+    expect(importTargetForSelection()).toEqual({ trackId: "song-beat" });
+    // The Beat track already holds a beat: the file gets a track of its own, still not the takes lane.
+    useStore.setState({ snapshot: { tracks: songTracks([waveClip]), loop } as never });
+    expect(importTargetForSelection()).toEqual({ newTrack: true });
+    // Any other selected audio track keeps the old rule.
+    useStore.setState({ selectedTrackId: "adlibs" });
+    expect(importTargetForSelection()).toEqual({ trackId: "adlibs" });
+    useStartMemory.setState({ ids: { backingTrackId: null, leadTrackId: null, takesTrackId: null } });
+    useStore.setState({ selectedTrackId: null, snapshot: null });
   });
 
   it("the browser's Import button with the Master row selected: a new track, not the hidden selection", () => {

@@ -8,6 +8,8 @@ import { agentTaskLive } from "./agentTask";
 import { beatAmongLanded, notifyAudioImported, offerToBeatStep } from "./beatSuggestStore";
 import { DROP_CAP_BYTES, looksLikeAudioName } from "./beatImport";
 import { useV3 } from "./shellState";
+import { resolveIds } from "./startFlow";
+import { useStartMemory } from "./startMemory";
 import { secondsAtLaneX } from "./timeline";
 
 // Where a dropped audio file lands in the V3 workspace (owner rule, 2026-12-01).
@@ -277,8 +279,19 @@ export function importTargetForSelection(): { trackId: string } | { newTrack: tr
   // With the Master row selected no track is selected, so the file gets its own track.
   const target = targetTrackId(s);
   const track = target ? s.snapshot?.tracks.find((t) => t.id === target) : undefined;
-  const locked = !!track && isTrackLockedByOther(track, s.locksByLogicalId, s.mp.selfPeer);
-  return track && acceptsAudioDrop(track, locked) ? { trackId: track.id } : { newTrack: true };
+  const lockedOut = (t: Track) => isTrackLockedByOther(t, s.locksByLogicalId, s.mp.selfPeer);
+  // The loop's takes lane ("Recording", the top of a new vocal song and so selected from the
+  // start) only catches takes: a file brought in while it is selected never lands there. It
+  // goes on the song's Beat track while that is still empty, else on a track of its own
+  // (friends round 2: the first beat landed on the tuned takes lane).
+  const takesId = s.snapshot?.loop?.takesTrackId;
+  if (track && takesId && track.id === takesId) {
+    const beatId = resolveIds(s.snapshot, useStartMemory.getState().ids).backingTrackId;
+    const beat = beatId ? s.snapshot?.tracks.find((t) => t.id === beatId) : undefined;
+    return beat && beat.id !== takesId && beat.clips.length === 0 && acceptsAudioDrop(beat, lockedOut(beat))
+      ? { trackId: beat.id } : { newTrack: true };
+  }
+  return track && acceptsAudioDrop(track, lockedOut(track)) ? { trackId: track.id } : { newTrack: true };
 }
 
 /** Whether the drag in flight is a sample-browser row. Read from the module state the rows
