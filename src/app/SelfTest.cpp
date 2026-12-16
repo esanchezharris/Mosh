@@ -12162,6 +12162,22 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "RENAME-PROJECT: a case-only change is a rename (got: " + eng.editFile().getFileName() + ")");
         check (! noFileNamed ("night Drive.mosh") && noFileNamed ("Night drive.mosh"),
                "RENAME-PROJECT: ...the file on disk is spelled the new way and the old spelling is gone");
+        // On a case-sensitive disk (Linux CI; a Mac only on such a volume) the old spelling was
+        // a file of its own: it went to the Trash, and a song that differs only in case is
+        // another song, never overwritten.
+        const bool caseSensitiveDisk = ! dir.getChildFile ("NIGHT DRIVE.mosh").exists();
+        check (trashed.size() == (caseSensitiveDisk ? 1 : 0),
+               "RENAME-PROJECT: ...and only a separate old file was trashed (" + String (trashed.size()) + ", case-sensitive disk: "
+                   + (caseSensitiveDisk ? "yes" : "no") + ")");
+        if (caseSensitiveDisk)
+        {
+            const auto twin = dir.getChildFile ("NIGHT drive.mosh");
+            twin.replaceWithText ("another song");
+            const auto twinRefused = cmd (ops, "rename_project", args1 ("name", "NIGHT drive"));
+            check (! ok (twinRefused) && twin.loadFileAsString() == "another song" && ! noFileNamed ("night Drive.mosh"),
+                   "RENAME-PROJECT: a song that differs only in case is not overwritten (got: " + errOf (twinRefused) + ")");
+            twin.deleteFile();
+        }
 
         // Takes: a rename copies the song's takes into "<new name> Recordings" and leaves the
         // old folder where it is (the undo history can still bring back a take that lives only
