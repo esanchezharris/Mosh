@@ -111,8 +111,9 @@ export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO):
   // WebKit sends a whole pinch to the node it started on, also after that node has left the
   // page (a bar number the zoom thinned out, a redrawn clip), from where nothing bubbles to
   // `targets` any more. So for the length of a pinch that node is listened to itself.
+  // (While it is still there an event is heard twice; `scale` is cumulative, so the second
+  // time is a factor of 1.)
   let origin: EventTarget | null = null;
-  let handled: Event | null = null;
 
   const begin = (clientX: number) => beginZoom({ clientX, pxPerSec: io.pxPerSec(), ...io.view() });
   const step = (clientX: number, factor: number) => {
@@ -167,8 +168,6 @@ export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO):
     follow(targets.includes(e.target as HTMLElement) ? null : e.target);
   };
   const onGestureChange = (ev: Event) => {
-    if (ev === handled) return;                   // the node heard it first, now it bubbled here
-    handled = ev;
     const e = ev as GestureLike;
     e.preventDefault();
     gestureAt = now();
@@ -178,7 +177,6 @@ export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO):
     if (!held) step(e.clientX, e.scale / last);
   };
   const onGestureEnd = (ev: Event) => {
-    if (ev === handled) return;
     onGestureChange(ev);
     release();             // the session stays for the frame still to come; the next pinch starts its own
     wheelAt = -Infinity;
