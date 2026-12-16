@@ -207,3 +207,32 @@ test("'Headphones are back' leaves the notice line by itself; its ring drains, a
   await expect(notice).toContainText("Export failed");
   await expect(ring).toHaveCount(0);
 });
+
+test("the leaving notice waits for a clip drag: the rows do not move under it and the clip stays on its track", async ({ page }) => {
+  test.setTimeout(60_000);                                      // real seconds: the drag outlasts the note's six
+  await bootV3(page);
+  await page.evaluate(() => (window as unknown as { __moshStore: { setState: (s: object) => void } }).__moshStore
+    .setState({ lastError: "Headphones are back — Hear myself is on" }));
+  const notice = page.getByTestId("v3-notice");
+  await expect(notice).toBeVisible();
+  // Held near the row's lower edge, where the next row would slide up under the pointer.
+  const row = page.getByTestId("v3-track").filter({ has: page.getByTestId("v3-clip") }).first();
+  const id = (await row.getAttribute("data-track-id"))!;
+  const clip = row.getByTestId("v3-clip").first();
+  const clipId = (await clip.getAttribute("data-clip-id"))!;
+  const start = Number(await clip.getAttribute("data-clip-start"));
+  const box = (await clip.boundingBox())!;
+  const x = box.x + Math.min(60, box.width / 2), y = box.y + box.height - 6;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 78, y, { steps: 4 });
+  const top = (await row.boundingBox())!.y;
+  await page.waitForTimeout(6800);
+  await expect(notice).toBeVisible();
+  expect((await row.boundingBox())!.y).toBe(top);
+  await page.mouse.move(x + 80, y);
+  await page.mouse.up();
+  const moved = page.locator(`[data-testid="v3-track"][data-track-id="${id}"] [data-clip-id="${clipId}"]`);
+  await expect.poll(async () => Number(await moved.getAttribute("data-clip-start"))).toBe(start + 1);   // 80 px
+  await expect(notice).toHaveCount(0);                          // let go: the rest of its time, then it goes
+});

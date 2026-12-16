@@ -133,6 +133,34 @@ describe("a notice that leaves on its own", () => {
     expect(shown()).toBeNull();
   });
 
+  it("a pressed pointer anywhere holds it: its leaving would move the rows under a clip drag", () => {
+    const pointer = (type: string, buttons: number) => act(() => {
+      document.body.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { buttons }));
+    });
+    say(HEADPHONES_BACK_NOTE);
+    pass(2000);
+    pointer("pointerdown", 1);
+    expect(ringStyle().animationPlayState).toBe("paused");
+    pointer("pointermove", 1);
+    pass(30_000);
+    expect(shown()).toBe(HEADPHONES_BACK_NOTE);
+    pointer("pointerup", 0);
+    expect(ringStyle().animationPlayState).toBe("running");
+    pass(3999);
+    expect(shown()).toBe(HEADPHONES_BACK_NOTE);
+    pass(1);
+    expect(shown()).toBeNull();
+
+    // Pressed before the note came up; and a release nobody reported.
+    say(HEADPHONES_BACK_NOTE);
+    pointer("pointermove", 1);
+    pass(30_000);
+    expect(shown()).toBe(HEADPHONES_BACK_NOTE);
+    pointer("pointermove", 0);
+    pass(6000);
+    expect(shown()).toBeNull();
+  });
+
   it("never takes away what replaced it", () => {
     say(HEADPHONES_BACK_NOTE);
     pass(3000);

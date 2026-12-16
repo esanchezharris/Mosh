@@ -23,17 +23,27 @@ function LeavingRing({ count }: { count: Countdown }) {
  *  with a dismiss. The speaker guard's and the HEAR switch's notes are information (role
  *  "status", a calm tint); anything else is an error (role "alert"). "Headphones are back"
  *  needs nothing from the singer, so it leaves on its own after a few seconds; the pointer on
- *  the notice, or the keyboard on its ×, holds it. Everything else stays until dismissed. */
+ *  the notice, or the keyboard on its ×, holds it. So does a pressed pointer anywhere: the
+ *  line takes room, so its leaving moves every track row up, and a clip being dragged
+ *  sideways would land on the row that slid under it. Everything else stays until dismissed. */
 export function WorkspaceNotice({ text, guard }: { text: string; guard: boolean }) {
   useSelfDismissingNote("workspace", text, (gone) => {
     if (useStore.getState().lastError === gone) useStore.getState().setLastError(null);
   });
   const count = useNoteCountdown((s) => s.counts.workspace);
-  const on = useRef({ pointer: false, focus: false });
+  const on = useRef({ pointer: false, focus: false, pressed: false });
   const hold = (part: Partial<typeof on.current>) => {
     Object.assign(on.current, part);
-    useNoteCountdown.getState().hold("workspace", on.current.pointer || on.current.focus);
+    useNoteCountdown.getState().hold("workspace", on.current.pointer || on.current.focus || on.current.pressed);
   };
+  useEffect(() => {
+    // `buttons` on every pointer event, so a press from before the notice came up counts, and
+    // a release that was never reported (a native menu, another app) is found by the next move.
+    const onPointer = (e: PointerEvent) => hold({ pressed: e.type !== "pointercancel" && e.buttons !== 0 });
+    const types = ["pointerdown", "pointermove", "pointerup", "pointercancel"] as const;
+    for (const type of types) window.addEventListener(type, onPointer, true);
+    return () => { for (const type of types) window.removeEventListener(type, onPointer, true); };
+  }, []);
   // Dismissed under the pointer: no leave event comes, and the next notice must not start held.
   useEffect(() => () => useNoteCountdown.getState().hold("workspace", false), []);
   return (
