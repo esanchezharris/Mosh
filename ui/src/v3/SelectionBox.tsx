@@ -93,7 +93,11 @@ export function SelectionBox({ scrollerRef, frame }: {
       cancelFrame = frame(scrollTick);
     };
 
-    const onAnyDown = () => { swallowClick = false; };
+    const onAnyDown = (e: PointerEvent) => {
+      // The same pointer down again: the last press is over, though its pointer-up never came.
+      if (drag && e.pointerId === drag.pointerId) finish();
+      swallowClick = false;
+    };
     const onClick = (e: MouseEvent) => {
       if (!swallowClick || e.detail === 0) return;   // detail 0: a key press on a button
       swallowClick = false;

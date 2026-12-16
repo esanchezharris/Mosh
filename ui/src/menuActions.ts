@@ -447,7 +447,7 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
     }
     // FU-CLIP-NUDGE — fine-move every selected clip by a fixed increment: one step
     // of the current grid division (session/tempo-aware, via the same snapStep the
-    // drag-time grid uses), evaluated at each clip's own position. This is a FIXED
+    // drag-time grid uses), evaluated at the earliest selected clip. This is a FIXED
     // step, independent of the drag-time snap toggle — it always applies, snap on
     // or off. Nothing nudges to a negative start: the earliest clip stops at 0 and the
     // rest stop with it, so a group keeps its spacing (as when it is dragged).
@@ -456,11 +456,11 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
       const dir = id === "nudge_left" ? -1 : 1;
       const division = store.snapDivision ?? "1/4";
       const map = tempoMapFrom(store.snapshot?.session);
-      const picked = (store.snapshot?.tracks ?? []).flatMap((track) => track.clips).filter((clip) => store.selection.has(clip.id))
-        .map((clip) => ({ id: clip.id, to: clip.start + dir * snapStep(meterAt(map, clip.start), division) }));
-      const short = Math.max(0, ...picked.map(({ to }) => -to));
-      const starts = new Map(picked.map(({ id, to }) => [id, to + short]));
-      await moveClips(store, starts);
+      const picked = (store.snapshot?.tracks ?? []).flatMap((track) => track.clips).filter((clip) => store.selection.has(clip.id));
+      if (picked.length === 0) return;
+      const first = Math.min(...picked.map((clip) => clip.start));
+      const by = Math.max(-first, dir * snapStep(meterAt(map, first), division));
+      await moveClips(store, new Map(picked.map((clip) => [clip.id, clip.start + by])));
       return;
     }
     case "tool_move":

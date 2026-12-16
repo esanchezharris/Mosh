@@ -29,6 +29,8 @@ const CASES: Array<[string, "single" | "loop"]> = [
   ["add a counter phrase", "loop"], // composing a new part: clip + notes + key, like "write a bassline"
   ["lower the vocal 3 dB", "loop"],
   ["more reverb on the vocal", "loop"],
+  ["more verb on the vocal", "loop"],
+  ["less rev on the vocal", "loop"],
   ["can you lower the vocal 3 dB", "loop"], // polite prefix does not change the class
   ["please tighten the hats", "loop"],
   ["hey moshi, brighten the keys", "loop"],

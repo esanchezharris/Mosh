@@ -21,7 +21,7 @@
 //
 // A send move NEVER creates a send (audit F3 caught the loop auto-creating one plus a reverb
 // plug-in). Sends are out of the interface since 2026-12-16 (../../parkedSends.ts), so "more
-// reverb on the drums" with no bus, or no Drums→Reverb send, is handed back as a no-match:
+// reverb on the drums" with no matching bus, or no Drums→Reverb send, is handed back as a no-match:
 // the loop then puts the reverb on the track itself, and it has no command to make a send. "another N dB" binds to the last COMPLETED relative move in this
 // project epoch within ten minutes, else it asks which track (audit F2).
 //
@@ -369,12 +369,12 @@ function sendLevelReachedV1(after: Snapshot, trackId: string, bus: number, targe
 
 const direction = (delta: number): 1 | -1 => (delta < 0 ? -1 : 1);
 
-/** Plans the one command for `request` on an already-resolved track, or the blocked outcome
- *  that explains why nothing will run. Reads every "before" value from `before` — the fresh
- *  snapshot the caller just took — never from a remembered value. */
 /** No send to move: the loop takes the ask, and this is what Moshi says when it can't. */
 const NO_SEND_TO_MOVE_V1: SkillOutcomeV1 = { kind: "unsupported", code: "no_match", say: SENDS_PARKED };
 
+/** Plans the one command for `request` on an already-resolved track, or the blocked outcome
+ *  that explains why nothing will run. Reads every "before" value from `before` — the fresh
+ *  snapshot the caller just took — never from a remembered value. */
 function planMutationV1(
   payload: NativeSkillPayloadV1,
   before: Snapshot,
@@ -411,9 +411,10 @@ function planMutationV1(
       if (resolved.kind === "missing") {
         const space = !!request.bus && BUS_WORD_ALIASES_V1.some((aliases) => aliases.includes(normalizeSpokenV1(request.bus!)));
         if (space) return NO_SEND_TO_MOVE_V1;
-        if (!before.buses?.length) return { kind: "unsupported", code: "no_match", say: "I can't do that reliably yet." };
+        // "more air", "more bass": not a bus at all, so the loop's as well.
         const named = request.bus ? `"${request.bus}"` : "that";
-        return blocked(payload, "missing_target", `No return bus matches ${named} — name the bus (reverb, delay).`);
+        return { kind: "unsupported", code: "no_match", say: before.buses?.length
+          ? `No return bus matches ${named} — name the bus (reverb, delay).` : "I can't do that reliably yet." };
       }
       if (resolved.kind === "ambiguous") return blocked(payload, "ambiguous_target", `${resolved.count} buses match "${request.bus}" — say which.`);
       const bus = resolved.bus;
@@ -569,7 +570,7 @@ async function executeForTrackV1(
 // Continuation issue/resume
 // ---------------------------------------------------------------------------------------
 
-function matchChoiceReply(reply: string, choices: readonly ContinuationChoiceValueV1[]): ContinuationChoiceValueV1 | null {
+export function matchChoiceReply<T extends { readonly id: string; readonly label: string }>(reply: string, choices: readonly T[]): T | null {
   const normalized = reply.trim().toLowerCase();
   return choices.find((choice) => choice.id.toLowerCase() === normalized || choice.label.toLowerCase() === normalized) ?? null;
 }
@@ -686,6 +687,13 @@ async function repeatLastV1(
   const before = await freshSnapshotV1(payload, environment, true);
   if ("kind" in before) return before;
   if (!before.tracks.some((track) => track.id === lastMove!.trackId)) return blocked(payload, "stale_context", "That track no longer exists — name the track.");
+  // The send it moved has been removed: ask, rather than hand the loop a bare "another 2 dB".
+  const { trackId, bus } = lastMove;
+  if (bus !== undefined && !(before.buses?.some((b) => b.bus === bus)
+      && before.tracks.find((track) => track.id === trackId)?.sends?.some((send) => send.bus === bus))) {
+    lastMove = null;
+    return ask;
+  }
   const derived: BalanceRequestV1 = lastMove.bus === undefined
     ? { action: "adjust_level", db: lastMove.direction * amount }
     : { action: "send_level", mode: "relative", db: lastMove.direction * amount, busNumber: lastMove.bus };

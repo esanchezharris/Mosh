@@ -553,7 +553,7 @@ describe("runAction — several clips are one edit", () => {
 
 // FU-CLIP-NUDGE — fine clip nudge: fixed-increment move_clip, independent of
 // drag/snap. The increment is one step of the current snap division (default
-// "1/4"), evaluated at each clip's own position over the session's tempo map —
+// "1/4"), evaluated at the earliest selected clip over the session's tempo map —
 // at the default 120bpm 4/4 session a "1/4" step is 0.5s.
 describe("runAction — clip nudge (FU-CLIP-NUDGE)", () => {
   function snapshotWithClips(clips: { id: string; start: number; length?: number }[]) {
@@ -594,6 +594,18 @@ describe("runAction — clip nudge (FU-CLIP-NUDGE)", () => {
     const { ctx, execCalls } = makeCtx({}, { selection: new Set(["c1"]), snapshot });
     await runAction("nudge_left", ctx);
     expect(execCalls).toEqual([{ command: "move_clip", args: { clipId: "c1", start: 0 } }]);
+  });
+
+  it("a group keeps its spacing across a tempo change too", async () => {
+    const snapshot = snapshotWithClips([{ id: "c1", start: 0 }, { id: "c2", start: 8 }]);
+    (snapshot as { session: unknown }).session = { tempo: 60, tempoMap: [{ time: 0, bpm: 60 }, { time: 4, bpm: 120 }] };
+    const { ctx, execCalls } = makeCtx({}, { selection: new Set(["c1", "c2"]), snapshot });
+    const starts = () => execCalls.splice(0).map((c) => (c.args as { start: number }).start);
+    await runAction("nudge_right", ctx);
+    expect(starts()).toEqual([1, 9]);
+    await runAction("nudge_left", ctx);
+    const left = starts();
+    expect(left.length === 0 || (left[0] === 0 && left[1] === 8)).toBe(true);
   });
 
   it("is a no-op with nothing selected", async () => {

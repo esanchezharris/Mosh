@@ -593,11 +593,11 @@ describe("explicitBalanceV1 — deterministic balance lane (step-1 slice 5)", ()
       expect(engine.mutationCalls).toEqual([]);
     });
 
-    it("a bus word that matches no bus blocks with missing_target; 'verb' and 'echo' alias Reverb and Delay", async () => {
+    it("a word that matches no bus is handed to the loop; 'verb' and 'echo' alias Reverb and Delay", async () => {
       const engine = auditFixture();
       engine.buses.push({ bus: 1, name: "Delay", trackId: "dl" });
       trackNamed(engine, "Vocal").sends!.push({ bus: 1, db: -20, mute: false });
-      expect(await run(engine, "more space on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "space", mode: "relative" })).toMatchObject({ kind: "blocked", code: "missing_target" });
+      expect(await run(engine, "more space on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "space", mode: "relative" })).toMatchObject({ kind: "unsupported", code: "no_match", say: expect.stringContaining("No return bus matches") });
       expect(await run(engine, "less verb on the vocal", { action: "send_level", db: -3, trackName: "the vocal", bus: "verb", mode: "relative" })).toMatchObject({ kind: "completed" });
       expect(await run(engine, "more echo on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "echo", mode: "relative" })).toMatchObject({ kind: "completed" });
       expect(engine.mutationCalls).toEqual([
@@ -664,6 +664,15 @@ describe("explicitBalanceV1 — deterministic balance lane (step-1 slice 5)", ()
       expect(outcome).toMatchObject({ kind: "completed", say: "Vocal → Reverb send −9 → −6 dB" });
       expect(vocalSendDb(engine)).toBe(-6);
       expect(trackNamed(engine, "Vocal").volumeDb).toBe(-10);
+    });
+
+    it("'another 3 dB' after that send was removed asks for the track, and changes nothing", async () => {
+      const engine = auditFixture();
+      await run(engine, "more reverb on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "reverb", mode: "relative" });
+      trackNamed(engine, "Vocal").sends = [];
+      const done = engine.mutationCalls.length;
+      expect(await run(engine, "another 3 dB", { action: "repeat_last", db: 3 })).toMatchObject({ kind: "blocked", code: "missing_target", say: "another what? name the track" });
+      expect(engine.mutationCalls).toHaveLength(done);
     });
 
     it("an absolute 'set … to N dB' seeds nothing — 'another' after it still asks for the track", async () => {

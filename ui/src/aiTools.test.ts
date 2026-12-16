@@ -136,6 +136,8 @@ describe("sends are parked for Moshi", () => {
     expect([...missing].sort()).toEqual(["add_send", "create_bus"]);
     expect(aiToolsRefusal(song(bus), "create_bus")).toBe(SENDS_PARKED);
     expect(aiToolsRefusal(song(bus), "remove_send")).toBeNull();
+    for (const ask of ["rename the reverb bus", "delete the empty return bus", "turn down the send"])
+      for (const command of missing) expect(buildLoopSystemPrompt(song(bus), ask), `${ask}: ${command}`).not.toContain(command);
   });
 
   it("a batch and a task both refuse create_bus before anything runs", async () => {
