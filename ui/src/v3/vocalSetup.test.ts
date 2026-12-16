@@ -262,7 +262,8 @@ describe("mirrorLeadChain (the Takes lane gets the Lead's preset, found by its i
   it("the Lead's Detune goes with its key: the live voice and the kept one are tuned the same", async () => {
     const detuned = (detune: number) => ownStages(0, 0).map((p) => p.type === "moshAutoTune"
       ? { ...p, params: [...p.params, { index: 9, value: detune }] } : p);
-    // lanes that differ in Detune alone are not in step
+    // Lanes that differ in Detune alone are written, when somebody asks for a mirror. (The
+    // checklist does not ask for that difference: a knob in Mix is its own track's.)
     const f = fake([lane("L", detuned(0.4)), lane("T", detuned(0.5))]);
     expect(await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!, { replace: true })).toBeNull();
     expect(writes(f.calls).filter((c) => c.command === "set_plugin_param"))

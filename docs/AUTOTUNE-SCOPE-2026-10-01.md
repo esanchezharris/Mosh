@@ -137,6 +137,9 @@ out 20 cents flat, and at Amount 0 the control is a plain fine pitch shift.
   ever cut short and the latency does not depend on it.
 - `correctionCents` is the correction alone, and the live display's target is the scale note:
   a detuned A3 still lights A.
+- It is per track, like every knob of the tuner. In a recording song the live voice goes
+  through Recording and a kept take plays through Lead vocal, so a Detune meant for both is
+  set on both.
 - At 0 the output is bit for bit what it was before the control existed. Checked on
   2026-12-15 against the engine at `c141e461`, on synthetic voices and local vocal takes at
   44.1, 48 and 96 kHz.

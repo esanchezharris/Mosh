@@ -176,8 +176,12 @@ export async function findPresetFileById(io: Pick<VocalSetupIO, "query">, preset
 }
 
 /** AutoTune's tuning, as its parameter indices: Key, Scale, Detune. Where the voice is tuned
- *  to belongs to the song, so a preset never changes it on a tuner already there, and the
- *  two lanes one voice goes through must agree on all three. */
+ *  to belongs to the song, so a preset never changes it on a tuner already there, and a
+ *  mirrored lane gets all three from the Lead. Nothing keeps them equal afterwards: a knob
+ *  turned in Mix is that track's alone (only the Beat step's key goes to both lanes), so a
+ *  Detune meant for the live voice AND the kept one is set on Recording and on Lead vocal.
+ *  A Detune apart is not "out of step" for the checklist (sameVoice compares presets): its
+ *  "Fix it" copies Lead to Recording and would take back what was set while singing. */
 const TUNER_TUNING_PARAMS = [0, 1, 9] as const;
 
 /** A Lead that already carries a preset (the recording template's Tuned Lead, or this
