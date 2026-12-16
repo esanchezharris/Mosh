@@ -545,7 +545,7 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
         // K8b: a ramped Detune moves by itself while the song plays, between the preflight's
         // read and the readback. That is not the preset changing it. A headless run has no
         // device to play with, so hook 4 makes the transport's own call. An unautomated
-        // Detune that moved (hook 5) is still refused and rolled back.
+        // Detune that moved (hook 5) is still refused, and what the apply did is rolled back.
         const auto k8b = newTrack ("Key K8b");
         auto* k8bTuner = loadTuner (k8b);
         check (k8bTuner != nullptr && rename (k8b, "Key K8b named"), "K8b: an AutoTune of the user's");
@@ -554,10 +554,11 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
             ops.setTrackPresetHooksForSelfTest (5, false);
             const auto moved = apply (k8b, tunedFile);
             ops.setTrackPresetHooksForSelfTest (0, false);
+            // (The hook's own move is not the command's write, so it is not the rollback's to undo.)
             check (! ok (moved) && errorOf (moved).contains ("detune changed") && steps() == before
-                       && chainOf (k8b) == String (kTunerType) && near (value (k8bTuner, "detune"), 0.0f),
-                   "K8b: a Detune that really changed fails the apply and is rolled back (" + errorOf (moved) + ", detune "
-                       + String (value (k8bTuner, "detune")) + ")");
+                       && chainOf (k8b) == "moshAutoTune@",
+                   "K8b: a Detune that really changed fails the apply, which leaves no step and no stage ("
+                       + errorOf (moved) + ", " + String (steps() - before) + " steps, chain " + chainOf (k8b) + ")");
 
             auto point = [&] (double time, double norm)
             {
