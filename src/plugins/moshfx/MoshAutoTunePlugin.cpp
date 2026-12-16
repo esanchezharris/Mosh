@@ -21,6 +21,7 @@ namespace
     const Identifier idOutput ("moshAutoTuneOutput");
     const Identifier idGlide ("moshAutoTuneGlide");
     const Identifier idLookahead ("moshAutoTuneLookahead");
+    const Identifier idDetune ("moshAutoTuneDetune");
 
     // How long a bypass or Look-ahead change may keep moving before the playback
     // graph is rebuilt to pick up the new latency.
@@ -71,6 +72,32 @@ namespace
         const StringArray labels;
     };
 
+    /** Detune: whole cents, each way from zero. Every incoming value (a drag, automation)
+        snaps to a cent, so what it reads is what the voice is shifted by. It is an amount,
+        not a choice: isDiscrete() stays false, so a surface offers a slider. */
+    struct SignedCentsParameter final : public te::AutomatableParameter
+    {
+        SignedCentsParameter (const String& paramID, const String& name, te::Plugin& owner, float limit)
+            : te::AutomatableParameter (paramID, name, owner, { -limit, limit })
+        {
+        }
+
+        ~SignedCentsParameter() override
+        {
+            notifyListenersOfDeletion();
+        }
+
+        float snapToState (float v) const override          { return (float) roundToInt (v); }
+
+        String valueToString (float v) override
+        {
+            const int cents = roundToInt (v);
+            return (cents > 0 ? "+" : "") + String (cents) + " cents";
+        }
+
+        float stringToValue (const String& s) override      { return snapToState (s.retainCharacters ("0123456789.-").getFloatValue()); }
+    };
+
     // What each continuous control reads back as, so nothing shows a bare 0-1 number.
     std::function<String (float)> shownAs (float scale, int decimals, const char* unit)
     {
@@ -104,6 +131,7 @@ MoshAutoTunePlugin::MoshAutoTunePlugin (te::PluginCreationInfo info) : te::Plugi
     outputValue.referTo (state, idOutput, um, 0.0f);
     glideValue.referTo (state, idGlide, um, 1.0f);
     lookaheadValue.referTo (state, idLookahead, um, 0.0f);
+    detuneValue.referTo (state, idDetune, um, 0.0f);
 
     // The first seven keep their order and ranges; new params are appended. Key and
     // scale are menus; the rest read back in their own units.
@@ -120,6 +148,8 @@ MoshAutoTunePlugin::MoshAutoTunePlugin (te::PluginCreationInfo info) : te::Plugi
     glideParam = addParam ("glide", TRANS ("Glide"), { 0.0f, 1.0f }, shownAs (100.0f, 0, "%"), readAs (100.0f));
     lookaheadParam = addParam ("lookahead", TRANS ("Look-ahead"), { 0.0f, moshfx::retune::RetuneCore::kMaxLookaheadMs },
                                shownAs (1.0f, 1, "ms"), readAs (1.0f));
+    detuneParam = new SignedCentsParameter ("detune", TRANS ("Detune"), *this, moshfx::retune::RetuneCore::kMaxDetuneCents);
+    addAutomatableParameter (detuneParam);
 
     rootParam->attachToCurrentValue (rootValue);
     scaleParam->attachToCurrentValue (scaleValue);
@@ -130,6 +160,7 @@ MoshAutoTunePlugin::MoshAutoTunePlugin (te::PluginCreationInfo info) : te::Plugi
     outputParam->attachToCurrentValue (outputValue);
     glideParam->attachToCurrentValue (glideValue);
     lookaheadParam->attachToCurrentValue (lookaheadValue);
+    detuneParam->attachToCurrentValue (detuneValue);
 }
 
 MoshAutoTunePlugin::~MoshAutoTunePlugin()
@@ -145,6 +176,7 @@ MoshAutoTunePlugin::~MoshAutoTunePlugin()
     outputParam->detachFromCurrentValue();
     glideParam->detachFromCurrentValue();
     lookaheadParam->detachFromCurrentValue();
+    detuneParam->detachFromCurrentValue();
 }
 
 void MoshAutoTunePlugin::initialise (const te::PluginInitialisationInfo& info)
@@ -195,6 +227,7 @@ void MoshAutoTunePlugin::applyToBuffer (const te::PluginRenderContext& fc)
     settings.glide = jlimit (0.0f, 1.0f, glideParam->getCurrentValue());
     settings.mix = jlimit (0.0f, 1.0f, mixParam->getCurrentValue());
     settings.outputDb = outputParam->getCurrentValue();
+    settings.detuneCents = (float) roundToInt (detuneParam->getCurrentValue());
 
     const int numSamples = fc.bufferNumSamples;
     const int start = fc.bufferStartSample;
@@ -263,7 +296,7 @@ void MoshAutoTunePlugin::timerCallback()
 void MoshAutoTunePlugin::restorePluginStateFromValueTree (const ValueTree& v)
 {
     te::copyPropertiesToCachedValues (v, rootValue, scaleValue, retuneValue, amountValue, rangeValue, mixValue,
-                                      outputValue, glideValue, lookaheadValue);
+                                      outputValue, glideValue, lookaheadValue, detuneValue);
     for (auto p : getAutomatableParameters())
         p->updateFromAttachedValue();
 }

@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { choiceIndex, choiceValue, inspectorParams, isChoice, pluginHint, showsEveryParam } from "./pluginParams";
-import { builtinPlugin } from "../mock/builtins";
+import {
+  centredAmount, centredDrag, centredLimit, centredValue, choiceIndex, choiceValue, inspectorParams, isChoice, pluginHint, showsEveryParam,
+} from "./pluginParams";
+import { builtinParamDisplay, builtinParamSnap, builtinPlugin } from "../mock/builtins";
 import type { Plugin, PluginParam } from "../types";
 
 const autotune = (): Plugin => builtinPlugin("moshAutoTune", 2)!;
@@ -31,17 +33,17 @@ describe("choiceIndex / choiceValue", () => {
 });
 
 describe("inspectorParams", () => {
-  it("shows all nine AutoTune controls, key and scale first, glide beside retune speed", () => {
+  it("shows all ten AutoTune controls: key, scale and detune first, glide beside retune speed", () => {
     expect(names(inspectorParams(autotune()))).toEqual(
-      ["Key", "Scale", "Retune speed", "Glide", "Amount", "Range", "Mix", "Output", "Look-ahead"]);
+      ["Key", "Scale", "Detune", "Retune speed", "Glide", "Amount", "Range", "Mix", "Output", "Look-ahead"]);
     expect(showsEveryParam(autotune())).toBe(true);
   });
 
   it("still shows a parameter the layout does not know about, last", () => {
     const p = autotune();
-    p.params.push({ index: 9, name: "Formant", value: 0.5 });
+    p.params.push({ index: 10, name: "Formant", value: 0.5 });
     expect(names(inspectorParams(p)).at(-1)).toBe("Formant");
-    expect(inspectorParams(p)).toHaveLength(10);
+    expect(inspectorParams(p)).toHaveLength(11);
   });
 
   it("keeps other built-ins to their first four controls unless a preset inserted them", () => {
@@ -51,6 +53,35 @@ describe("inspectorParams", () => {
     comp.preset = { id: "mosh.clean-lead", name: "Mosh Clean Lead v0", revision: 0, stage: 1 };
     expect(inspectorParams(comp)).toHaveLength(comp.params.length);
     expect(showsEveryParam(comp)).toBe(true);
+  });
+});
+
+describe("a control that runs both ways from its middle (AutoTune's Detune)", () => {
+  it("is Detune, 100 cents each way, and nothing else", () => {
+    expect(centredLimit("moshAutoTune", 9)).toBe(100);
+    expect(autotune().params[9]).toMatchObject({ index: 9, name: "Detune", value: 0.5, display: "0 cents" });
+    for (let i = 0; i < 9; i++) expect(centredLimit("moshAutoTune", i)).toBeNull();
+    expect(centredLimit("compressor", 9)).toBeNull();
+  });
+
+  it("round-trips every whole cent, with 0 exactly on the middle", () => {
+    for (let c = -100; c <= 100; c++) expect(centredAmount(centredValue(c, 100), 100)).toBe(c);
+    expect(centredValue(0, 100)).toBe(0.5);
+    expect(centredValue(-20, 100)).toBeCloseTo(0.4, 12);
+    expect(Object.is(centredAmount(0.4999, 100), 0)).toBe(true);   // not -0
+    expect(centredValue(250, 100)).toBe(1);
+    expect(centredAmount(Number.NaN, 100)).toBe(0);
+  });
+
+  it("a drag catches on 0 within two cents and is left alone beyond that", () => {
+    expect([-3, -2, -1, 0, 1, 2, 3].map(centredDrag)).toEqual([-3, 0, 0, 0, 0, 0, 3]);
+  });
+
+  it("the mock reads and snaps it as the engine does: a sign on both sides, whole cents", () => {
+    expect([0, 0.4, 0.5, 0.6, 1].map((v) => builtinParamDisplay("moshAutoTune", 9, v)))
+      .toEqual(["-100 cents", "-20 cents", "0 cents", "+20 cents", "+100 cents"]);
+    expect(builtinParamSnap("moshAutoTune", 9, 0.4013)).toBeCloseTo(0.4, 12);
+    expect(builtinParamSnap("moshAutoTune", 2, 0.4013)).toBe(0.4013);
   });
 });
 

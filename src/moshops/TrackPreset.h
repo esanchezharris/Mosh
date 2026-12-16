@@ -20,14 +20,15 @@
 // is clamped and nothing is defaulted: a preset that cannot be applied exactly as written
 // must not be applied approximately.
 //
-// TWO SCHEMAS. Schema 1 is the bundled files' format: three processors (low/high-pass,
+// THREE SCHEMAS. Schema 1 is the bundled files' format: three processors (low/high-pass,
 // compressor, Mosh AutoTune) and no filter slope, so a schema-1 filter is 12 dB/oct.
-// Schema 2 (2026-12, what a saved user preset is written as) adds the rest of the native
-// effects, numeric non-parameter state (a delay's length, every chorus and phaser
-// control), and REQUIRES the filter's `slope`. A row or a state key carries the first
-// schema that has it (`sinceSchema`); a schema-1 file naming a schema-2 processor or key
-// is refused exactly as before. A schema this build does not know (3 and up) is refused
-// rather than half-read.
+// Schema 2 (2026-12) adds the rest of the native effects, numeric non-parameter state (a
+// delay's length, every chorus and phaser control), and REQUIRES the filter's `slope`.
+// Schema 3 (2026-12-15, what a saved user preset is written as) adds and REQUIRES Mosh
+// AutoTune's `detune`; a schema-1 or schema-2 AutoTune has none, so it runs at 0 cents.
+// A row, a state key or a parameter carries the first schema that has it (`sinceSchema`);
+// an older file naming a newer processor, key or parameter is refused exactly as before.
+// A schema this build does not know (4 and up) is refused rather than half-read.
 #pragma once
 
 #include <juce_core/juce_core.h>
@@ -40,7 +41,7 @@ namespace mosh::trackpreset
 
 inline constexpr const char* kKind = "mosh.track-chain";
 /** The newest schema this build reads, and the one it writes. */
-inline constexpr int kSchema = 2;
+inline constexpr int kSchema = 3;
 /** The oldest schema this build reads (the bundled presets). */
 inline constexpr int kOldestSchema = 1;
 /** The library key a track-chain preset lives under: <presets root>/track-chain/<file>. */
@@ -64,6 +65,7 @@ struct ParamSpec
     const char* unit;        // the canonical unit a preset file must state
     Encoding encoding;
     float nativeMin, nativeMax;   // the parameter's valueRange in the pinned engine
+    int sinceSchema = 1;     // the first schema whose files carry this parameter
 };
 
 struct StateSpec
@@ -120,6 +122,7 @@ inline constexpr StateSpec kCompressorState[] = {
 // (docs/AUTOTUNE-SCOPE-2026-10-01.md section 8). Root and scale are choices: root counts
 // semitones above C (0 = C .. 11 = B) and scale is 0 chromatic, 1 major, 2 minor. Unlike
 // the two engine built-ins above, this one reports latency (about 1.8 ms plus look-ahead).
+// Detune (whole cents) arrived with schema 3; a file older than that cannot name it.
 inline constexpr ParamSpec kAutoTuneParams[] = {
     { "root",      "moshAutoTuneRoot",      "semitones above C", Encoding::wholeNumber,        0.0f,  11.0f },
     { "scale",     "moshAutoTuneScale",     "scale index",       Encoding::wholeNumber,        0.0f,   2.0f },
@@ -130,6 +133,7 @@ inline constexpr ParamSpec kAutoTuneParams[] = {
     { "output",    "moshAutoTuneOutput",    "dB",                Encoding::identity,         -18.0f,   6.0f },
     { "glide",     "moshAutoTuneGlide",     "%",                 Encoding::percentToFraction,  0.0f,   1.0f },
     { "lookahead", "moshAutoTuneLookahead", "ms",                Encoding::identity,           0.0f,  12.0f },
+    { "detune",    "moshAutoTuneDetune",    "cents",             Encoding::wholeNumber,     -100.0f, 100.0f, 3 },
 };
 
 // ── schema 2: the rest of the native effects ────────────────────────────────────────
@@ -253,7 +257,7 @@ inline constexpr ParamSpec kOttParams[] = {
 inline constexpr ProcessorSpec kProcessors[] = {
     { "lowpass",       kLowPassParams,     1, kLowPassState,    2, 1 },
     { "compressor",    kCompressorParams,  6, kCompressorState, 1, 1 },
-    { "moshAutoTune",  kAutoTuneParams,    9, nullptr,          0, 1 },
+    { "moshAutoTune",  kAutoTuneParams,   10, nullptr,          0, 1 },
     { "4bandEq",       kEqParams,         12, kEqState,         1, 2 },
     { "reverb",        kReverbParams,      6, nullptr,          0, 2 },
     { "delay",         kDelayParams,       2, kDelayState,      1, 2 },
@@ -389,7 +393,8 @@ struct Stage
 {
     const ProcessorSpec* processor = nullptr;
     bool bypassed = false;
-    std::vector<ParamValue> params;   // in the processor's own parameter order, complete
+    std::vector<ParamValue> params;   // in the processor's own parameter order, complete for
+                                      // the preset's schema (an older AutoTune has no detune)
     std::vector<StateValue> state;    // in the processor's own state order, complete for
                                       // the preset's schema (a schema-1 filter has no slope)
 
@@ -399,6 +404,15 @@ struct Stage
         for (auto& s : state)
             if (key == s.spec->key)
                 return &s;
+        return nullptr;
+    }
+
+    /** The stage's value for a parameter id, or nullptr when its schema has no such one. */
+    const ParamValue* findParam (const juce::String& id) const
+    {
+        for (auto& p : params)
+            if (id == p.spec->id)
+                return &p;
         return nullptr;
     }
 };
@@ -414,11 +428,13 @@ struct TrackPreset
     std::vector<Stage> stages;
 };
 
-// ── an AutoTune keeps its key (2026-12-14) ──────────────────────────────────────────
-// The owner's rule: applying a preset never changes an AutoTune's Key or Scale. When the
+// ── an AutoTune keeps its tuning (2026-12-14; detune 2026-12-15) ────────────────────
+// The owner's rule: applying a preset never changes an AutoTune's Key or Scale, nor its
+// Detune (where the voice sits against the beat belongs to the song, like the key). When the
 // preset has an AutoTune and the track already has one, that tuner is KEPT and the preset's
 // other AutoTune settings are written onto it in place; no second tuner is added. A file's
-// root/scale only seed a NEWLY inserted tuner (and the song's explicit key wins over them).
+// root/scale/detune only set up a NEWLY inserted tuner (and the song's explicit key wins
+// over its root and scale; the song has no detune, so the file's stands).
 
 inline constexpr const char* kTunerType = "moshAutoTune";
 
@@ -429,6 +445,14 @@ inline bool isTunerKeyParam (const ProcessorSpec& processor, const ParamSpec& pa
         return false;
     const juce::String id (param.id);
     return id == "root" || id == "scale";
+}
+
+/** True for the AutoTune parameters a preset never writes onto a tuner that is already on
+    the track: its key (root, scale) and its detune. */
+inline bool isTunerTuningParam (const ProcessorSpec& processor, const ParamSpec& param)
+{
+    return isTunerKeyParam (processor, param)
+        || (juce::String (processor.type) == kTunerType && juce::String (param.id) == "detune");
 }
 
 /** The first stage of `preset` that is an AutoTune, or -1. */
@@ -520,7 +544,7 @@ namespace detail
     }
 }
 
-/** Validate a parsed JSON document as a track-chain preset (schema 1 or 2). Pure: no file, no
+/** Validate a parsed JSON document as a track-chain preset (schema 1 to 3). Pure: no file, no
     engine. On failure `error` names the first problem; `preset` is then meaningless. */
 inline ParseResult parseTrackPreset (const juce::var& json)
 {
@@ -651,14 +675,19 @@ inline ParseResult parseTrackPreset (const juce::var& json)
             }
         }
 
-        // params — every parameter of the processor, each with its value AND its unit.
+        // params — every parameter the processor has in the file's schema, each with its
+        // value AND its unit. One newer than the schema is unknown, not optional.
         juce::StringArray paramKeys;
-        for (int i = 0; i < spec.numParams; ++i) paramKeys.add (spec.params[i].id);
+        for (int i = 0; i < spec.numParams; ++i)
+            if (spec.params[i].sinceSchema <= p.schema)
+                paramKeys.add (spec.params[i].id);
         if (auto e = checkKeys (sv["params"], where + " params", paramKeys); e.isNotEmpty())
             return fail (e);
         for (int i = 0; i < spec.numParams; ++i)
         {
             const auto& ps = spec.params[i];
+            if (ps.sinceSchema > p.schema)
+                continue;
             const auto pv = sv["params"][ps.id];
             const juce::String pwhere = where + " " + ps.id;
             if (auto e = checkKeys (pv, pwhere, { "value", "unit" }); e.isNotEmpty())

@@ -186,8 +186,10 @@ public:
 
     /** apply_track_preset's two selftest inputs. `faultPoint` makes the next apply fail
         at that point (1 = stages created, nothing inserted yet; 2 = first stage
-        inserted) so the rollback can be proven — the preflight makes both unreachable in
-        real use. `pretendRecording` stands in for a rolling record, which a headless
+        inserted; 3 = kept AutoTune written) so the rollback can be proven — the preflight makes
+        these unreachable in real use. 4 and 5 do not fail by themselves: just before the
+        readback they move the kept AutoTune's Detune, 4 along its automation curve as a
+        playing transport does, 5 outright. `pretendRecording` stands in for a rolling record, which a headless
         --selftest has no device to start; the guard that reads it is the real one.
         Neither is reachable from the command surface. */
     void setTrackPresetHooksForSelfTest (int faultPoint, bool pretendRecording)

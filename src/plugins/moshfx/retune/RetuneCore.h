@@ -24,13 +24,14 @@ struct RetuneSettings
     float glide = 1.0f;                // 0 snaps onto each new note, 1 eases in
     float mix = 1.0f;                  // 0 dry .. 1 wet (dry is delayed by the latency)
     float outputDb = 0.0f;
+    float detuneCents = 0.0f;          // -kMaxDetuneCents..+kMaxDetuneCents, added after the correction
 };
 
 struct RetuneReadout
 {
     double inputHz = 0.0;  // 0 while unvoiced
-    double targetHz = 0.0; // 0 while unvoiced
-    double correctionCents = 0.0;
+    double targetHz = 0.0; // 0 while unvoiced; the scale note, without the detune
+    double correctionCents = 0.0; // the correction alone, without the detune
     float confidence = 0.0f;
     bool voiced = false;
 };
@@ -44,6 +45,10 @@ public:
     // tune lands closest to the grid at about 12 ms; beyond that the correction
     // runs ahead of the audio and gets worse again.
     static constexpr float kMaxLookaheadMs = 12.0f;
+    // The ends of the plugin's Detune knob. With Range at its 300-cent top the two add up
+    // to 400 cents, which is exactly the shifter's +/-4 semitone limit, so the detune never
+    // needs more latency.
+    static constexpr float kMaxDetuneCents = 100.0f;
 
     // Allocates; never call on the audio thread. Returns false for an unusable rate.
     // Look-ahead starts at zero.

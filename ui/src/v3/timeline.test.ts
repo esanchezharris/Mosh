@@ -41,12 +41,15 @@ describe("V3 playhead / sections / ruler geometry", () => {
     expect(clipBeats({ start: 2, length: 6 }, 120)).toEqual({ startBeat: 4, lengthBeats: 12 });
     expect(clipBeats({ start: 1.5, length: 1.7 }, 120).lengthBeats).toBeCloseTo(3.4, 9);    // exact, never rounded
   });
-  it("thins the grid with zoom: beats from 20 px, bars every 1/2/4", () => {
+  it("thins the grid with zoom: beats from 20 px, bars every 1/2/4/8/16", () => {
     expect(gridDensity(40)).toEqual({ beats: true, barStep: 1 });
     expect(gridDensity(19.9)).toEqual({ beats: false, barStep: 1 });   // bar 79.6 px
     expect(gridDensity(16.55)).toEqual({ beats: false, barStep: 1 });  // 145 BPM at 40 px/s: bars only
     expect(gridDensity(10)).toEqual({ beats: false, barStep: 2 });     // bar 40 px
     expect(gridDensity(5)).toEqual({ beats: false, barStep: 4 });      // bar 20 px
+    // The whole song in the window (MIN_PX_PER_SEC, 3 px/s): bar numbers never touch.
+    expect(gridDensity(beatPx(120, 3))).toEqual({ beats: false, barStep: 8 });    // bar 6 px
+    expect(gridDensity(beatPx(200, 3))).toEqual({ beats: false, barStep: 16 });   // bar 3.6 px
   });
   it("emits the visible marks, snapped to device pixels", () => {
     const m = gridMarks(8, 40, 1);

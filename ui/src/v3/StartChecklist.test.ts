@@ -21,7 +21,7 @@ import { RecordingSetup, __resetLaunchForTests } from "./RecordingSetup";
 import { PROGRESS_KEY, __resetStartMemoryForTests, useStartMemory } from "./startMemory";
 import { __resetBeatSuggestForTests, __setBeatListenForTests, notifyAudioImported, offerToBeatStep } from "./beatSuggestStore";
 import { __resetScalePreviewForTests } from "./scalePreview";
-import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests, hearOverSpeakersNote } from "./speakerGuard";
+import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests, hearOverSpeakersNote, useSpeakerGuardStore } from "./speakerGuard";
 import { toggleHearTrack } from "./Arrangement";
 
 // The first-run checklist against an in-test FAKE ENGINE: a plain object whose exec mutates it and
@@ -1062,6 +1062,28 @@ describe("v3 first-run checklist (StartChecklist.tsx) against a fake engine", ()
     expect(argsOf("set_input_monitor", from)).toEqual([{ trackId: takes().id, mode: "automatic" }]);
     expect(takes().monitor).toBe("automatic");
     expect(must("v3-check-note").textContent).toBe(HEADPHONES_BACK_NOTE);
+  });
+
+  it("'Headphones are back' leaves the checklist on its own; a note that asks for something stays", async () => {
+    const opts: EngineOpts = { output: "MacBook Pro Speakers" };
+    await boot(opts);
+    await plug(opts, "External Headphones");
+    const note = () => host.querySelector('[data-testid="v3-check-note"]')?.textContent ?? null;
+    expect(note()).toBe(HEADPHONES_BACK_NOTE);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const say = (text: string) => act(() => useSpeakerGuardStore.setState((s) => ({ note: text, noteSeq: s.noteSeq + 1 })));
+      say(HEADPHONES_BACK_NOTE);                        // said again: a fresh six seconds
+      act(() => { vi.advanceTimersByTime(5999); });
+      expect(note()).toBe(HEADPHONES_BACK_NOTE);
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(note()).toBeNull();
+      say(HEADPHONES_BACK_NOTE);
+      act(() => { vi.advanceTimersByTime(3000); });
+      act(() => useStartMemory.getState().setNote("The preset was not added."));
+      act(() => { vi.advanceTimersByTime(60_000); });
+      expect(note()).toBe("The preset was not added.");
+    } finally { vi.useRealTimers(); }
   });
 
   it("headphones pulled out mid-song turn Hear myself off, with a note that starts 'Hear myself is off'", async () => {

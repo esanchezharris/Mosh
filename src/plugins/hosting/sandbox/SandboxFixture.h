@@ -8,7 +8,8 @@
 //
 // Output = input x gain. The gain is a parameter (an AudioParameterFloat, so its ID is
 // "gain") and is also the whole state chunk; a separate "trim" lives only in the chunk,
-// so a restore that replayed parameters but lost the chunk would show.
+// so a restore that replayed parameters but lost the chunk would show. A chunk may also
+// carry "prepareMs": how long prepareToPlay takes, for a plug-in that is slow to get ready.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
@@ -62,7 +63,11 @@ public:
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 0.0; }
 
-    void prepareToPlay (double, int) override {}
+    void prepareToPlay (double, int) override
+    {
+        if (const int ms = prepareMs.load(); ms > 0)
+            juce::Thread::sleep (ms);
+    }
     void releaseResources() override {}
 
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override
@@ -91,8 +96,10 @@ public:
 
     void getStateInformation (juce::MemoryBlock& dest) override
     {
-        const auto s = "mosh-sandbox-fixture-v1 gain=" + juce::String (gain->get(), 6)
-                       + " trim=" + juce::String (trim.load(), 6);
+        auto s = "mosh-sandbox-fixture-v1 gain=" + juce::String (gain->get(), 6)
+                 + " trim=" + juce::String (trim.load(), 6);
+        if (const int ms = prepareMs.load(); ms > 0)
+            s << " prepareMs=" << ms;
         dest.replaceAll (s.toRawUTF8(), s.getNumBytesAsUTF8());
     }
 
@@ -105,6 +112,7 @@ public:
         const auto t = s.fromFirstOccurrenceOf ("trim=", false, false).upToFirstOccurrenceOf (" ", false, false);
         if (g.isNotEmpty()) *gain = g.getFloatValue();
         if (t.isNotEmpty()) trim.store (t.getFloatValue());
+        prepareMs.store (juce::jlimit (0, 4000, s.fromFirstOccurrenceOf ("prepareMs=", false, false).getIntValue()));
     }
 
     /** Chunk-only state (no parameter): the self-test sets it through a state chunk. */
@@ -113,5 +121,6 @@ public:
 private:
     juce::AudioParameterFloat* gain = nullptr;
     std::atomic<float> trim { 1.0f };
+    std::atomic<int> prepareMs { 0 };
 };
 } // namespace mosh::sandbox

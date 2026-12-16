@@ -407,7 +407,7 @@ test("right-click a plugin's header: Move up, Move down and Remove, each undone 
 // Mosh AutoTune reads like a tuner: the key and the scale are menus of named choices, every
 // control is on screen, and each slider reads back in its own units. The row shows what the
 // engine describes (choices + display); this drives it against the mock's copy of that.
-test("AutoTune: Key and Scale are menus, all nine controls show with units, and a picked key sticks", async ({ page }) => {
+test("AutoTune: Key and Scale are menus, all ten controls show with units, and a picked key sticks", async ({ page }) => {
   await bootV3(page);
   await page.getByTestId("v3-add-audio").click();
   const newTrack = page.getByTestId("v3-track").last();
@@ -427,9 +427,9 @@ test("AutoTune: Key and Scale are menus, all nine controls show with units, and 
 
   // every control, in the order a tuner is read
   const params = tuner.getByTestId("v3-plugin-param");
-  await expect(params).toHaveCount(9);
+  await expect(params).toHaveCount(10);
   await expect(params.locator(".nm")).toHaveText(
-    ["Key", "Scale", "Retune speed", "Glide", "Amount", "Range", "Mix", "Output", "Look-ahead"]);
+    ["Key", "Scale", "Detune", "Retune speed", "Glide", "Amount", "Range", "Mix", "Output", "Look-ahead"]);
 
   // Key and Scale are menus, not sliders
   const key = tuner.getByLabel("Key", { exact: true });
@@ -438,13 +438,51 @@ test("AutoTune: Key and Scale are menus, all nine controls show with units, and 
   await expect(scale).toHaveJSProperty("tagName", "SELECT");
   await expect(key.locator("option")).toHaveText(["C", "C#/Db", "D", "D#/Eb", "E", "F", "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"]);
   await expect(scale.locator("option")).toHaveText(["Chromatic", "Major", "Minor"]);
-  await expect(tuner.locator('input[type="range"]')).toHaveCount(7);
+  await expect(tuner.locator('input[type="range"]')).toHaveCount(8);
   await expect(key.locator("option:checked")).toHaveText("C");
 
   // the sliders read back in units, not as a bare 0-1 number
-  await expect(params.nth(2).locator(".v")).toHaveText("80 ms");
-  await expect(params.nth(5).locator(".v")).toHaveText("100 cents");
-  await expect(params.nth(7).locator(".v")).toHaveText("0.0 dB");
+  await expect(params.nth(2).locator(".v")).toHaveText("0 cents");
+  await expect(params.nth(3).locator(".v")).toHaveText("80 ms");
+  await expect(params.nth(6).locator(".v")).toHaveText("100 cents");
+  await expect(params.nth(8).locator(".v")).toHaveText("0.0 dB");
+
+  // Detune: an arrow key is one cent, a drag near the middle lands on exactly 0, and a
+  // double click goes back to 0 from anywhere. The widest read-out fits its column.
+  const detune = tuner.getByLabel("Detune", { exact: true });
+  const cents = params.nth(2).locator(".v");
+  await detune.focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(cents).toHaveText("-1 cents");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(cents).toHaveText("+1 cents");
+  await page.keyboard.press("Home");
+  await expect(cents).toHaveText("-100 cents");
+  expect(await cents.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), "-100 cents fits").toBe(true);
+  const box = (await detune.boundingBox())!;
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 0.6, box.y + box.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await expect(cents).toHaveText("0 cents");
+  await page.mouse.click(box.x + box.width * 0.75, box.y + box.height / 2);
+  await expect(cents).toHaveText(/^\+[45]\d cents$/);
+  await detune.dblclick({ position: { x: box.width * 0.75, y: box.height / 2 } });
+  await expect(cents).toHaveText("0 cents");
+  await expect(detune).toHaveValue("0");
+  // Both presses and the reset are one undo step: it goes back to the value before them, not
+  // to the place that was clicked on the way.
+  await page.mouse.click(box.x + box.width * 0.25, box.y + box.height / 2);
+  await expect(cents).toHaveText(/^-[45]\d cents$/);
+  const chosen = (await cents.textContent())!;
+  await detune.dblclick({ position: { x: box.width * 0.75, y: box.height / 2 } });
+  await expect(cents).toHaveText("0 cents");
+  await page.waitForTimeout(700);
+  await expect(cents).toHaveText("0 cents");
+  // (The store's undo: in a browser the page leaves ⌘Z alone while an input has focus.)
+  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { exec: (c: string) => Promise<unknown> } } }).__moshStore.getState().exec("undo"));
+  await expect(cents).toHaveText(chosen);
 
   // on the chromatic scale Key changes nothing, and the row says so until a scale is chosen
   const hint = tuner.getByTestId("v3-plugin-hint");
@@ -573,7 +611,7 @@ test("a plugin row minimizes to a one-line summary and expands again; minimizing
 
   await chevron.click();
   await expect(chevron).toHaveAttribute("aria-expanded", "true");
-  await expect(row.getByTestId("v3-plugin-param")).toHaveCount(9);
+  await expect(row.getByTestId("v3-plugin-param")).toHaveCount(10);
   await expect(row.getByTestId("v3-plugin-summary")).toHaveCount(0);
   expect(await sent()).toEqual([]);
 });

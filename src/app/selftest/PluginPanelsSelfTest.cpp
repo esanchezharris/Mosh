@@ -626,8 +626,9 @@ void runPluginPanelsSelfTest (MoshEngine& eng, MoshOps& ops, const PluginPanelsS
                "softclip: drive 0..24 dB, ceiling -12..0 dBFS");
         check (allRanged (at["moshXFeedback"], 7) && range (at["moshXFeedback"], 3, 50.0, 3000.0),
                "moshXFeedback publishes all 7 ranges (release 50..3000 ms)");
-        check (allRanged (at["moshAutoTune"], 9) && range (at["moshAutoTune"], 0, 0.0, 11.0) && range (at["moshAutoTune"], 1, 0.0, 2.0),
-               "moshAutoTune publishes all 9 ranges (key 0..11, scale 0..2 index its choices)");
+        check (allRanged (at["moshAutoTune"], 10) && range (at["moshAutoTune"], 0, 0.0, 11.0) && range (at["moshAutoTune"], 1, 0.0, 2.0)
+                   && range (at["moshAutoTune"], 9, -100.0, 100.0),
+               "moshAutoTune publishes all 10 ranges (key 0..11, scale 0..2 index its choices, detune -100..100 cents)");
         const auto threshold = paramOf (ops, tid, at["compressor"], 0), ratio = paramOf (ops, tid, at["compressor"], 1);
         check (! threshold.hasProperty ("min") && ! threshold.hasProperty ("max")
                    && ! ratio.hasProperty ("min") && ! ratio.hasProperty ("max"),

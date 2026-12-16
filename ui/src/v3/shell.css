@@ -261,7 +261,9 @@
 /* The ruler draws the lanes' own grid marks (gridMarks): a tick on the bottom edge at each mark,
    the label just right of it. Absolutely placed, so it cannot drift from the lanes. */
 .v3-shell .ruler { position: relative; height: 20px; overflow: hidden; background: var(--top); border: none; }
-.v3-shell .rmark { position: absolute; top: 0; bottom: 0; width: 0; }
+/* Not a pointer's target: a click is the ruler's, and a pinch must not start on a mark that
+   goes away as the zoom thins them out (timelineZoom.ts). */
+.v3-shell .rmark { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
 .v3-shell .rmark .tick { position: absolute; left: 0; bottom: 0; width: 1px; height: 4px; background: var(--grid-bar); }
 .v3-shell .rmark .tick.bar { height: 8px; background: color-mix(in srgb, var(--text) 30%, transparent); }
 .v3-shell .rn { position: absolute; left: 4px; top: 3px; white-space: nowrap; font-size: 9px; font-family: var(--mono); color: var(--muted); }
@@ -474,10 +476,10 @@
 .v3-shell .insp .pr .hdr .btn { flex: 0 0 auto; }
 .v3-shell .insp .pr .fader .nm { width: 86px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v3-shell .insp .pr .fader .v { width: 36px; }
-/* Rows that show every control read back real units ("-24.00 dB", "150.0 ms", "100 cents"),
+/* Rows that show every control read back real units ("-24.00 dB", "150.0 ms", "-100 cents"),
    which the 36px value column above breaks across two lines. Widen it for those rows only. */
 .v3-shell .insp .pr[data-preset] .fader .v,
-.v3-shell .insp .pr[data-units] .fader .v { width: 58px; white-space: nowrap; }
+.v3-shell .insp .pr[data-units] .fader .v { width: 62px; white-space: nowrap; }
 /* Mosh AutoTune's live display: a one-octave keyboard. Keys in the chosen key and scale
    are lit, the rest greyed out; the key being sung lights in the accent colour, and the key
    it is being pulled to (when different) gets an accent outline. */
@@ -992,6 +994,15 @@
 .v3-shell input[type="range"].rng::-moz-range-track { height: 4px; border-radius: 2px; background: var(--line); }
 .v3-shell input[type="range"].rng::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--accent); }
 .v3-shell input[type="range"].rng::-moz-range-thumb { width: 10px; height: 4px; border: 0; border-radius: 2px; background: var(--accent); }
+/* A control that runs both ways from its middle (AutoTune's Detune): the fill grows out of
+   the centre, so at 0 there is only the cap. Range.tsx publishes the two ends. */
+.v3-shell input[type="range"].rng.mid::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, var(--line) var(--lo, 50%), var(--accent) var(--lo, 50%), var(--accent) var(--hi, 50%), var(--line) var(--hi, 50%));
+}
+.v3-shell input[type="range"].rng.mid::-moz-range-progress { background: transparent; }
+.v3-shell input[type="range"].rng.mid::-moz-range-track {
+  background: linear-gradient(to right, var(--line) var(--lo, 50%), var(--accent) var(--lo, 50%), var(--accent) var(--hi, 50%), var(--line) var(--hi, 50%));
+}
 /* One hairline between adjacent tracks, centred in the 5 px row gap and spanning the whole row. */
 .v3-shell .rows > .trk { position: relative; }
 .v3-shell .rows > .trk + .trk::before {
@@ -1328,7 +1339,16 @@
 }
 .v3-shell .v3-notice-text { flex: 1; min-width: 0; padding-top: 1px; }
 .v3-shell .v3-notice-x {
-  flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px;
+  position: relative; flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px;
   background: transparent; color: var(--muted); font-size: 15px; line-height: 20px; cursor: pointer;
 }
+/* "Headphones are back" leaves on its own: a thin ring around the × empties over its time
+   (WorkspaceNotice.tsx sets the duration, the starting point and the pause). */
+.v3-shell .v3-notice-ring { position: absolute; inset: 0; width: 20px; height: 20px; transform: rotate(-90deg); pointer-events: none; }
+.v3-shell .v3-notice-ring circle {
+  fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 1 1;
+  animation: v3-notice-leaving linear both;
+}
+@keyframes v3-notice-leaving { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 1; } }
+@media (prefers-reduced-motion: reduce) { .v3-shell .v3-notice-ring { display: none; } }
 .v3-shell .v3-notice-x:hover { color: var(--text); background: color-mix(in srgb, var(--text) 10%, transparent); }

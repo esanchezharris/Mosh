@@ -175,16 +175,25 @@ export async function findPresetFileById(io: Pick<VocalSetupIO, "query">, preset
   return stem ? presets.find((p) => p.name === stem)?.file : undefined;
 }
 
+/** AutoTune's tuning, as its parameter indices: Key, Scale, Detune. Where the voice is tuned
+ *  to belongs to the song, so a preset never changes it on a tuner already there, and a
+ *  mirrored lane gets all three from the Lead. Nothing keeps them equal afterwards: a knob
+ *  turned in Mix is that track's alone (only the Beat step's key goes to both lanes), so a
+ *  Detune meant for the live voice AND the kept one is set on Recording and on Lead vocal.
+ *  A Detune apart is not "out of step" for the checklist (sameVoice compares presets): its
+ *  "Fix it" copies Lead to Recording and would take back what was set while singing. */
+const TUNER_TUNING_PARAMS = [0, 1, 9] as const;
+
 /** A Lead that already carries a preset (the recording template's Tuned Lead, or this
  *  Mac's own default) and a Takes lane with nothing on it: give Takes the same chain, found
- *  by the preset's id, with the same AutoTune Key and Scale. The mic is heard through Takes
+ *  by the preset's id, with the same AutoTune Key, Scale and Detune. The mic is heard through Takes
  *  while recording and a kept pass plays back through the Lead, so without this the
  *  rapper's live voice loses its tuning the moment the phone remote is set up. Never
  *  touches a Takes lane that already has effects, unless `replace` asks for the Lead's
  *  preset to take the place of the one there (the checklist's "Fix it").
  *
- *  ONE undo step. When the Lead carries AutoTune the apply can be followed by a Key and a
- *  Scale write, so the three go inside batch_begin/batch_end; the batch is opened only
+ *  ONE undo step. When the Lead carries AutoTune the apply can be followed by a Key, a
+ *  Scale and a Detune write, so they all go inside batch_begin/batch_end; the batch is opened only
  *  once the preset's file has been found, and not at all when no key write can follow.
  *  Failure rule as switchVocalPreset: a refusal ends the batch and undoes it only when
  *  something in it had landed. Inside a batch somebody else opened, the commands simply
@@ -200,17 +209,18 @@ export async function mirrorLeadChain(io: VocalSetupIO, leadId: string, takesId:
   if (!opts.replace && (takes.plugins ?? []).length > 0) return null;
   const tunerKey = (track: Track | undefined) => {
     const tuner = track?.plugins?.find((p) => p.type === "moshAutoTune");
-    return tuner ? { tuner, key: tuner.params.find((p) => p.index === 0)?.value, scale: tuner.params.find((p) => p.index === 1)?.value } : null;
+    const value = (index: number) => tuner?.params.find((p) => p.index === index)?.value;
+    return tuner ? { tuner, tuning: TUNER_TUNING_PARAMS.map((paramIndex) => ({ paramIndex, value: value(paramIndex) })) } : null;
   };
   const leadKey = tunerKey(lead);
-  // Already in step (the same one preset, as many stages, the same key): nothing to do,
+  // Already in step (the same one preset, as many stages, the same tuning): nothing to do,
   // so no command and no batch. (A batch that ends up holding nothing, because the apply
   // was refused or changed nothing, is no undo step: natively it is lazy, and the mock
   // drops an empty one at batch_end.)
   const takesKeyNow = tunerKey(takes);
   if (opts.replace && presetOf(takes)?.id === preset.id
     && (takes.plugins ?? []).length === (lead.plugins ?? []).length
-    && takesKeyNow?.key === leadKey?.key && takesKeyNow?.scale === leadKey?.scale) return null;
+    && JSON.stringify(takesKeyNow?.tuning) === JSON.stringify(leadKey?.tuning)) return null;
   const file = await findPresetFileById(io, preset.id);
   // The preset was deleted while the Lead still carries it: say the way out. Saving the
   // Lead's chain under the same name puts the file back under the id its stages carry.
@@ -237,9 +247,8 @@ export async function mirrorLeadChain(io: VocalSetupIO, leadId: string, takesId:
 
   const takesKey = tunerKey(io.snapshot()?.tracks.find((t) => t.id === takesId));
   if (leadKey && takesKey) {
-    for (const paramIndex of [0, 1] as const) {   // Key, Scale
-      const value = paramIndex === 0 ? leadKey.key : leadKey.scale;
-      const now = paramIndex === 0 ? takesKey.key : takesKey.scale;
+    for (const { paramIndex, value } of leadKey.tuning) {
+      const now = takesKey.tuning.find((t) => t.paramIndex === paramIndex)?.value;
       if (typeof value === "number" && value !== now) {
         const set = await io.run("set_plugin_param", { trackId: takesId, index: takesKey.tuner.index, paramIndex, value });
         // Unbatched (no batch could be opened) a refused key write leaves the chain on, as

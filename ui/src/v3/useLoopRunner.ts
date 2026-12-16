@@ -50,6 +50,8 @@ export interface LoopRunner {
   pending: boolean;
   note: string | null;
   setNote: (text: string | null) => void;
+  /** Takes the note away if it is still `text`. */
+  clearNote: (text: string) => void;
   /** Runs one command, shows its answer, refreshes on success. Null when the bridge threw. */
   run: (command: string, args?: Record<string, unknown>) => Promise<CommandResult | null>;
 }
@@ -61,6 +63,7 @@ export function useLoopRunner(recording: boolean, onFailure?: (text: string) => 
   const [status, setStatus] = useState<LoopRunStatus | null>(null);
   const setNote = useCallback(
     (text: string | null) => setStatus(text === null ? null : { text, rolling: false }), []);
+  const clearNote = useCallback((text: string) => setStatus((s) => (s?.text === text ? null : s)), []);
   const failureRef = useRef(onFailure);
   failureRef.current = onFailure;
 
@@ -95,5 +98,5 @@ export function useLoopRunner(recording: boolean, onFailure?: (text: string) => 
     }
   }, [setNote]);
 
-  return { pending, note: status?.text ?? null, setNote, run };
+  return { pending, note: status?.text ?? null, setNote, clearNote, run };
 }

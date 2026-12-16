@@ -120,6 +120,7 @@ struct Shared
     std::atomic<uint32_t> nonRealtimeSeq { 0 };
     std::atomic<uint32_t> nonRealtime { 0 };
     std::atomic<uint32_t> quitSeq { 0 };
+    std::atomic<uint32_t> testReadGapMs { 0 };   // TEST-ONLY: pause between reading the two posts below
 
     // ── parameters ───────────────────────────────────────────────────────────
     // Host -> helper: the latest value wins (set_plugin_param, automation, undo). The

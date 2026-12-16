@@ -27,7 +27,7 @@ import { TRACK_ICONS, isTrackIconName } from "./trackIconNames";
 import { stepBeats } from "./ui/drumGrid";
 import { transformVelocities, splitmix64 } from "./midi/velocityTransform";
 import { transformNotes, type NoteTransformMode } from "./midi/noteTransform";
-import { BUILTINS, mkParams, builtinParamDisplay, mkBuiltinPlugin, mkBuiltinState, nextMockItemId, STATE_SPECS, applyNewInsertDefaults } from "./mock/builtins";
+import { BUILTINS, mkParams, builtinParamDisplay, builtinParamSnap, mkBuiltinPlugin, mkBuiltinState, nextMockItemId, STATE_SPECS, applyNewInsertDefaults } from "./mock/builtins";
 import { FOUR_OSC_PARAMS, FOUR_OSC_PRESETS, applyFourOscPreset, coerceSetting, fourOscFrom0to1, fourOscSetNorm } from "./mock/fourosc";
 import {
   DEFAULT_KIT, MOCK_KITS, applyDrumLaneGains, importedPathFor, loadKitInto, mockFilePeaks, newSound,
@@ -1634,8 +1634,8 @@ export function __mockSetTrackChainDefaultForTests(role: MockDefaultRole, stem: 
 }
 const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows" in p;
 /** Mosh AutoTune's parameter ids by index (MoshAutoTunePlugin.cpp / TrackPreset.h). */
-const MOCK_AUTOTUNE_PARAM_IDS = ["root", "scale", "retune", "amount", "range", "mix", "output", "glide", "lookahead"];
-/** The effect types a schema-2 preset holds (the engine's kProcessors; "highpass" is the
+const MOCK_AUTOTUNE_PARAM_IDS = ["root", "scale", "retune", "amount", "range", "mix", "output", "glide", "lookahead", "detune"];
+/** The effect types a saved (schema-3) preset holds (the engine's kProcessors; "highpass" is the
  *  low-pass in its other mode): every native effect. */
 const MOCK_PRESET_TYPES = new Set([
   "lowpass", "highpass", "compressor", "moshAutoTune", "4bandEq", "reverb", "delay",
@@ -5828,6 +5828,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // A stepped parameter lands on its nearest state, and the read-out follows the
       // value, as in the engine (only where the mock knows the engine's wording).
       if (p.choices?.length) p.value = Math.round(Math.min(1, Math.max(0, p.value)) * (p.choices.length - 1)) / (p.choices.length - 1);
+      p.value = builtinParamSnap(pl.type, p.index, p.value);
       if (pl.type !== "4osc") { const shown = builtinParamDisplay(pl.type, p.index, p.value); if (shown !== undefined) p.display = shown; }
       // G10 — mirrors the native cmdSetPluginParam: when the owning track is armed
       // "write", capture a point at the current transport position in the SAME mutation
@@ -5930,6 +5931,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       p.value = Math.min(1, Math.max(0, num(args.value)));
       // The read-out follows the value, as on a track (only where the mock knows the wording).
       if (p.choices?.length) p.value = Math.round(p.value * (p.choices.length - 1)) / (p.choices.length - 1);
+      p.value = builtinParamSnap(pl.type, p.index, p.value);
       const shown = builtinParamDisplay(pl.type, p.index, p.value); if (shown !== undefined) p.display = shown;
       invalidate(); return ok(command);
     }
@@ -6715,24 +6717,24 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         const at = fresh.findIndex((p) => p.type === "moshAutoTune");
         if (at >= 0) fresh.splice(at, 1);
       }
-      // An AutoTune keeps its key (native, 2026-12-14). When the preset has an AutoTune and
-      // the rack already has one, that tuner is KEPT: its Key (param 0) and Scale (param 1)
-      // are never written, the preset's other AutoTune values land on it in place (an
+      // An AutoTune keeps its tuning (native, 2026-12-14). When the preset has an AutoTune and
+      // the rack already has one, that tuner is KEPT: its Key (param 0), Scale (param 1) and
+      // Detune (param 9, 2026-12-15) are never written, the preset's other AutoTune values land on it in place (an
       // automated parameter is skipped and named), and no second tuner is inserted. Which
       // one: the first preset-tagged tuner, else the first of the user's own.
       const tunerStage = fresh.findIndex((p) => p.type === "moshAutoTune");
       const keptTuner = tunerStage < 0 ? undefined
         : rack.find((p) => p.type === "moshAutoTune" && !!p.preset) ?? rack.find((p) => p.type === "moshAutoTune");
-      const isKeyParam = (type: string, k: number) => type === "moshAutoTune" && (k === 0 || k === 1);
+      const isTuningParam = (type: string, k: number) => type === "moshAutoTune" && (k === 0 || k === 1 || k === 9);
       // Does `p` hold what the preset's stage `i` says (native stageMismatch)? Type,
       // enabled, every parameter, and its settings: a high-pass flipped to low-pass, or
       // moved off the preset's slope, is not the preset any more. The AutoTune stage does
-      // not compare its key, nor an automated parameter (TunerKey::ignore).
+      // not compare its tuning, nor an automated parameter (TunerKey::ignore).
       const holdsStage = (p: Plugin, i: number) => {
         const lenient = i === tunerStage;
         return p.type === fresh[i]!.type && p.enabled === fresh[i]!.enabled
           && p.params.length === fresh[i]!.params.length
-          && p.params.every((q, k) => (lenient && (isKeyParam(p.type, k) || (q.points?.length ?? 0) > 0))
+          && p.params.every((q, k) => (lenient && (isTuningParam(p.type, k) || (q.points?.length ?? 0) > 0))
             || (Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9 && (q.points?.length ?? 0) === 0))
           && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value);
       };
@@ -6742,6 +6744,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const keyOf = (p: Plugin | undefined) => p ? {
         root: Math.round((p.params.find((q) => q.index === 0)?.value ?? 0) * 11),
         scale: Math.round((p.params.find((q) => q.index === 1)?.value ?? 0) * 2),
+        detune: Math.round((p.params.find((q) => q.index === 9)?.value ?? 0.5) * 200 - 100),
       } : undefined;
       const result = (changed: boolean, replaced: boolean, adopted: boolean, tuner?: Plugin, skipped: string[] = []) => ok(command, {
         trackId, presetId: preset.id, revision: preset.revision,
@@ -6789,7 +6792,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         setChoice(1, (songKey.mode === "major" ? 1 : 2) / 2);
       }
 
-      // What the kept tuner needs: its non-key, non-automated values that differ, its
+      // What the kept tuner needs: its non-tuning, non-automated values that differ, its
       // bypass, its tag.
       const skipped: string[] = [];
       const keptWrites: { q: Plugin["params"][number]; value: number; display: string | undefined }[] = [];
@@ -6797,7 +6800,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (keptTuner) {
         const row = fresh[tunerStage]!;
         for (const q of keptTuner.params) {
-          if (isKeyParam(keptTuner.type, q.index)) continue;
+          if (isTuningParam(keptTuner.type, q.index)) continue;
           const want = row.params.find((x) => x.index === q.index);
           if (!want) continue;
           if ((q.points?.length ?? 0) > 0) { skipped.push(MOCK_AUTOTUNE_PARAM_IDS[q.index] ?? q.name); continue; }

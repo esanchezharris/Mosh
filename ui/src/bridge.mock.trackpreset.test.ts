@@ -529,6 +529,33 @@ describe("bridge.mock — apply_track_preset keeps the AutoTune key (native, 202
     expect(await nameOf(trackId)).toBe("Lead");
   });
 
+  it("Detune is part of the tuning: a detuned Tuned Lead re-applied is a no-op, and an update leaves it alone", async () => {
+    const trackId = await keyedTuned();
+    await setParam(trackId, 0, 9, 0.4013);                // a slider position between two cents
+    const tuner = (await tuners(trackId))[0]!;
+    expect(param(tuner, 9)).toBeCloseTo(0.4, 12);         // whole cents, as the engine snaps it
+    expect(tuner.params[9]!.display).toBe("-20 cents");
+    expect((await apply(trackId, TUNED)).data).toMatchObject({ changed: false, keyKept: { root: 5, scale: 2, detune: -20 } });
+    await setParam(trackId, 0, 2, 0.4);
+    expect((await apply(trackId, TUNED)).data).toMatchObject({ changed: true, keyKept: { root: 5, scale: 2, detune: -20 } });
+    expect([param((await tuners(trackId))[0], 2), param((await tuners(trackId))[0], 9)]).toEqual([RETUNE_40, param(tuner, 9)]);
+  });
+
+  it("a saved chain carries its Detune to a NEW tuner, and the song key does not touch it", async () => {
+    const source = await keyedTuned("Source");
+    await setParam(source, 0, 9, 0.6);
+    const file = ((await run("save_track_preset", { trackId: source, name: "Sharp" })).data as { file: string }).file;
+    await run("set_key", { tonic: "D", mode: "major" });
+    const fresh = await newAudioTrack("Fresh");
+    expect((await apply(fresh, file)).data).toMatchObject({ tunerKept: false });
+    const t = (await tuners(fresh))[0];
+    expect([param(t, 0), param(t, 1), param(t, 9)]).toEqual([2 / 11, 0.5, 0.6]);
+    // ...and a bundled chain puts a new one at 0
+    const plain = await newAudioTrack("Plain");
+    await apply(plain, TUNED);
+    expect(param((await tuners(plain))[0], 9)).toBe(0.5);
+  });
+
   it("other AutoTune settings move back in place, the key stays, the same tuner, one undo step", async () => {
     const trackId = await keyedTuned();
     await setParam(trackId, 0, 2, 0.4);
@@ -614,6 +641,7 @@ describe("bridge.mock — Fix it for a custom preset is one undo step", () => {
     // the key moves on the Lead after the save (a beat's key was accepted): F, Minor
     await run("set_plugin_param", { trackId: lead, index: 0, paramIndex: 0, value: 5 / 11 });
     await run("set_plugin_param", { trackId: lead, index: 0, paramIndex: 1, value: 1 });
+    await run("set_plugin_param", { trackId: lead, index: 0, paramIndex: 9, value: 0.4 });   // and so does its Detune
     const takes = await newAudioTrack("Takes");
     await run("apply_track_preset", { trackId: takes, file: "/presets/track-chain/mosh-tuned-lead-v0.json" });
     const before = JSON.stringify(await rack(takes));
@@ -631,8 +659,9 @@ describe("bridge.mock — Fix it for a custom preset is one undo step", () => {
     const tuner = after.find((p) => p.type === "moshAutoTune")!;
     expect(tuner.params.find((q) => q.index === 0)!.value).toBeCloseTo(5 / 11);
     expect(tuner.params.find((q) => q.index === 1)!.value).toBe(1);
+    expect(tuner.params.find((q) => q.index === 9)!.value).toBeCloseTo(0.4);
 
-    await run("undo");                                                 // ONE undo, not three
+    await run("undo");                                                 // ONE undo, not four
     expect(JSON.stringify(await rack(takes))).toBe(before);
   });
 

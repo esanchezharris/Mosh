@@ -352,6 +352,8 @@ TrackPreset makeTableProbe (const ProcessorSpec& row, int ordinal)
     for (int i = 0; i < row.numParams; ++i)
     {
         const auto& spec = row.params[i];
+        if (spec.sinceSchema > preset.schema)
+            continue;
         const double fraction = 0.31 + 0.07 * (i % 5);
         const float native = spec.nativeMin + (float) fraction * (spec.nativeMax - spec.nativeMin);
         double canonical = toCanonical (spec, native);
@@ -1221,8 +1223,8 @@ void runVocalPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSel
         const auto original = juce::File (presetFile).loadFileAsString();
         const auto notJson       = tempPreset ("vp-bad-notjson.json", "{ this is not json");
         const auto wrongKind     = tempPreset ("vp-bad-kind.json", R"({"waveShapes":[3,3,0,0],"params":{"Level 1":0.8}})");
-        // Re-specified 2026-12: this build reads schema 2, so the first one it refuses is 3.
-        const auto newerSchema   = tempPreset ("vp-bad-schema.json", original.replace ("\"schema\": 1", "\"schema\": 3"));
+        // Re-specified 2026-12-15: this build reads schema 3, so the first one it refuses is 4.
+        const auto newerSchema   = tempPreset ("vp-bad-schema.json", original.replace ("\"schema\": 1", "\"schema\": 4"));
         const auto badProcessor  = tempPreset ("vp-bad-processor.json", original.replace ("\"processor\": \"compressor\"", "\"processor\": \"DeEss\""));
         const auto badState      = tempPreset ("vp-bad-state.json", original.replace ("\"mode\": \"highpass\"", "\"mode\": \"bandpass\""));
         const auto unknownKey    = tempPreset ("vp-bad-key.json", original.replace ("\"unit\": \"Hz\"", "\"unit\": \"Hz\", \"extra\": 1"));

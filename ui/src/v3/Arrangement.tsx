@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { pickFiles, pickSaveFile } from "../bridge";
 import { runAction } from "../menuActions";
 import { useStore } from "../store";
@@ -13,6 +14,7 @@ import { pushEscapeHandler } from "../hooks/escapeStack";
 import { beatPx, clipBeats, clipBox, gridBeatCount, gridDensity, gridMarks, laneContentPx, secondsAtLaneX, visibleBeatWindow, type GridMark } from "./timeline";
 import { Playhead, RulerMarker, StartMarker } from "./Playhead";
 import { SectionStrip } from "./SectionStrip";
+import { attachTimelineZoom, zoomScrollLeft } from "./timelineZoom";
 import { isTrackLockedByOther, lockOwnerOfTrack } from "../multiplayer/sync";
 import type { Clip, Snapshot, Track } from "../types";
 import { useV3 } from "./shellState";
@@ -153,10 +155,10 @@ function TimelineCorner() {
         {SNAP_DIVISIONS.map((d) => <option key={d} value={d}>{DIV_LABEL[d]}</option>)}
       </select>
       <span className="tl-sp" />
-      <button type="button" className="ibtn" title="Zoom out (⌘−)" aria-label="Zoom out" data-testid="v3-zoom-out" onClick={() => zoom("zoom_out")}>
+      <button type="button" className="ibtn" title="Zoom out (⌘−, or pinch)" aria-label="Zoom out" data-testid="v3-zoom-out" onClick={() => zoom("zoom_out")}>
         <IconZoomOut />
       </button>
-      <button type="button" className="ibtn" title="Zoom in (⌘+)" aria-label="Zoom in" data-testid="v3-zoom-in" onClick={() => zoom("zoom_in")}>
+      <button type="button" className="ibtn" title="Zoom in (⌘+, or pinch)" aria-label="Zoom in" data-testid="v3-zoom-in" onClick={() => zoom("zoom_in")}>
         <IconZoomIn />
       </button>
     </div>
@@ -328,7 +330,9 @@ function ClipBody({
     if (e.button !== 0 || !editable) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const localX = e.clientX - rect.left;
-    const edgePx = liveFeel().edgeGrabPx;
+    // A clip drawn narrow (a whole song zoomed into the window) keeps a middle to move it by:
+    // the trim zones never take more than a quarter each.
+    const edgePx = Math.min(liveFeel().edgeGrabPx, rect.width / 4);
     const region = classifyClipRegion({ x: localX, y: e.clientY - rect.top, width: rect.width, height: rect.height, edgeGrabPx: edgePx, headerPx: 0 });
     const mods = modsOf(e);
     const table = liveGestureTable();
@@ -499,6 +503,49 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
       setScrollLeftPx(scrollerRef.current?.scrollLeft ?? 0);
     });
   };
+  // Two-finger (pinch) zoom and ⌘-scroll over the ruler and the lanes: timelineZoom.ts. The
+  // zoom and the scroll that keeps the pointed-at time in place are one commit: the grid
+  // window is rendered for the NEW scroll, then, once the new content width is laid out and
+  // before anything is painted, the scroll itself and the ruler with it.
+  const headRef = useRef<HTMLDivElement>(null);
+  const zoomTo = useRef<number | null>(null);
+  const viewportRef = useRef(viewportPx);
+  viewportRef.current = viewportPx;
+  useLayoutEffect(() => {
+    const el = scrollerRef.current;
+    if (zoomTo.current === null || !el) return;
+    el.scrollLeft = zoomTo.current;
+    zoomTo.current = null;
+    if (rulerRef.current) rulerRef.current.style.transform = `translateX(${-el.scrollLeft}px)`;
+  });
+  useEffect(() => {
+    const scroller = scrollerRef.current, head = headRef.current;
+    if (!scroller || !head) return;
+    return attachTimelineZoom([head, scroller], {
+      pxPerSec: () => useStore.getState().pxPerSec,
+      // The ruler row does not scroll, and its left edge is the lanes' (LANE_LEFT_PX). The
+      // ruler strip is a whole number of CSS px wide (lanePx), so how wide it is drawn says
+      // exactly what the "UI scale" setting makes of one.
+      view: () => {
+        const ruler = rulerRef.current;
+        const drawn = ruler ? ruler.getBoundingClientRect().width / ruler.offsetWidth : 1;
+        return {
+          laneLeft: ruler?.parentElement?.getBoundingClientRect().left ?? 0,
+          scrollLeft: scroller.scrollLeft,
+          scale: Number.isFinite(drawn) && drawn > 0 ? drawn : 1,
+        };
+      },
+      apply: (z) => {
+        const { snapshot: song, setPxPerSec } = useStore.getState();
+        if (!song) return;
+        const left = zoomScrollLeft(z, laneContentPx(song.session, z.px, viewportRef.current), viewportRef.current);
+        zoomTo.current = left;
+        flushSync(() => { setScrollLeftPx(left); setPxPerSec(z.px); });
+      },
+      sensitivity: () => liveFeel().zoomSensitivity,
+      frame: scheduleFrame,
+    });
+  }, []);
   return (
     <div className="main" data-testid="v3-arrangement" data-px-per-sec={pxPerSec}>
       <div className="workspace-head" role="toolbar" aria-label="Tracks">
@@ -521,7 +568,7 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
           onClick={() => run("insert_midi_clip")}>+ MIDI clip</button>
         <button type="button" className="btn sm" data-testid="v3-import-audio" onClick={() => { useV3.getState().setPane("browser"); useV3.getState().setBrowserTab("files"); }}>Import audio…</button>
       </div>
-      <div className="arr-head">
+      <div className="arr-head" ref={headRef}>
         <TimelineCorner />
         <div className="ruler-clip">
           <div className="ruler-scroll" ref={rulerRef} style={{ width: lanePx }}>

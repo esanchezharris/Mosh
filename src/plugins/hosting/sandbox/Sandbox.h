@@ -79,4 +79,7 @@ void setStateListener (std::function<void (juce::AudioPluginInstance&)>);
 /** TEST-ONLY hooks for --selftest. */
 int  helperPidFor (juce::AudioPluginInstance*);
 void setStallLimitMsForTesting (int ms);   // 0 restores the default (1000 ms)
+/** Widens the helper's window between reading the posted release and prepare, which is
+    otherwise a few nanoseconds: without it no test could show the two in the wrong order. */
+void setPostReadGapMsForTesting (juce::AudioPluginInstance*, int ms);
 } // namespace mosh::sandbox

@@ -489,7 +489,7 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
     };
 
     // ── PRESET-SAVE ──────────────────────────────────────────────────────────────────
-    section ("PRESET-SAVE: a saved chain re-applies exactly (schema 2, every native processor)");
+    section ("PRESET-SAVE: a saved chain re-applies exactly (schema 3, every native processor)");
     {
         // Two chains cover every row of the table (a preset holds eight stages).
         const std::vector<std::vector<const char*>> chains {
@@ -560,12 +560,12 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
             if (! parsed.ok)
                 continue;
             const auto& preset = parsed.preset;
-            check (preset.schema == 2 && preset.id == wantedId && preset.name == title && preset.revision == 0
+            check (preset.schema == 3 && preset.id == wantedId && preset.name == title && preset.revision == 0
                        && preset.provenance["source"].toString() == "user"
                        && preset.provenance["fromTrack"].toString() == (chainNumber == 1 ? "FF4 Source A" : "FF4 Source B")
                        && preset.provenance["savedAt"].toString().isNotEmpty()
                        && preset.validation["listening"].toString() == "not reviewed",
-                   tag + ": schema 2, the id and title, and provenance that says a user saved it");
+                   tag + ": schema 3, the id and title, and provenance that says a user saved it");
             check (preset.stages.back().bypassed && ! preset.stages.front().bypassed,
                    tag + ": the bypassed stage is saved bypassed");
             String fileMismatch;
@@ -1030,6 +1030,15 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         const auto cleanFile = bundledFile ("mosh-clean-lead-v0");
         const auto tunedFile = bundledFile ("mosh-tuned-lead-v0");
         check (cleanFile.isNotEmpty() && tunedFile.isNotEmpty(), "the two bundled chains are listed");
+
+        // This section counts undo steps, and the preset sections before it fill one project's
+        // history: at the undo manager's cap a new step pushes the oldest one out and the
+        // count stays the same (seen 2026-12-15). So it starts from an empty history.
+        auto& history = eng.edit().getUndoManager();
+        const int unitsHeld = history.getNumberOfUnitsTakenUpByStoredCommands(), stepsHeld = undoSteps();
+        history.clearUndoHistory();
+        check (undoSteps() == 0, "the undo history starts empty here (it held " + String (stepsHeld) + " steps, "
+                                     + String (unitsHeld) + " units)");
 
         // The user's preset: a soft clipper into a phaser, values off their defaults.
         const auto source = newTrack ("FF4 Swap Source");

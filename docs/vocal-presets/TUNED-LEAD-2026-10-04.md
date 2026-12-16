@@ -30,7 +30,7 @@ Why these:
 ## What changed to allow it
 
 The preset format (`src/moshops/TrackPreset.h`) now pins a third processor, `moshAutoTune`,
-with all nine of its parameters. Two encodings were added for it:
+with all nine of its parameters (Detune, its tenth, came on 2026-12-15: this schema 1 file does not name it, so a new tuner from it is at 0). Two encodings were added for it:
 
 - `%` values are stored as a 0–1 fraction (amount, mix, glide);
 - root and scale are choices, so a fractional value is an error rather than being rounded.

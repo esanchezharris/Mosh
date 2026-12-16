@@ -265,6 +265,12 @@ public:
         }
     }
     std::atomic<uint64_t> lateSinceNs { 0 };
+    uint32_t offlineGaveUpOn = 0;   // audio thread: the prepare an offline block already waited out
+
+    /** How long this helper may stay late before it counts as hung. Getting ready is set-up
+        work (a plug-in may load samples), so it gets the time a state load gets. Restarting
+        it sooner only starts the same wait again, until the restart budget is gone. */
+    uint64_t lateLimitNs() const { return late.load() == 2 ? kStateTimeoutNs : stallLimitNs(); }
 
 private:
     Link() = default;
@@ -853,27 +859,35 @@ void Proxy::writePlayHead (PlayHeadData& d)
 bool Proxy::processRemote (Link& l, juce::AudioBuffer<float>& buffer, bool bypassed)
 {
     auto* sh = l.sh;
-    if (l.late.load() != 0)
+    const bool offline = core->nonRealtime.load (std::memory_order_relaxed);
+    if (const int late = l.late.load(); late != 0)
     {
-        if (l.stillLate())
+        // A live block may have found it still getting ready just before an export began: the
+        // export waits for it all the same, once.
+        const bool waitForPrepare = offline && late == 2 && l.offlineGaveUpOn != sh->prepareSeq.load (std::memory_order_acquire);
+        if (! waitForPrepare && l.stillLate())
             return false;   // still late: dry again, and never two blocks in flight
         l.late.store (0);
         l.lateSinceNs.store (0);
     }
     const int nc = juce::jmin (kMaxChannels, buffer.getNumChannels());
-    const bool offline = core->nonRealtime.load (std::memory_order_relaxed);
     const double rate = juce::jmax (8000.0, getSampleRate());
     // A prepare is posted, not waited for. Until the helper has applied it, its plug-in
-    // cannot run: an offline render waits for it (up to the hang limit), real time does not.
+    // cannot run: an offline render waits for it, real time does not. Getting ready is set-up
+    // work, so it gets the time a state load gets, not the hang limit: a plug-in may load
+    // samples here, and a new helper says "ready" before its message loop runs, so the first
+    // prepare also waits out the rest of its launch.
     if (const auto want = sh->prepareSeq.load (std::memory_order_acquire);
         sh->preparedAck.load (std::memory_order_acquire) != want)
     {
-        const auto until = nowNs() + (offline ? stallLimitNs() : (uint64_t) (0.5e9 * buffer.getNumSamples() / rate));
-        for (auto ack = sh->preparedAck.load(); ack != want && nowNs() < until; ack = sh->preparedAck.load())
-            waitChange (sh->preparedAck, ack, until);
+        const auto until = nowNs() + (offline ? kStateTimeoutNs : (uint64_t) (0.5e9 * buffer.getNumSamples() / rate));
+        // In slices: a helper that dies here will never answer.
+        for (auto ack = sh->preparedAck.load(); ack != want && nowNs() < until && ! l.dead.load(); ack = sh->preparedAck.load())
+            waitChange (sh->preparedAck, ack, juce::jmin (until, nowNs() + 20'000'000ull));
         if (sh->preparedAck.load (std::memory_order_acquire) != want)
         {
             // Late once; every block after this one passes dry at once until it answers.
+            if (offline) l.offlineGaveUpOn = want;
             l.pendingPrepare.store (want);
             l.lateSinceNs.store (nowNs());
             l.late.store (2, std::memory_order_release);
@@ -1031,7 +1045,7 @@ void Supervisor::watch (const std::shared_ptr<Core>& c)
     // the helper may have caught up since: that is not a hang).
     const bool outstanding = lateSince != 0 && l->stillLate();
     const auto lateFor = outstanding ? nowNs() - lateSince : 0;
-    const bool hung = lateFor > stallLimitNs() || l->timedOut.load();
+    const bool hung = lateFor > l->lateLimitNs() || l->timedOut.load();
     if (dead || hung)
     {
         SBX_TRACE ("watch: pid %d dead=%d late=%d lateFor=%llu ms timedOut=%d -> restart",
@@ -1334,6 +1348,13 @@ int helperPidFor (juce::AudioPluginInstance* inst)
     return l != nullptr ? (int) l->pid : -1;
 }
 
+void setPostReadGapMsForTesting (juce::AudioPluginInstance* inst, int ms)
+{
+    if (auto* p = asProxy (inst))
+        if (auto l = p->getCore().link())
+            l->sh->testReadGapMs.store ((uint32_t) juce::jlimit (0, 100, ms));
+}
+
 #else   // ── not macOS: no sandbox; the factory only adds the fixture ─────────
 struct RenderCheck::Impl {};
 RenderCheck::RenderCheck() {}
@@ -1355,5 +1376,6 @@ bool isSandboxed (juce::AudioPluginInstance*) { return false; }
 juce::String restart (juce::AudioPluginInstance*) { return "plug-in sandboxing needs macOS 14.4 or later"; }
 void setStateListener (std::function<void (juce::AudioPluginInstance&)>) {}
 int helperPidFor (juce::AudioPluginInstance*) { return -1; }
+void setPostReadGapMsForTesting (juce::AudioPluginInstance*, int) {}
 #endif
 } // namespace mosh::sandbox

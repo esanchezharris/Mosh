@@ -180,12 +180,12 @@ TEST_CASE ("schema 1 is strict: every malformed or unsupported document is rejec
     }
     SECTION ("a newer schema is refused rather than half-read")
     {
-        // Re-specified 2026-12: this build reads schema 2 (TrackPreset.h, "TWO SCHEMAS"),
-        // so the first schema it must refuse is 3. Schema 0 is refused too.
-        auto d = validDoc(); obj (d).setProperty ("schema", 3);
+        // Re-specified 2026-12-15: this build reads schema 3 (TrackPreset.h, "THREE
+        // SCHEMAS"), so the first schema it must refuse is 4. Schema 0 is refused too.
+        auto d = validDoc(); obj (d).setProperty ("schema", 4);
         auto r = parseTrackPreset (d);
         CHECK_FALSE (r.ok);
-        CHECK (r.error.contains ("schema"));
+        CHECK (r.error.contains ("unsupported preset schema"));
         d = validDoc(); obj (d).setProperty ("schema", 0);
         r = parseTrackPreset (d);
         CHECK_FALSE (r.ok);
@@ -637,7 +637,11 @@ TEST_CASE ("schema 2 accepts every native processor, alone, with its values reso
         REQUIRE (r.preset.stages.size() == 1);
         const auto& st = r.preset.stages[0];
         CHECK (st.processor == &kProcessors[i]);
-        CHECK ((int) st.params.size() == kProcessors[i].numParams);
+        int inSchema2 = 0;   // re-specified 2026-12-15: AutoTune's detune is newer than this
+        for (int k = 0; k < kProcessors[i].numParams; ++k)
+            inSchema2 += kProcessors[i].params[k].sinceSchema <= 2 ? 1 : 0;
+        CHECK ((int) st.params.size() == inSchema2);
+        CHECK (inSchema2 == kProcessors[i].numParams - (juce::String (kProcessors[i].type) == "moshAutoTune" ? 1 : 0));
         CHECK ((int) st.state.size() == kProcessors[i].numState);
     }
 
@@ -1090,6 +1094,102 @@ TEST_CASE ("isTunerKeyParam: true for exactly the AutoTune's root and scale", "[
             keyParams += isTunerKeyParam (processor, param) ? 1 : 0;
         }
     CHECK (keyParams == 2);
+}
+
+TEST_CASE ("isTunerTuningParam: the key and the detune, and nothing else", "[track-preset][autotune][key][schema3]")
+{
+    juce::StringArray tuning;
+    for (const auto& processor : kProcessors)
+        for (int i = 0; i < processor.numParams; ++i)
+            if (isTunerTuningParam (processor, processor.params[i]))
+                tuning.add (juce::String (processor.type) + "." + processor.params[i].id);
+    CHECK (tuning.joinIntoString (",") == "moshAutoTune.root,moshAutoTune.scale,moshAutoTune.detune");
+}
+
+// ── schema 3 (2026-12-15): AutoTune's detune ────────────────────────────────────────────
+namespace
+{
+    juce::var schema3Tuner (juce::var detuneValue, const char* unit = "cents")
+    {
+        auto d = oneStage (2);
+        obj (d).setProperty ("schema", 3);
+        auto* p = new juce::DynamicObject();
+        p->setProperty ("value", detuneValue);
+        p->setProperty ("unit", unit);
+        obj (stage (d, 0)["params"]).setProperty ("detune", juce::var (p));
+        return d;
+    }
+}
+
+TEST_CASE ("schema 3 REQUIRES the AutoTune's detune, in whole cents within 100", "[track-preset][autotune][schema3]")
+{
+    CHECK (kSchema == 3);
+    const auto r = parseTrackPreset (schema3Tuner (-20));
+    INFO (r.error);
+    REQUIRE (r.ok);
+    CHECK (r.preset.schema == 3);
+    REQUIRE (r.preset.stages[0].params.size() == 10);
+    const auto* detune = r.preset.stages[0].findParam ("detune");
+    REQUIRE (detune != nullptr);
+    CHECK (detune->native == -20.0f);
+    CHECK (juce::String (detune->spec->stateProp) == "moshAutoTuneDetune");
+
+    for (int ok : { -100, -1, 0, 1, 100 })
+        CHECK (parseTrackPreset (schema3Tuner (ok)).ok);
+    for (const juce::var& bad : { juce::var (-101), juce::var (101), juce::var (12.5), juce::var ("20"), juce::var (true) })
+    {
+        INFO (bad.toString());
+        const auto refused = parseTrackPreset (schema3Tuner (bad));
+        CHECK_FALSE (refused.ok);
+        CHECK (refused.error.contains ("detune"));
+    }
+    CHECK_FALSE (parseTrackPreset (schema3Tuner (20, "semitones")).ok);
+
+    // Not stated under schema 3: refused, never defaulted.
+    auto missing = oneStage (2); obj (missing).setProperty ("schema", 3);
+    const auto none = parseTrackPreset (missing);
+    CHECK_FALSE (none.ok);
+    CHECK (none.error.contains ("detune"));
+}
+
+TEST_CASE ("a file older than schema 3 cannot name a detune and parses without one", "[track-preset][autotune][schema3]")
+{
+    for (int schema : { 1, 2 })
+    {
+        INFO ("schema " << schema);
+        auto old = oneStage (2); obj (old).setProperty ("schema", schema);
+        const auto r = parseTrackPreset (old);
+        INFO (r.error);
+        REQUIRE (r.ok);
+        CHECK (r.preset.stages[0].params.size() == 9);
+        CHECK (r.preset.stages[0].findParam ("detune") == nullptr);
+        // ...and it is written back as the file it was, with no detune from nowhere.
+        CHECK_FALSE (serializeTrackPreset (r.preset)["stages"][0]["params"].hasProperty ("detune"));
+
+        auto early = schema3Tuner (0); obj (early).setProperty ("schema", schema);
+        const auto refused = parseTrackPreset (early);
+        CHECK_FALSE (refused.ok);
+        CHECK (refused.error.contains ("unknown key: detune"));
+    }
+}
+
+TEST_CASE ("a schema-3 chain survives the file exactly, and every other processor is schema 2's", "[track-preset][schema3][serialize]")
+{
+    const auto first = parseTrackPreset (schema3Tuner (37));
+    REQUIRE (first.ok);
+    const auto again = parseTrackPresetText (trackPresetToText (first.preset));
+    INFO (again.error);
+    REQUIRE (again.ok);
+    requireSamePreset (first.preset, again.preset);
+
+    for (int i = 0; i < (int) std::size (kProcessors); ++i)
+    {
+        if (juce::String (kProcessors[i].type) == "moshAutoTune")
+            continue;
+        INFO (kProcessors[i].type);
+        auto d = oneStage (i); obj (d).setProperty ("schema", 3);
+        CHECK (parseTrackPreset (d).ok);
+    }
 }
 
 namespace

@@ -99,6 +99,7 @@ RetuneReadout RetuneCore::process (float* mono, int numSamples, const RetuneSett
     params.amount = settings.amount;
     params.maxCorrectionCents = settings.maxCorrectionCents;
     params.glide = settings.glide;
+    params.detuneCents = (double) std::clamp (settings.detuneCents, -kMaxDetuneCents, kMaxDetuneCents);
 
     const float mix = std::clamp (settings.mix, 0.0f, 1.0f);
     const float gain = std::pow (10.0f, settings.outputDb / 20.0f);

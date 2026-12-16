@@ -21,6 +21,7 @@ import { MixInspector } from "./MixInspector";
 import { MoshiDock } from "./MoshiDock";
 import { QuickRecord } from "./QuickRecord";
 import { isGuardNote } from "./speakerGuard";
+import { WorkspaceNotice } from "./WorkspaceNotice";
 import { MultiplayerLauncher } from "./MultiplayerLauncher";
 import { PhoneLauncher } from "./PhoneLauncher";
 import { TrainingLauncher } from "./TrainingLauncher";
@@ -130,18 +131,5 @@ export function AppV3() {
       <PianoRoll />
     </div>
     </MoshTipProvider>
-  );
-}
-
-/** The workspace's one notice line (lastError): a styled bar that wraps inside the window,
- *  with a dismiss. The speaker guard's and the HEAR switch's notes are information (role
- *  "status", a calm tint); anything else is an error (role "alert"). */
-export function WorkspaceNotice({ text, guard }: { text: string; guard: boolean }) {
-  return (
-    <div className="v3-notice" data-testid="v3-notice" data-kind={guard ? "info" : "error"} role={guard ? "status" : "alert"}>
-      <span className="v3-notice-text">{text}</span>
-      <button type="button" className="v3-notice-x" data-testid="v3-notice-dismiss" aria-label="Dismiss"
-        onClick={() => useStore.getState().setLastError(null)}>×</button>
-    </div>
   );
 }
