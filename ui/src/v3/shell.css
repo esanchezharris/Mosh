@@ -261,7 +261,9 @@
 /* The ruler draws the lanes' own grid marks (gridMarks): a tick on the bottom edge at each mark,
    the label just right of it. Absolutely placed, so it cannot drift from the lanes. */
 .v3-shell .ruler { position: relative; height: 20px; overflow: hidden; background: var(--top); border: none; }
-.v3-shell .rmark { position: absolute; top: 0; bottom: 0; width: 0; }
+/* Not a pointer's target: a click is the ruler's, and a pinch must not start on a mark that
+   goes away as the zoom thins them out (timelineZoom.ts). */
+.v3-shell .rmark { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
 .v3-shell .rmark .tick { position: absolute; left: 0; bottom: 0; width: 1px; height: 4px; background: var(--grid-bar); }
 .v3-shell .rmark .tick.bar { height: 8px; background: color-mix(in srgb, var(--text) 30%, transparent); }
 .v3-shell .rn { position: absolute; left: 4px; top: 3px; white-space: nowrap; font-size: 9px; font-family: var(--mono); color: var(--muted); }

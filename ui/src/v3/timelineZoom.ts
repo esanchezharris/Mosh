@@ -23,9 +23,11 @@ export interface ZoomSession {
 }
 
 /** Start a zoom at a pointer. Left of the lane (over the sticky headers) it anchors at the
- *  lane's visible left edge. */
-export function beginZoom(p: { clientX: number; laneLeft: number; scrollLeft: number; pxPerSec: number }): ZoomSession {
-  const anchorX = Math.max(0, p.clientX - p.laneLeft);
+ *  lane's visible left edge. `clientX` and `laneLeft` are window px; `scrollLeft` and
+ *  `pxPerSec` are the page's own (CSS) px, which the "UI scale" setting draws `scale` window
+ *  px wide. A session is in CSS px throughout. */
+export function beginZoom(p: { clientX: number; laneLeft: number; scrollLeft: number; pxPerSec: number; scale?: number }): ZoomSession {
+  const anchorX = Math.max(0, p.clientX - p.laneLeft) / (p.scale ?? 1);
   return { anchorX, anchorSec: (Math.max(0, p.scrollLeft) + anchorX) / p.pxPerSec, px: p.pxPerSec };
 }
 
@@ -66,9 +68,10 @@ interface GestureLike extends Event { scale: number; clientX: number }
 
 export interface ZoomIO {
   pxPerSec: () => number;
-  /** Where the lanes are: lane second 0's client x at scroll 0, and the scroll. Reads layout,
-   *  so it is asked once per gesture. */
-  view: () => { laneLeft: number; scrollLeft: number };
+  /** Where the lanes are: lane second 0's client x at scroll 0, the scroll, and how many
+   *  window px one CSS px is drawn (1 when not given). Reads layout, so it is asked once per
+   *  gesture. */
+  view: () => { laneLeft: number; scrollLeft: number; scale?: number };
   /** Draw this zoom. At most once per animation frame. */
   apply: (session: ZoomSession) => void;
   sensitivity?: () => number;
@@ -85,12 +88,16 @@ export const WHEEL_STREAM_MS = 150;
 const WHEEL_SESSION_MS = 250;
 /** A stray plain wheel event within this of a pinch step belongs to the pinch. */
 const GESTURE_WHEEL_MS = 100;
+/** A pinch that has said nothing for this long when a wheel event comes is over, whether or
+ *  not its gestureend arrived. (If it was only resting, its next change starts afresh.) */
+export const GESTURE_STALE_MS = 400;
 
 /** Listen for the zoom gestures on `targets` (the ruler row and the lanes). Returns the
  *  detacher. While a pointer button is down there (a clip, trim or playhead drag) the zoom
  *  stands still: those drags measure from where they were pressed, at the zoom of the press. */
 export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO): () => void {
   const now = io.now ?? (() => performance.now());
+  const active = { passive: false } as const;
   let session: ZoomSession | null = null;
   let cancelFrame: (() => void) | null = null;
   let held = false;
@@ -101,6 +108,11 @@ export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO):
   // Gesture: the last cumulative scale, null between pinches.
   let scale: number | null = null;
   let gestureAt = -Infinity;
+  // WebKit sends a whole pinch to the node it started on, also after that node has left the
+  // page (a bar number the zoom thinned out, a redrawn clip), from where nothing bubbles to
+  // `targets` any more. So for the length of a pinch that node is listened to itself.
+  let origin: EventTarget | null = null;
+  let handled: Event | null = null;
 
   const begin = (clientX: number) => beginZoom({ clientX, pxPerSec: io.pxPerSec(), ...io.view() });
   const step = (clientX: number, factor: number) => {
@@ -117,6 +129,10 @@ export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO):
 
   const onWheel = (e: WheelEvent) => {
     const t = now();
+    if (scale !== null && t - gestureAt > GESTURE_STALE_MS) {
+      scale = null;
+      if (!cancelFrame) session = null;
+    }
     const sinceWheel = t - wheelAt;
     wheelAt = t;
     const asked = e.ctrlKey ? "ctrl" : e.metaKey ? "meta" : "scroll";
@@ -134,25 +150,37 @@ export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO):
     if (!session) wheelX = e.clientX;
     step(e.clientX, wheelZoomFactor(e, io.sensitivity?.() ?? 1));
   };
+  const follow = (node: EventTarget | null) => {
+    origin?.removeEventListener("gesturechange", onGestureChange);
+    origin?.removeEventListener("gestureend", onGestureEnd);
+    origin = node;
+    node?.addEventListener("gesturechange", onGestureChange, active);
+    node?.addEventListener("gestureend", onGestureEnd, active);
+  };
+  const release = () => { scale = null; follow(null); };
   const onGestureStart = (ev: Event) => {
     const e = ev as GestureLike;
     e.preventDefault();
     gestureAt = now();
     scale = e.scale > 0 ? e.scale : 1;
     session = held ? null : begin(e.clientX);
+    follow(targets.includes(e.target as HTMLElement) ? null : e.target);
   };
   const onGestureChange = (ev: Event) => {
+    if (ev === handled) return;                   // the node heard it first, now it bubbled here
+    handled = ev;
     const e = ev as GestureLike;
     e.preventDefault();
     gestureAt = now();
-    const last = scale ?? 1;
     if (!(e.scale > 0)) return;
+    const last = scale ?? e.scale;                // given up as over while it only rested
     scale = e.scale;
     if (!held) step(e.clientX, e.scale / last);
   };
   const onGestureEnd = (ev: Event) => {
+    if (ev === handled) return;
     onGestureChange(ev);
-    scale = null;          // the session stays for the frame still to come; the next pinch starts its own
+    release();             // the session stays for the frame still to come; the next pinch starts its own
     wheelAt = -Infinity;
   };
   const onDown = (e: Event) => { if ((e as PointerEvent).button === 0) held = true; };
@@ -160,7 +188,6 @@ export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO):
   // A scrollbar press need not send its pointerup: the next move without a button settles it.
   const onMove = (e: Event) => { if (held && (e as PointerEvent).buttons === 0) held = false; };
 
-  const active = { passive: false } as const;
   for (const el of targets) {
     el.addEventListener("wheel", onWheel, active);
     el.addEventListener("gesturestart", onGestureStart, active);
@@ -173,6 +200,7 @@ export function attachTimelineZoom(targets: readonly HTMLElement[], io: ZoomIO):
   return () => {
     cancelFrame?.();
     cancelFrame = null;
+    release();
     for (const el of targets) {
       el.removeEventListener("wheel", onWheel);
       el.removeEventListener("gesturestart", onGestureStart);

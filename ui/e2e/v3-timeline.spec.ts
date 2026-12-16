@@ -742,6 +742,67 @@ test("WebKit's pinch (gesture events) does the same, never jumps on the way, and
   expect(await under(page, 760)).toEqual(out);
 });
 
+test("a pinch that starts on a bar number carries on when the zoom takes that number away, and ends", async ({ page }) => {
+  await bootV3(page);
+  // A press there is the ruler's, not the mark's, so no mark is ever a gesture's first node.
+  const hit = await page.locator('[data-testid="v3-ruler"] .rn.beat').nth(3).evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return (document.elementFromPoint(r.left + 1, r.top + 4) as HTMLElement).dataset.testid;
+  });
+  expect(hit).toBe("v3-ruler");
+  // And if the first node does go away, the pinch is still heard (WebKit keeps sending to it).
+  const mid = await page.evaluate(async () => {
+    const two = () => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+    const mark = [...document.querySelectorAll('[data-testid="v3-ruler"] .rn.beat')].find((e) => e.getBoundingClientRect().left > 600)!;
+    const x = mark.getBoundingClientRect().left + 1;
+    const fire = (type: string, scale: number) => mark.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale, clientX: x, clientY: 0 }));
+    fire("gesturestart", 1);
+    for (const s of [0.8, 0.6, 0.4, 0.3]) { fire("gesturechange", s); await two(); }
+    const gone = !mark.isConnected;
+    fire("gesturechange", 0.25); await two();
+    fire("gestureend", 0.25); await two();
+    return { x, gone };
+  });
+  expect(mid.gone).toBe(true);                                  // anti-vacuity: the beat labels did go
+  expect(await pxPerSec(page)).toBeCloseTo(20, 6);
+  // The pinch is over: ⌘ + scroll at another place zooms there.
+  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { setPxPerSec: (v: number) => void } } }).__moshStore.getState().setPxPerSec(200));
+  await scrollTo(page, 2000);
+  const lane = (await page.locator('[data-testid="v3-track"] .lane').nth(1).boundingBox())!;
+  await page.mouse.move(900, lane.y + 30);
+  const before = await under(page, 900);
+  await page.keyboard.down("Meta");
+  for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -40);
+  await page.keyboard.up("Meta");
+  await frames(page);
+  const zoomed = await under(page, 900);
+  expect(zoomed.px).toBeGreaterThan(250);
+  samePlace(zoomed, before.ruler);
+});
+
+for (const uiScale of [0.8, 1.2, 1.4]) test(`at UI scale ${uiScale} the second under the pointer still stays there`, async ({ page }) => {
+  await bootV3(page);
+  await page.evaluate((s) => { (document.documentElement.style as CSSStyleDeclaration & { zoom: string }).zoom = String(s); }, uiScale);
+  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { setPxPerSec: (v: number) => void } } }).__moshStore.getState().setPxPerSec(100));
+  await scrollTo(page, 700);
+  // Read from the drawn ticks, which is what the singer sees: where they are says which second.
+  const tickSec = (x: number) => page.evaluate((at) => {
+    const t = [...document.querySelectorAll('[data-testid="v3-ruler"] .tick')]
+      .map((e) => ({ beat: Number((e as HTMLElement).dataset.beat), x: e.getBoundingClientRect().left })).sort((a, b) => a.beat - b.beat);
+    const a = t[0]!, b = t.at(-1)!;
+    return { sec: (a.beat + ((at - a.x) / (b.x - a.x)) * (b.beat - a.beat)) / 2, pxPerSec: (2 * (b.x - a.x)) / (b.beat - a.beat) };   // 120 BPM
+  }, x);
+  const lane = (await page.locator('[data-testid="v3-track"] .lane').nth(1).boundingBox())!;
+  const x = 700;
+  await page.mouse.move(x, lane.y + 20);
+  const before = await tickSec(x);
+  expect(before.pxPerSec).toBeCloseTo(100 * uiScale, 0);        // anti-vacuity: drawn at the UI scale
+  await pinch(page, -6, 14);
+  const zoomed = await tickSec(x);
+  expect(zoomed.pxPerSec).toBeGreaterThan(before.pxPerSec * 2);
+  expect(Math.abs(zoomed.sec - before.sec) * zoomed.pxPerSec).toBeLessThan(3);   // window px
+});
+
 test("over the track headers the lanes' left edge stays put; a clip drag in progress is not zoomed under", async ({ page }) => {
   await bootV3(page);
   await scrollTo(page, 400);

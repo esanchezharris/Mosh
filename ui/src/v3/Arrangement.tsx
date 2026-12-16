@@ -523,11 +523,18 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
     if (!scroller || !head) return;
     return attachTimelineZoom([head, scroller], {
       pxPerSec: () => useStore.getState().pxPerSec,
-      // The ruler row does not scroll, and its left edge is the lanes' (LANE_LEFT_PX).
-      view: () => ({
-        laneLeft: rulerRef.current?.parentElement?.getBoundingClientRect().left ?? 0,
-        scrollLeft: scroller.scrollLeft,
-      }),
+      // The ruler row does not scroll, and its left edge is the lanes' (LANE_LEFT_PX). The
+      // ruler strip is a whole number of CSS px wide (lanePx), so how wide it is drawn says
+      // exactly what the "UI scale" setting makes of one.
+      view: () => {
+        const ruler = rulerRef.current;
+        const drawn = ruler ? ruler.getBoundingClientRect().width / ruler.offsetWidth : 1;
+        return {
+          laneLeft: ruler?.parentElement?.getBoundingClientRect().left ?? 0,
+          scrollLeft: scroller.scrollLeft,
+          scale: Number.isFinite(drawn) && drawn > 0 ? drawn : 1,
+        };
+      },
       apply: (z) => {
         const { snapshot: song, setPxPerSec } = useStore.getState();
         if (!song) return;

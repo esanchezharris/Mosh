@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MAX_PX_PER_SEC, MIN_PX_PER_SEC } from "../zoomRange";
-import { attachTimelineZoom, beginZoom, wheelZoomFactor, zoomBy, zoomScrollLeft, type ZoomSession } from "./timelineZoom";
+import { GESTURE_STALE_MS, attachTimelineZoom, beginZoom, wheelZoomFactor, zoomBy, zoomScrollLeft, type ZoomSession } from "./timelineZoom";
 
 // Friends round 3: two fingers zoom the timeline, and the time under the pointer stays there.
 
@@ -53,6 +53,15 @@ describe("the zoom maths", () => {
     const end = beginZoom({ clientX: 200, laneLeft: 200, scrollLeft: 3000, pxPerSec: 80 });
     expect(zoomScrollLeft(end, 2500, 1000)).toBe(1500);
     expect(zoomScrollLeft(end, 1000, 1000)).toBe(0);                   // content no wider than the view
+  });
+
+  it("counts the pointer in the page's own px when the UI is scaled", () => {
+    // UI scale 1.25: the pointer is 1000 window px right of the lane, which is 800 CSS px.
+    const s = beginZoom({ clientX: 1250, laneLeft: 250, scrollLeft: 1600, pxPerSec: 80, scale: 1.25 });
+    expect(s.anchorX).toBe(800);
+    expect(s.anchorSec).toBe(30);
+    const z = zoomBy(s, 3);
+    expect(zoomScrollLeft(z, WIDE, 1000)).toBe(30 * 240 - 800);
   });
 
   it("ignores a factor that is not one", () => {
@@ -132,6 +141,51 @@ describe("the gestures", () => {
     gesture("gesturestart", 1, 300); gesture("gesturechange", 2, 300); flush();
     expect(px).toBeCloseTo(120, 9);
     expect(secAt(300, LANE, scrollLeft, px)).toBeCloseTo(next, 9);
+  });
+
+  it("goes on when the thing the pinch started on leaves the page, and ends when it ends", () => {
+    const mark = document.createElement("span");
+    el.appendChild(mark);
+    const fire = (type: string, scale: number) => {
+      const e = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale, clientX: 700 });
+      mark.dispatchEvent(e);                             // WebKit keeps sending to the first node
+      return e.defaultPrevented;
+    };
+    const sec = secAt(700, LANE, scrollLeft, px);
+    fire("gesturestart", 1);
+    fire("gesturechange", 1.5); flush();
+    expect(px).toBeCloseTo(120, 9);                      // once, though two listeners heard it
+    mark.remove();
+    expect(fire("gesturechange", 2)).toBe(true); flush();
+    expect(px).toBeCloseTo(160, 9);
+    expect(secAt(700, LANE, scrollLeft, px)).toBeCloseTo(sec, 9);
+    expect(fire("gestureend", 2)).toBe(true); flush();
+    // Over: the node is let go of, and ⌘ + scroll somewhere else zooms there.
+    expect(fire("gesturechange", 4)).toBe(false); flush();
+    expect(px).toBeCloseTo(160, 9);
+    later(50); scrollLeft = 9000;
+    const there = secAt(700, LANE, scrollLeft, px);
+    wheel({ deltaY: -20, metaKey: true, clientX: 700 }); flush();
+    expect(px).toBeGreaterThan(165);
+    expect(secAt(700, LANE, scrollLeft, px)).toBeCloseTo(there, 9);
+  });
+
+  it("a pinch whose end never arrived is over by the next ⌘ + scroll; one that only rested does not jump", () => {
+    gesture("gesturestart", 1); gesture("gesturechange", 1.5); flush();
+    later(GESTURE_STALE_MS + 1);
+    scrollLeft = 9000;                                   // scrolled elsewhere since
+    const there = secAt(700, LANE, scrollLeft, px);
+    wheel({ deltaY: -20, metaKey: true, clientX: 700 }); flush();
+    expect(px).toBeGreaterThan(120);
+    expect(secAt(700, LANE, scrollLeft, px)).toBeCloseTo(there, 9);
+    // It was resting after all: its next change counts from where it rested.
+    const from = px;
+    later(500);
+    gesture("gesturechange", 1.5); flush();
+    expect(px).toBeCloseTo(from, 9);
+    gesture("gesturechange", 1.65); flush();
+    expect(px).toBeCloseTo(from * 1.1, 9);
+    expect(secAt(700, LANE, scrollLeft, px)).toBeCloseTo(there, 9);
   });
 
   it("a pinch against the end of the range draws nothing", () => {
