@@ -211,7 +211,8 @@ the prototype's `processRemote` (`tools/plugin-sandbox-bench/main.cpp`).
 - **Renders** (export, bounce, freeze, the reactive re-bounce): for a faster-than-real-time
   render, `te::Renderer` calls `setNonRealtime (true)` on each **enabled** `ExternalPlugin`
   (`tracktion_Renderer.cpp:345-352`, from the render thread). The proxy forwards that, and
-  switches to **waiting without the 50 % deadline** (still bounded by the hang limit), so
+  switches to **waiting without the 50 % deadline** (still bounded by the hang limit; a
+  plug-in that is still getting ready gets the 5 s a state load gets, since 2026-12-16), so
   its setter must be thread-safe. That signal is not enough, though. Mosh also renders in
   real time (`realTimeRender` for Serum sessions and `renderMode == "realtime"`,
   `MoshOps.ProjectIo.cpp:749`, `:1031`; `MoshOps.Generative.cpp:615`), and then no

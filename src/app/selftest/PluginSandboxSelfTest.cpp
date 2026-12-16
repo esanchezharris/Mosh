@@ -196,9 +196,22 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         check (ok (r), "load_plugin fixture" + why (r));
         return (int) dataOf (r).getProperty ("index", -1);
     };
+    // By name, never by position: a hosted plug-in's parameters 0 and 1 are Tracktion's own
+    // Dry Level and Wet Level, and only the ones after them reach the plug-in.
+    auto gainVar = [&] (int index) -> var
+    {
+        const var params = pluginVar (index).getProperty ("params", var());   // a copy, as above
+        if (auto* list = params.getArray())
+            for (auto& p : *list)
+                if (p.getProperty ("name", var()).toString() == "Gain")
+                    return p;
+        return {};
+    };
     auto setGain = [&] (int index, double v)
     {
-        return ok (command (ops, "set_plugin_param", object ({ { "trackId", tid }, { "index", index }, { "paramIndex", 0 }, { "value", v } })));
+        const int paramIndex = (int) gainVar (index).getProperty ("index", -1);
+        return paramIndex >= 0
+               && ok (command (ops, "set_plugin_param", object ({ { "trackId", tid }, { "index", index }, { "paramIndex", paramIndex }, { "value", v } })));
     };
     int renders = 0;
     auto render = [&] (String& error, double atRate = 48000.0) -> std::vector<float>
@@ -228,7 +241,10 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     check (setGain (index, 0.25), "gain 0.25 (in-process)");
     String error;
     const auto reference = render (error);
-    check (error.isEmpty() && peak (reference) > 0.05f, "in-process render (peak " + String (peak (reference), 3) + ")" + (error.isEmpty() ? String() : " -- " + error));
+    // 0.25 (the sine) x 0.25 (the gain) x 0.707 (centre pan) = 0.044. The fixture's default gain
+    // would give 0.088, so this also shows the parameter reached the plug-in.
+    check (error.isEmpty() && peak (reference) > 0.042f && peak (reference) < 0.047f,
+           "in-process render at gain 0.25 (peak " + String (peak (reference), 4) + ")" + (error.isEmpty() ? String() : " -- " + error));
     // The slow-to-prepare export below runs at another rate, so it needs its own reference.
     const auto reference44 = render (error, 44100.0);
     check (error.isEmpty() && ! reference44.empty(), "in-process render at 44.1 kHz" + (error.isEmpty() ? String() : " -- " + error));
@@ -259,6 +275,12 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     check (error.isEmpty() && ! sandboxed.empty(), "helper render" + (error.isEmpty() ? String() : " -- " + error));
     check (maxDiff (reference, sandboxed) == 0.0f,
            "the helper render nulls against in-process (max difference " + String (maxDiff (reference, sandboxed), 9) + ")");
+    {
+        juce::MemoryBlock got;
+        if (auto* e = liveExternal (index); e != nullptr && e->getAudioPluginInstance() != nullptr)
+            e->getAudioPluginInstance()->getStateInformation (got);
+        check (got.toString().contains ("gain=0.25"), "the gain set in Mosh is the plug-in's own, in the helper (" + got.toString() + ")");
+    }
 
     // Getting ready is not a hang. A new rate makes Tracktion prepare the plug-in again; this
     // one takes longer over it than the hang limit (1 s), as a big sampler or a reverb can, and
@@ -344,9 +366,7 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         inst->getStateInformation (got);
         check (got.toString().contains ("trim=0.5") && got.toString().contains ("gain=0.25"),
                "the new helper holds the chunk and the parameter value (" + got.toString() + ")");
-        const var params = pluginVar (index).getProperty ("params", var());
-        const var gain = params.size() > 0 ? params[0] : var();
-        check (std::abs ((double) gain.getProperty ("value", -1.0) - 0.25) < 1.0e-6,
+        check (std::abs ((double) gainVar (index).getProperty ("value", -1.0) - 0.25) < 1.0e-6,
                "the snapshot still reads gain 0.25");
     }
     check (undoSteps() == steps, "a restart adds no undo step (" + String (undoSteps() - steps) + ")");
