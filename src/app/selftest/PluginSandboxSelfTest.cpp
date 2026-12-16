@@ -141,7 +141,6 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     const auto fixture = sandbox::fixtureDescription();
     known.addType (fixture);
     const auto pluginId = PluginHost::idFor (fixture);
-    sandbox::setStallLimitMsForTesting (400);
     auto undoSteps = [&] { return eng.edit().getUndoManager().getUndoDescriptions().size(); };
 
     // 2 s of a 440 Hz sine at -12 dBFS.
@@ -202,12 +201,12 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         return ok (command (ops, "set_plugin_param", object ({ { "trackId", tid }, { "index", index }, { "paramIndex", 0 }, { "value", v } })));
     };
     int renders = 0;
-    auto render = [&] (String& error) -> std::vector<float>
+    auto render = [&] (String& error, double atRate = 48000.0) -> std::vector<float>
     {
         auto out = cb.tempPath ("sandbox-render-" + String (++renders) + ".wav");
         out.deleteFile();
         const auto r = command (ops, "export_audio", object ({ { "file", out.getFullPathName() }, { "format", "wav" },
-                                                               { "bitDepth", 32 }, { "sampleRate", rate }, { "range", "full" } }));
+                                                               { "bitDepth", 32 }, { "sampleRate", atRate }, { "range", "full" } }));
         error = ok (r) ? String() : errorOf (r);
         auto samples = ok (r) ? readMono (out) : std::vector<float>();
         out.deleteFile();
@@ -258,6 +257,25 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     check (maxDiff (reference, sandboxed) == 0.0f,
            "the helper render nulls against in-process (max difference " + String (maxDiff (reference, sandboxed), 9) + ")");
 
+    // Getting ready is not a hang. A new rate makes Tracktion prepare the plug-in again; this
+    // one takes longer over it than the hang limit (1 s), as a big sampler or a reverb can, and
+    // as a helper still launching does on a busy machine. The export waits for it.
+    {
+        auto setChunk = [&] (const String& chunk)
+        {
+            if (auto* e = liveExternal (index); e != nullptr && e->getAudioPluginInstance() != nullptr)
+                e->getAudioPluginInstance()->setStateInformation (chunk.toRawUTF8(), (int) chunk.getNumBytesAsUTF8());
+        };
+        setChunk ("mosh-sandbox-fixture-v1 gain=0.250000 trim=1.000000 prepareMs=1500");
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        const auto slow = render (error, 44100.0);
+        const auto tookMs = juce::Time::getMillisecondCounterHiRes() - t0;
+        check (tookMs > 1400.0, "the fixture did take 1.5 s to get ready for a new rate (export took " + String (tookMs, 0) + " ms)");
+        check (error.isEmpty() && std::abs (peak (slow) - peak (reference)) < 1.0e-3f,
+               "an export waits for a plug-in that is slow to get ready" + (error.isEmpty() ? String() : " -- " + error));
+        setChunk ("mosh-sandbox-fixture-v1 gain=0.250000 trim=1.000000");
+    }
+
     // ── CRASH ────────────────────────────────────────────────────────────────────
     section ("SANDBOX CRASH: a killed helper is replaced, with its state, and no undo step");
     auto* ext = liveExternal (index);
@@ -301,6 +319,9 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     // ── HANG ─────────────────────────────────────────────────────────────────────
     section ("SANDBOX HANG: a stopped helper never stalls Mosh, and an export refuses a gap");
     {
+        // A shorter hang limit for this section only: the others must not fail because a busy
+        // machine paused a healthy helper for less than Mosh itself would allow.
+        sandbox::setStallLimitMsForTesting (400);
         const int pid2 = pidOf (index);
         if (! signalHelper (pid2, SIGSTOP)) { check (false, "could not stop the helper (pid " + String (pid2) + "): hang sections skipped"); return; }
         auto t0 = juce::Time::getMillisecondCounterHiRes();
@@ -323,6 +344,7 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         check (waitFor ([&] { return ! alive (pid2); }, 2000), "the hung process was killed (and reaped)");
         const auto afterHang = render (error);
         check (error.isEmpty() && maxDiff (halved, afterHang) == 0.0f, "the next export is whole again" + (error.isEmpty() ? String() : " -- " + error));
+        sandbox::setStallLimitMsForTesting (0);
     }
 
     // ── REOPEN ───────────────────────────────────────────────────────────────────
