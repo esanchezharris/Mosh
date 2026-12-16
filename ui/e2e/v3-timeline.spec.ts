@@ -769,9 +769,9 @@ test("over the track headers the lanes' left edge stays put; a clip drag in prog
   expect(await pxPerSec(page)).toBeGreaterThan(110);
 });
 
-test("the timeline can be pinched while it plays, and the playhead stays on its second", async ({ page }) => {
+for (const action of ["play", "record"]) test(`the timeline can be pinched during ${action}, and the playhead stays on its second`, async ({ page }) => {
   await bootV3(page);
-  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a: object) => Promise<unknown> } } }).__moshStore.getState().exec("set_transport", { action: "play" }));
+  await page.evaluate((a) => (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a: object) => Promise<unknown> } } }).__moshStore.getState().exec("set_transport", { action: a }), action);
   const lane = (await page.locator('[data-testid="v3-track"] .lane').nth(1).boundingBox())!;
   await page.mouse.move(700, lane.y + 30);
   const before = await under(page, 700);
@@ -785,6 +785,7 @@ test("the timeline can be pinched while it plays, and the playhead stays on its 
     return Math.abs(line.left + line.width / 2 - (handle.left + handle.width / 2));
   });
   expect(gap).toBeLessThan(1.5);
+  expect((await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { transport: { playing: boolean; recording: boolean } } } }).__moshStore.getState().transport))[action === "record" ? "recording" : "playing"]).toBe(true);
 });
 
 test("zoomed far out, a narrow clip still has a middle to move it by", async ({ page }) => {
