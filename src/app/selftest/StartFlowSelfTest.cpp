@@ -575,21 +575,19 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
             }
             // Nor is the partner written while the edited lane's own Detune follows a curve:
             // playback puts that lane back on it, so only the partner would have moved.
-            if (auto* lane = trackOf (takes))
             {
                 const auto found = liveAutoTunes (eng.edit(), takes);
                 auto param = found.size() == 1 ? found[0]->getAutomatableParameterByID ("detune") : nullptr;
                 check (param != nullptr, "DETUNE LINK: the Takes AutoTune has a Detune");
                 if (param != nullptr)
                 {
-                    param->getCurve().addPoint (te::TimePosition::fromSeconds (1.0), 10.0f, 0.0f, nullptr);
-                    param->getCurve().addPoint (te::TimePosition::fromSeconds (2.0), 10.0f, 0.0f, nullptr);
+                    param->getCurve().addPoint (tracktion::TimePosition::fromSeconds (1.0), 10.0f, 0.0f, nullptr);
+                    param->getCurve().addPoint (tracktion::TimePosition::fromSeconds (2.0), 10.0f, 0.0f, nullptr);
                     result = set (takes, 9, 0.65);
                     check (ok (result) && linkedTo (result).isEmpty() && near (cents (vocal), 20.0f),
                            "DETUNE LINK: an automated Detune on the edited lane is not carried over");
                     param->getCurve().clear (nullptr);
                 }
-                lane->automationMode = te::AutomationMode::read;
             }
             // Lanes left apart (an older song) meet again at the next change.
             before = steps();
