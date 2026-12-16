@@ -229,6 +229,9 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     String error;
     const auto reference = render (error);
     check (error.isEmpty() && peak (reference) > 0.05f, "in-process render (peak " + String (peak (reference), 3) + ")" + (error.isEmpty() ? String() : " -- " + error));
+    // The slow-to-prepare export below runs at another rate, so it needs its own reference.
+    const auto reference44 = render (error, 44100.0);
+    check (error.isEmpty() && ! reference44.empty(), "in-process render at 44.1 kHz" + (error.isEmpty() ? String() : " -- " + error));
     check (ok (command (ops, "remove_plugin", object ({ { "trackId", tid }, { "index", index } }))), "in-process fixture removed");
 
     // The same chain, in a helper.
@@ -271,9 +274,40 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         const auto slow = render (error, 44100.0);
         const auto tookMs = juce::Time::getMillisecondCounterHiRes() - t0;
         check (tookMs > 1400.0, "the fixture did take 1.5 s to get ready for a new rate (export took " + String (tookMs, 0) + " ms)");
-        check (error.isEmpty() && std::abs (peak (slow) - peak (reference)) < 1.0e-3f,
-               "an export waits for a plug-in that is slow to get ready" + (error.isEmpty() ? String() : " -- " + error));
+        check (error.isEmpty() && maxDiff (reference44, slow) == 0.0f,
+               "an export waits for a plug-in that is slow to get ready, and nulls against in-process (max difference "
+                   + String (maxDiff (reference44, slow), 9) + ")" + (error.isEmpty() ? String() : " -- " + error));
         setChunk ("mosh-sandbox-fixture-v1 gain=0.250000 trim=1.000000");
+    }
+
+    // A graph rebuild can post a release and a prepare back to back. Whenever they reach the
+    // helper, the prepare has to win: run the other way round, the plug-in would stay off and
+    // every block would pass dry. An instance of its own, driven here directly.
+    {
+        String loadError;
+        auto spare = eng.engine().getPluginManager().createPluginInstance (fixture, rate, 512, loadError);
+        check (spare != nullptr && sandbox::isSandboxed (spare.get()), "a second sandboxed instance" + (loadError.isEmpty() ? String() : " -- " + loadError));
+        if (spare != nullptr)
+        {
+            spare->setNonRealtime (true);
+            spare->prepareToPlay (rate, 512);
+            juce::MidiBuffer midi;
+            int off = 0;
+            const int rounds = 63;
+            for (int i = 0; i < rounds; ++i)
+            {
+                spare->releaseResources();
+                spare->prepareToPlay (rate, 512);
+                juce::Thread::sleep (i % 21);      // up to one pass of the helper's loop later
+                juce::AudioBuffer<float> b (2, 512);
+                for (int c = 0; c < 2; ++c)
+                    juce::FloatVectorOperations::fill (b.getWritePointer (c), 1.0f, 512);
+                spare->processBlock (b, midi);
+                if (b.getSample (0, 511) != 0.5f)  // the fixture's default gain; dry would be 1
+                    ++off;
+            }
+            check (off == 0, "release then prepare, back to back, always leaves the plug-in on (off in " + String (off) + " of " + String (rounds) + ")");
+        }
     }
 
     // ── CRASH ────────────────────────────────────────────────────────────────────
