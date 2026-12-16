@@ -566,7 +566,7 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
             };
             check (point (0.0, 0.4) && point (1.0, 0.6), "K8b: its Detune ramps from -20 to +20 cents over a second");
             if (auto detune = k8bTuner != nullptr ? k8bTuner->getAutomatableParameterByID ("detune") : nullptr)
-                detune->updateToFollowCurve (te::TimePosition());
+                detune->updateToFollowCurve (tracktion::TimePosition());
             check (near (value (k8bTuner, "detune"), -20.0f), "K8b: it stands at -20 cents when the apply starts");
             before = steps();
             ops.setTrackPresetHooksForSelfTest (4, false);

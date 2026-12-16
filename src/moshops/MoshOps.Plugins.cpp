@@ -3156,7 +3156,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
         if (auto param = kept->getAutomatableParameterByID ("detune"))
         {
             if (trackPresetFaultPoint_ == 4)
-                param->updateToFollowCurve (te::TimePosition::fromSeconds (1.0));   // the rolling transport's own call
+                param->updateToFollowCurve (tracktion::TimePosition::fromSeconds (1.0));   // the rolling transport's own call
             else
                 param->setParameter (param->getCurrentValue() + 7.0f, juce::sendNotificationSync);
         }
