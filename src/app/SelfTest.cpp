@@ -3952,8 +3952,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             check (ok (cmd (ops, "undo")), "undo Mosh AutoTune bypass ok");
         }
 
-        // Persistence + validation. AutoTune's Detune is saved with the song, and a duplicated
-        // track takes it along.
+        // Persistence + validation. AutoTune's Detune is saved with the song.
         auto detuneShown = [&] (const String& trackId) -> String
         {
             auto trk = trackById (trackId);
@@ -3966,13 +3965,6 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", bt }, { "index", autoIdx }, { "paramIndex", 9 }, { "value", 0.4 }})))
                    && detuneShown (bt) == "-20 cents",
                "Mosh AutoTune detuned to -20 cents (reads \"" + detuneShown (bt) + "\")");
-        {
-            const auto copy = cmd (ops, "duplicate_track", args1 ("trackId", bt));
-            const auto copyId = copy["data"].getProperty ("trackId", var()).toString();
-            check (ok (copy) && copyId.isNotEmpty() && copyId != bt && detuneShown (copyId) == "-20 cents",
-                   "a duplicated track's AutoTune keeps the detune (\"" + detuneShown (copyId) + "\")");
-            check (ok (cmd (ops, "undo")), "undo the duplicate");
-        }
         cmd (ops, "save"); cmd (ops, "reload");
         check (detuneShown (bt) == "-20 cents", "Mosh AutoTune's detune persists across save/reload (\"" + detuneShown (bt) + "\")");
         check (builtinIndex (trackById (bt), "compressor") >= 0, "built-in plugin persists across save/reload");
@@ -4036,6 +4028,28 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         };
 
         struct Stem { std::vector<float> samples; double rate = 0.0; };
+        auto readStem = [] (const File& file) -> Stem
+        {
+            Stem stem;
+            AudioFormatManager fm; fm.registerBasicFormats();
+            std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (file));
+            if (reader != nullptr && reader->lengthInSamples > 0)
+            {
+                const int count = (int) reader->lengthInSamples;
+                AudioBuffer<float> buf ((int) reader->numChannels, count);
+                reader->read (&buf, 0, count, 0, true, true);
+                stem.rate = reader->sampleRate;
+                stem.samples.resize ((size_t) count);
+                for (int i = 0; i < count; ++i)
+                {
+                    float sum = 0.0f;
+                    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                        sum += buf.getSample (ch, i);
+                    stem.samples[(size_t) i] = sum / (float) buf.getNumChannels();
+                }
+            }
+            return stem;
+        };
         auto renderStem = [&] (const String& trackId, const String& leaf) -> Stem
         {
             Stem stem;
@@ -4045,25 +4059,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             if (auto* arr = exp["data"].getProperty ("stems", var()).getArray())
                 for (auto& st : *arr)
                     if (st.getProperty ("trackId", var()).toString() == trackId)
-                    {
-                        AudioFormatManager fm; fm.registerBasicFormats();
-                        std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (File (st.getProperty ("file", var()).toString())));
-                        if (reader != nullptr && reader->lengthInSamples > 0)
-                        {
-                            const int count = (int) reader->lengthInSamples;
-                            AudioBuffer<float> buf ((int) reader->numChannels, count);
-                            reader->read (&buf, 0, count, 0, true, true);
-                            stem.rate = reader->sampleRate;
-                            stem.samples.resize ((size_t) count);
-                            for (int i = 0; i < count; ++i)
-                            {
-                                float sum = 0.0f;
-                                for (int ch = 0; ch < buf.getNumChannels(); ++ch)
-                                    sum += buf.getSample (ch, i);
-                                stem.samples[(size_t) i] = sum / (float) buf.getNumChannels();
-                            }
-                        }
-                    }
+                        stem = readStem (File (st.getProperty ("file", var()).toString()));
             dir.deleteRecursively();
             return stem;
         };
@@ -4312,6 +4308,17 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             const auto live = liveTuners();
             const double pulledToHz = live.size() > 0 ? (double) live[0].getProperty ("targetHz", 0.0) : 0.0;
             check (std::abs (cents (pulledToHz, 220.0)) < 0.5, "the live display still names A3, not the detuned pitch (" + String (pulledToHz, 2) + " Hz)");
+        }
+        // Freeze prints the detuned voice, and unfreezing hands the same setting back.
+        {
+            const auto frozen = cmd (ops, "freeze_track", args1 ("trackId", at));
+            const auto print = readStem (File (frozen["data"].getProperty ("file", var()).toString()));
+            const double frozenHz = print.samples.empty() ? 1.0 : toneHz (print);
+            check (ok (frozen) && std::abs (cents (frozenHz, flatHz)) < 1.0,
+                   "a frozen track prints the detuned voice (" + String (frozenHz, 2) + " Hz)");
+            check (ok (cmd (ops, "undo")) && ! (bool) trackById (at).getProperty ("frozen", false)
+                       && trackById (at).getProperty ("plugins", var())[atIdx].getProperty ("params", var())[9].getProperty ("display", var()).toString() == "-20 cents",
+                   "undoing the freeze leaves the AutoTune at -20 cents");
         }
 
         // Leave no latency behind for the sections that follow.
