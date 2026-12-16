@@ -99,9 +99,9 @@ private:
 
     moshfx::retune::LivePitchLatch livePitch;
     juce::CachedValue<float> rootValue, scaleValue, retuneValue, amountValue, rangeValue, mixValue, outputValue,
-                             glideValue, lookaheadValue;
+                             glideValue, lookaheadValue, detuneValue;
     te::AutomatableParameter::Ptr rootParam, scaleParam, retuneParam, amountParam, rangeParam, mixParam, outputParam,
-                                  glideParam, lookaheadParam;
+                                  glideParam, lookaheadParam, detuneParam;
     moshfx::retune::RetuneCore core;
     moshfx::retune::SampleDelay sideDelay;
     double sampleRate = 0.0;

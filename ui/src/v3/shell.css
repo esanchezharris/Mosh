@@ -474,10 +474,10 @@
 .v3-shell .insp .pr .hdr .btn { flex: 0 0 auto; }
 .v3-shell .insp .pr .fader .nm { width: 86px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v3-shell .insp .pr .fader .v { width: 36px; }
-/* Rows that show every control read back real units ("-24.00 dB", "150.0 ms", "100 cents"),
+/* Rows that show every control read back real units ("-24.00 dB", "150.0 ms", "-100 cents"),
    which the 36px value column above breaks across two lines. Widen it for those rows only. */
 .v3-shell .insp .pr[data-preset] .fader .v,
-.v3-shell .insp .pr[data-units] .fader .v { width: 58px; white-space: nowrap; }
+.v3-shell .insp .pr[data-units] .fader .v { width: 62px; white-space: nowrap; }
 /* Mosh AutoTune's live display: a one-octave keyboard. Keys in the chosen key and scale
    are lit, the rest greyed out; the key being sung lights in the accent colour, and the key
    it is being pulled to (when different) gets an accent outline. */
@@ -992,6 +992,15 @@
 .v3-shell input[type="range"].rng::-moz-range-track { height: 4px; border-radius: 2px; background: var(--line); }
 .v3-shell input[type="range"].rng::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--accent); }
 .v3-shell input[type="range"].rng::-moz-range-thumb { width: 10px; height: 4px; border: 0; border-radius: 2px; background: var(--accent); }
+/* A control that runs both ways from its middle (AutoTune's Detune): the fill grows out of
+   the centre, so at 0 there is only the cap. Range.tsx publishes the two ends. */
+.v3-shell input[type="range"].rng.mid::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, var(--line) var(--lo, 50%), var(--accent) var(--lo, 50%), var(--accent) var(--hi, 50%), var(--line) var(--hi, 50%));
+}
+.v3-shell input[type="range"].rng.mid::-moz-range-progress { background: transparent; }
+.v3-shell input[type="range"].rng.mid::-moz-range-track {
+  background: linear-gradient(to right, var(--line) var(--lo, 50%), var(--accent) var(--lo, 50%), var(--accent) var(--hi, 50%), var(--line) var(--hi, 50%));
+}
 /* One hairline between adjacent tracks, centred in the 5 px row gap and spanning the whole row. */
 .v3-shell .rows > .trk { position: relative; }
 .v3-shell .rows > .trk + .trk::before {

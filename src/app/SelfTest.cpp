@@ -3952,8 +3952,29 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             check (ok (cmd (ops, "undo")), "undo Mosh AutoTune bypass ok");
         }
 
-        // Persistence + validation.
+        // Persistence + validation. AutoTune's Detune is saved with the song, and a duplicated
+        // track takes it along.
+        auto detuneShown = [&] (const String& trackId) -> String
+        {
+            auto trk = trackById (trackId);
+            if (auto* arr = trk.getProperty ("plugins", var()).getArray())
+                for (auto& p : *arr)
+                    if (p.getProperty ("type", var()).toString() == "moshAutoTune")
+                        return p.getProperty ("params", var())[9].getProperty ("display", var()).toString();
+            return "(no AutoTune)";
+        };
+        check (ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", bt }, { "index", autoIdx }, { "paramIndex", 9 }, { "value", 0.4 }})))
+                   && detuneShown (bt) == "-20 cents",
+               "Mosh AutoTune detuned to -20 cents (reads \"" + detuneShown (bt) + "\")");
+        {
+            const auto copy = cmd (ops, "duplicate_track", args1 ("trackId", bt));
+            const auto copyId = copy["data"].getProperty ("trackId", var()).toString();
+            check (ok (copy) && copyId.isNotEmpty() && copyId != bt && detuneShown (copyId) == "-20 cents",
+                   "a duplicated track's AutoTune keeps the detune (\"" + detuneShown (copyId) + "\")");
+            check (ok (cmd (ops, "undo")), "undo the duplicate");
+        }
         cmd (ops, "save"); cmd (ops, "reload");
+        check (detuneShown (bt) == "-20 cents", "Mosh AutoTune's detune persists across save/reload (\"" + detuneShown (bt) + "\")");
         check (builtinIndex (trackById (bt), "compressor") >= 0, "built-in plugin persists across save/reload");
         check (builtinIndex (trackById (bt), "moshAutoTune") >= 0, "Mosh AutoTune persists across save/reload");
         check (builtinIndex (trackById (bt), "moshOTT") >= 0, "Mosh OTT persists across save/reload");
@@ -4096,7 +4117,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         const int atIdx = (int) atLoad["data"].getProperty ("index", -1);
         check (ok (atLoad) && atIdx >= 0, "AutoTune loaded on the fixture track");
 
-        bool hasGlide = false, hasLookahead = false; int paramCount = 0;
+        bool hasGlide = false, hasLookahead = false, hasDetune = false; int paramCount = 0;
         { auto trk = trackById (at);
           if (auto* arr = trk.getProperty ("plugins", var()).getArray())
             for (auto& p : *arr) if ((int) p.getProperty ("index", -1) == atIdx)
@@ -4105,9 +4126,10 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     paramCount = params->size();
                     if (paramCount > 7) hasGlide = params->getReference (7).getProperty ("name", var()).toString() == "Glide";
                     if (paramCount > 8) hasLookahead = params->getReference (8).getProperty ("name", var()).toString() == "Look-ahead";
+                    if (paramCount > 9) hasDetune = params->getReference (9).getProperty ("name", var()).toString() == "Detune";
                 } }
-        check (paramCount == 9, "AutoTune exposes nine params (seven original + Glide + Look-ahead)");
-        check (hasGlide && hasLookahead, "AutoTune's new params are appended as Glide then Look-ahead");
+        check (paramCount == 10, "AutoTune exposes ten params (seven original + Glide + Look-ahead + Detune)");
+        check (hasGlide && hasLookahead && hasDetune, "AutoTune's new params are appended as Glide, Look-ahead, then Detune");
 
         // Key and scale are menus, not sliders: stepped, with every choice named, and the
         // other controls read back in their own units instead of a bare 0-1 number.
@@ -4157,6 +4179,20 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             check (ok (cmd (ops, "undo")) && shown (1) == "Chromatic", "undo puts the scale back to Chromatic");
             check (ok (cmd (ops, "undo")) && shown (0) == "G", "undo puts the key back to G");
             check (ok (cmd (ops, "undo")) && shown (0) == "C", "undo puts the key back to C");
+
+            // Detune: whole cents either side of 0, with its sign, on a slider (not a menu).
+            auto setDetune = [&] (double value) { return ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", at }, { "index", atIdx }, { "paramIndex", 9 }, { "value", value }}))); };
+            check (shown (9) == "0 cents" && std::abs ((double) atParam (9).getProperty ("value", -1.0) - 0.5) < 1.0e-9,
+                   "a new AutoTune is not detuned, and 0 is the exact middle (\"" + shown (9) + "\")");
+            check (! (bool) atParam (9).getProperty ("discrete", false) && ! atParam (9).hasProperty ("choices"), "Detune is an amount, not a menu");
+            check (setDetune (0.4) && shown (9) == "-20 cents", "Detune reads \"-20 cents\" (\"" + shown (9) + "\")");
+            check (setDetune (0.6037) && shown (9) == "+21 cents"
+                       && std::abs ((double) atParam (9).getProperty ("value", -1.0) - 0.605) < 1.0e-6,
+                   "a position between two cents lands on the nearest whole one (\"" + shown (9) + "\")");
+            check (setDetune (0.0) && shown (9) == "-100 cents" && setDetune (1.0) && shown (9) == "+100 cents", "its ends are -100 and +100 cents");
+            check (ok (cmd (ops, "undo")) && ok (cmd (ops, "undo")) && shown (9) == "+21 cents" && ok (cmd (ops, "undo"))
+                       && shown (9) == "-20 cents" && ok (cmd (ops, "undo")) && shown (9) == "0 cents",
+                   "undo walks Detune back to 0, one step a change");
         }
 
         // The live note display's feed (the 30 Hz "tuner" rail reads this). A headless run
@@ -4260,6 +4296,23 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             keepsHarmonics = before > 0.0 && after > 0.0 && std::abs (20.0 * std::log10 (after / before)) < 3.0;
         }
         check (keepsHarmonics, "AutoTune output keeps harmonics 2-5 within 3 dB (it shifts the voice, it does not replace it)");
+
+        // Detune -20 cents on the same hard tune: the voice lands 20 cents under A3, the note
+        // it is pulled to is still A3, and nothing moved in time.
+        check (ok (cmd (ops, "bypass_plugin", objN ({{ "trackId", at }, { "index", atIdx }, { "bypassed", false }})))
+                   && ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", at }, { "index", atIdx }, { "paramIndex", 9 }, { "value", 0.4 }}))),
+               "AutoTune back on, detuned to -20 cents");
+        const auto flat = renderStem (at, "autotune-detuned");
+        const double flatHz = toneHz (flat);
+        check (std::abs (cents (flatHz, wetHz) + 20.0) < 3.0,
+               "Detune -20 puts the tuned voice 20 cents under where it was (" + String (cents (flatHz, wetHz), 2) + " cents, " + String (flatHz, 2) + " Hz)");
+        check (std::abs (clickSeconds (flat) - clickSeconds (wet)) < 0.0005, "Detune adds no delay: the click is where it was");
+        check (singThroughTuner (detunedHz, 0.5), "the voice goes through the detuned tuner");
+        {
+            const auto live = liveTuners();
+            const double pulledToHz = live.size() > 0 ? (double) live[0].getProperty ("targetHz", 0.0) : 0.0;
+            check (std::abs (cents (pulledToHz, 220.0)) < 0.5, "the live display still names A3, not the detuned pitch (" + String (pulledToHz, 2) + " Hz)");
+        }
 
         // Leave no latency behind for the sections that follow.
         check (ok (cmd (ops, "remove_track", args1 ("trackId", at))), "AutoTune fixture track removed");

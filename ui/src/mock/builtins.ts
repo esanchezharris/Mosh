@@ -32,7 +32,7 @@ export const BUILTINS = [
 
 // Mosh AutoTune's controls as the engine describes them (MoshAutoTunePlugin.cpp): the key
 // and the scale are named choices, the rest are ranges that read back in their own units.
-type AutoTuneSpec = { name: string; choices?: readonly string[]; min?: number; max?: number; scale?: number; decimals?: number; unit?: string };
+type AutoTuneSpec = { name: string; choices?: readonly string[]; min?: number; max?: number; scale?: number; decimals?: number; unit?: string; signed?: boolean };
 const AUTOTUNE_PARAMS: readonly AutoTuneSpec[] = [
   { name: "Key", choices: ["C", "C#/Db", "D", "D#/Eb", "E", "F", "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"] },
   { name: "Scale", choices: ["Chromatic", "Major", "Minor"] },
@@ -43,9 +43,16 @@ const AUTOTUNE_PARAMS: readonly AutoTuneSpec[] = [
   { name: "Output", min: -18, max: 6, decimals: 1, unit: "dB" },
   { name: "Glide", min: 0, max: 1, scale: 100, decimals: 0, unit: "%" },
   { name: "Look-ahead", min: 0, max: 12, decimals: 1, unit: "ms" },
+  { name: "Detune", min: -100, max: 100, decimals: 0, unit: "cents", signed: true },
 ];
-// C, chromatic, 80 ms, 100 %, 100 cents, 100 %, 0 dB, 100 %, 0 ms: a new plugin's values.
-const AUTOTUNE_DEFAULTS = [0, 0, 75 / 245, 1, 1 / 3, 1, 0.75, 1, 0];
+// C, chromatic, 80 ms, 100 %, 100 cents, 100 %, 0 dB, 100 %, 0 ms, 0 cents: a new plugin's values.
+const AUTOTUNE_DEFAULTS = [0, 0, 75 / 245, 1, 1 / 3, 1, 0.75, 1, 0, 0.5];
+/** AutoTune's Detune snaps to whole cents in the engine, whatever value arrives: the 0-1
+ *  value it then holds. Every other parameter is returned as given. */
+export function builtinParamSnap(type: string, index: number, value: number): number {
+  if (type !== "moshAutoTune" || !AUTOTUNE_PARAMS[index]?.signed) return value;
+  return (Math.round(Math.min(1, Math.max(0, value)) * 200 - 100) + 100) / 200;
+}
 
 /** What a built-in's parameter reads back as at a 0-1 `value`, where the mock knows the
  *  engine's own wording (Mosh AutoTune). Undefined elsewhere: the row shows the number. */
@@ -59,6 +66,7 @@ export function builtinParamDisplay(type: string, index: number, value: number):
   const v = Math.min(1, Math.max(0, value));
   if (spec.choices) return spec.choices[Math.round(v * (spec.choices.length - 1))];
   const physical = (spec.min ?? 0) + v * ((spec.max ?? 1) - (spec.min ?? 0));
+  if (spec.signed) { const n = Math.round(physical) || 0; return `${n > 0 ? "+" : ""}${n} ${spec.unit ?? ""}`; }
   return `${(physical * (spec.scale ?? 1)).toFixed(spec.decimals ?? 0)} ${spec.unit ?? ""}`.trim();
 }
 

@@ -145,8 +145,11 @@ inline juce::var liveStateValue (te::Plugin& plugin, const Stage& stage, const S
     (makeStageState writes no "moshFilterSlope" for it); one the user steepened is not
     the preset any more, and re-applying the preset replaces it at 12.
 
-    TunerKey::ignore (2026-12-14, an AutoTune keeps its key): an AutoTune's Key and Scale
-    are not compared, and a parameter with automation is not compared either (apply leaves
+    An AutoTune's Detune works the same way: a schema-3 stage states it, and an older one
+    cannot, so its tuner runs at 0 cents; one the user detuned is not that stage any more.
+
+    TunerKey::ignore (2026-12-14, an AutoTune keeps its tuning): an AutoTune's Key, Scale and
+    Detune are not compared, and a parameter with automation is not compared either (apply leaves
     an automated parameter of a kept tuner alone and says so). Every other processor, and
     every other parameter, is compared exactly as with TunerKey::compare. */
 enum class TunerKey { compare, ignore };
@@ -161,7 +164,7 @@ inline juce::String stageMismatch (te::Plugin& plugin, const Stage& stage, Tuner
     const bool lenientTuner = tunerKey == TunerKey::ignore && juce::String (stage.processor->type) == kTunerType;
     for (const auto& p : stage.params)
     {
-        if (lenientTuner && isTunerKeyParam (*stage.processor, *p.spec))
+        if (lenientTuner && isTunerTuningParam (*stage.processor, *p.spec))
             continue;
         auto param = plugin.getAutomatableParameterByID (p.spec->id);
         if (param == nullptr)
@@ -201,6 +204,17 @@ inline juce::String stageMismatch (te::Plugin& plugin, const Stage& stage, Tuner
         if (filter->getSlope() != moshfx::filterdesign::kDefaultSlope)
             return "slope is " + juce::String (filter->getSlope()) + " dB/oct (the preset's filter is "
                  + juce::String (moshfx::filterdesign::kDefaultSlope) + " dB/oct)";
+
+    if (juce::String (stage.processor->type) == kTunerType && ! lenientTuner && stage.findParam ("detune") == nullptr)
+    {
+        auto detune = plugin.getAutomatableParameterByID ("detune");
+        if (detune == nullptr)
+            return juce::String (kTunerType) + " has no 'detune' parameter";
+        if (detune->hasAutomationPoints())
+            return "detune is automated";
+        if (! nativeMatches (detune->getCurrentValue(), 0.0f))
+            return "detune is " + detune->getCurrentValueAsString() + " (the preset's AutoTune is at 0 cents)";
+    }
     return {};
 }
 
@@ -261,6 +275,8 @@ inline Capture captureStage (te::Plugin& plugin, const ProcessorSpec& processor)
     for (int i = 0; i < processor.numParams; ++i)
     {
         const auto& spec = processor.params[i];
+        if (spec.sinceSchema > kSchema)
+            continue;
         auto param = plugin.getAutomatableParameterByID (spec.id);
         if (param == nullptr)
             { out.refusal = Capture::Refusal::missingParameter; out.what = spec.id; return out; }

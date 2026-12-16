@@ -427,9 +427,9 @@ test("AutoTune: Key and Scale are menus, all nine controls show with units, and 
 
   // every control, in the order a tuner is read
   const params = tuner.getByTestId("v3-plugin-param");
-  await expect(params).toHaveCount(9);
+  await expect(params).toHaveCount(10);
   await expect(params.locator(".nm")).toHaveText(
-    ["Key", "Scale", "Retune speed", "Glide", "Amount", "Range", "Mix", "Output", "Look-ahead"]);
+    ["Key", "Scale", "Detune", "Retune speed", "Glide", "Amount", "Range", "Mix", "Output", "Look-ahead"]);
 
   // Key and Scale are menus, not sliders
   const key = tuner.getByLabel("Key", { exact: true });
@@ -438,13 +438,39 @@ test("AutoTune: Key and Scale are menus, all nine controls show with units, and 
   await expect(scale).toHaveJSProperty("tagName", "SELECT");
   await expect(key.locator("option")).toHaveText(["C", "C#/Db", "D", "D#/Eb", "E", "F", "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"]);
   await expect(scale.locator("option")).toHaveText(["Chromatic", "Major", "Minor"]);
-  await expect(tuner.locator('input[type="range"]')).toHaveCount(7);
+  await expect(tuner.locator('input[type="range"]')).toHaveCount(8);
   await expect(key.locator("option:checked")).toHaveText("C");
 
   // the sliders read back in units, not as a bare 0-1 number
-  await expect(params.nth(2).locator(".v")).toHaveText("80 ms");
-  await expect(params.nth(5).locator(".v")).toHaveText("100 cents");
-  await expect(params.nth(7).locator(".v")).toHaveText("0.0 dB");
+  await expect(params.nth(2).locator(".v")).toHaveText("0 cents");
+  await expect(params.nth(3).locator(".v")).toHaveText("80 ms");
+  await expect(params.nth(6).locator(".v")).toHaveText("100 cents");
+  await expect(params.nth(8).locator(".v")).toHaveText("0.0 dB");
+
+  // Detune: an arrow key is one cent, a drag near the middle lands on exactly 0, and a
+  // double click goes back to 0 from anywhere. The widest read-out fits its column.
+  const detune = tuner.getByLabel("Detune", { exact: true });
+  const cents = params.nth(2).locator(".v");
+  await detune.focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(cents).toHaveText("-1 cents");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(cents).toHaveText("+1 cents");
+  await page.keyboard.press("Home");
+  await expect(cents).toHaveText("-100 cents");
+  expect(await cents.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), "-100 cents fits").toBe(true);
+  const box = (await detune.boundingBox())!;
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 0.6, box.y + box.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await expect(cents).toHaveText("0 cents");
+  await page.mouse.click(box.x + box.width * 0.75, box.y + box.height / 2);
+  await expect(cents).toHaveText(/^\+[45]\d cents$/);
+  await detune.dblclick({ position: { x: box.width * 0.75, y: box.height / 2 } });
+  await expect(cents).toHaveText("0 cents");
+  await expect(detune).toHaveValue("0");
 
   // on the chromatic scale Key changes nothing, and the row says so until a scale is chosen
   const hint = tuner.getByTestId("v3-plugin-hint");

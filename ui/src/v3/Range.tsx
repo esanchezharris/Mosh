@@ -8,14 +8,19 @@ export function rangePct(value: number, min: number, max: number): number {
 
 type Props = Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "value" | "min" | "max" | "step"> & {
   value: number; min: number; max: number; step?: number;
+  /** The value runs both ways from the middle: the fill grows out of the centre. */
+  centred?: boolean;
 };
 
 /** The V3 slider: a plain range input that publishes its fill as `--pct`, so shell.css can
  *  draw the value as a line with a rounded end instead of the browser's knob (`.rng`). */
-export function Range({ value, min, max, step, className, style, ...rest }: Props) {
+export function Range({ value, min, max, step, centred, className, style, ...rest }: Props) {
+  const pct = rangePct(value, min, max) * 100;
+  const from = centred
+    ? { ["--lo" as string]: `${Math.min(50, pct).toFixed(2)}%`, ["--hi" as string]: `${Math.max(50, pct).toFixed(2)}%` } : {};
   return (
     <input type="range" {...rest} min={min} max={max} step={step} value={value}
-      className={className ? `rng ${className}` : "rng"}
-      style={{ ...style, ["--pct" as string]: `${(rangePct(value, min, max) * 100).toFixed(2)}%` }} />
+      className={["rng", centred ? "mid" : "", className ?? ""].filter(Boolean).join(" ")}
+      style={{ ...style, ["--pct" as string]: `${pct.toFixed(2)}%`, ...from }} />
   );
 }

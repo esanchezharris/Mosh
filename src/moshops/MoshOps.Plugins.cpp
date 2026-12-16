@@ -2653,20 +2653,20 @@ juce::var MoshOps::cmdLoadPreset (const juce::var& args)
 //   • Otherwise the user's own untagged plugins are left where they are, even ones of
 //     the same type, and the preset goes after them.
 //
-// THE AUTOTUNE KEEPS ITS KEY (2026-12-14, friends round 2). When this preset has a Mosh
+// THE AUTOTUNE KEEPS ITS TUNING (2026-12-14, friends round 2). When this preset has a Mosh
 // AutoTune stage (its first) and the track already has an AutoTune — the first preset-
-// tagged one, else the first untagged one — that plugin is KEPT, in place, with its key
-// and scale: the other stages go in around it (the ones before the tuner stage ahead of
+// tagged one, else the first untagged one — that plugin is KEPT, in place, with its key,
+// scale and (2026-12-15) detune: the other stages go in around it (the ones before the tuner stage ahead of
 // it, the rest straight after it), and its other settings (retune, amount, range, mix,
 // output, glide, look-ahead, bypass) are written from the preset inside the same one
 // undo step. A setting the user automated is not overwritten; it is reported in the
 // result as skipped (skippedReason "automated"). The comparisons above (no-op, adopted,
-// edited) ignore the tuner's key and scale, so a keyed Tuned Lead re-applied is a no-op.
+// edited) ignore those three, so a keyed or detuned Tuned Lead re-applied is a no-op.
 // A NEW tuner (none on the track) takes the song's key if one was set explicitly
 // (set_key / the key pop-up): major or minor at the tonic; otherwise the preset's file
-// values. A preset with no AutoTune keeps the rule above: a tagged tuner is replaced
+// values. Its detune is always the file's (0 for a file older than schema 3). A preset with no AutoTune keeps the rule above: a tagged tuner is replaced
 // with the rest, an untagged one is left alone. Result (additive): tunerKept,
-// keyKept {root, scale}, skipped[].
+// keyKept {root, scale, detune}, skipped[].
 //
 // POSITION. A chain that replaces nothing goes after the user's existing inserts and
 // ahead of the first send and the fader, so the fader sets level rather than how hard the
@@ -2741,7 +2741,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
 
     // ── preflight: an AutoTune keeps its key (2026-12-14) ────────────────────────────
     // When the preset has an AutoTune and the rack already has one, that tuner is KEPT:
-    // its Key and Scale are never written, the preset's other AutoTune settings land on it
+    // its Key, Scale and Detune are never written, the preset's other AutoTune settings land on it
     // in place, and no second tuner is inserted. Which one: the first preset-tagged tuner
     // in the rack, else the first of the user's own (TrackPreset.h tunerToKeep).
     const int tunerStage = firstTunerStage (preset);
@@ -2770,16 +2770,17 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
         return true;
     };
 
-    // What a kept tuner needs, worked out before anything is touched: the non-key values
+    // What a kept tuner needs, worked out before anything is touched: the non-tuning values
     // that differ (as set_plugin_param's parameter index + the native value), whether its
     // bypass flips, whether its tags differ, the automated parameters that are skipped (a
     // parameter with automation has no single value to set; it is left alone and named in
-    // the result), and the Key/Scale it holds now (the readback must still hold them).
+    // the result), and the Key/Scale/Detune it holds now (the readback must still hold them).
     struct KeptWrite { int paramIndex; float native; };
     std::vector<KeptWrite> keptWrites;
     juce::StringArray keptSkipped;
     bool keptFlipsBypass = false, keptRetags = false;
-    float keptRoot = 0.0f, keptScale = 0.0f;
+    static constexpr const char* kTuningIds[] = { "root", "scale", "detune" };
+    float keptTuning[std::size (kTuningIds)] = {};
     auto paramIndexOf = [] (te::Plugin& plugin, te::AutomatableParameter* param)
     {
         for (int k = 0; k < plugin.getNumAutomatableParameters(); ++k)
@@ -2790,16 +2791,21 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
     if (kept != nullptr)
     {
         const auto& stage = preset.stages[(size_t) tunerStage];
+        // Read by id, not off the stage: a file older than schema 3 has no detune to walk.
+        for (size_t i = 0; i < std::size (kTuningIds); ++i)
+        {
+            auto param = kept->getAutomatableParameterByID (kTuningIds[i]);
+            if (param == nullptr)
+                return errResult (cmd, "the AutoTune on this track has no '" + juce::String (kTuningIds[i]) + "' parameter");
+            keptTuning[i] = param->getCurrentValue();
+        }
         for (const auto& p : stage.params)
         {
+            if (isTunerTuningParam (*stage.processor, *p.spec))
+                continue;
             auto param = kept->getAutomatableParameterByID (p.spec->id);
             if (param == nullptr)
                 return errResult (cmd, "the AutoTune on this track has no '" + juce::String (p.spec->id) + "' parameter");
-            if (isTunerKeyParam (*stage.processor, *p.spec))
-            {
-                (juce::String (p.spec->id) == "root" ? keptRoot : keptScale) = param->getCurrentValue();
-                continue;
-            }
             if (param->hasAutomationPoints())
             {
                 keptSkipped.add (p.spec->id);
@@ -2846,8 +2852,8 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
         {
             auto* key = new DynamicObject();
             auto read = [&] (const char* id) { auto q = tuner->getAutomatableParameterByID (id); return q != nullptr ? juce::roundToInt (q->getCurrentValue()) : -1; };
-            key->setProperty ("root", read ("root"));
-            key->setProperty ("scale", read ("scale"));
+            for (auto* id : kTuningIds)
+                key->setProperty (id, read (id));
             data->setProperty ("keyKept", var (key));
             if (! keptSkipped.isEmpty())
             {
@@ -2867,7 +2873,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
 
     // Already applied and untouched: nothing to do, so do nothing — in particular do NOT
     // open a transaction. An empty one would be logged as an undo step that undoes the
-    // producer's PREVIOUS edit instead. An AutoTune's Key and Scale do not count: a keyed
+    // producer's PREVIOUS edit instead. An AutoTune's Key, Scale and Detune do not count: a keyed
     // Tuned Lead re-applied is this no-op.
     if (tagged.size() == owned.size() && ownedGroupIsThePreset())
         return okResult (cmd, resultFor (false, false, false, tunerAt (owned)));
@@ -2964,7 +2970,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
 
     // A NEWLY inserted AutoTune takes the song's key when the song has an explicit one
     // (major or minor); otherwise the file's root/scale stand. A kept tuner's key is never
-    // written at all.
+    // written at all. The song has no detune, so a new tuner's is the file's.
     TrackPreset built = preset;
     {
         const auto node = eng.edit().state.getChildWithName (ids::MOSH_PROJECT);
@@ -3145,18 +3151,19 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
     synchronisePlaybackGraph();   // look-ahead is latency: the graph must hear the new value
 
     // Readback from the live plugins. Reported as actual values; if they are not the
-    // preset's, that is a failure. The kept tuner must still hold its own Key and Scale.
+    // preset's, that is a failure. The kept tuner must still hold its own Key, Scale and Detune.
     for (int i = 0; i < numStages; ++i)
     {
         if (kept != nullptr && i == tunerStage)
         {
             if (auto why = stageMismatch (*kept, preset.stages[(size_t) i], TunerKey::ignore); why.isNotEmpty())
                 return fail ("the preset did not read back as written on the AutoTune: " + why);
-            auto root = kept->getAutomatableParameterByID ("root");
-            auto scale = kept->getAutomatableParameterByID ("scale");
-            if (root == nullptr || scale == nullptr
-                || ! nativeMatches (root->getCurrentValue(), keptRoot) || ! nativeMatches (scale->getCurrentValue(), keptScale))
-                return fail ("the AutoTune's key changed while the preset was applied");
+            for (size_t k = 0; k < std::size (kTuningIds); ++k)
+            {
+                auto param = kept->getAutomatableParameterByID (kTuningIds[k]);
+                if (param == nullptr || ! nativeMatches (param->getCurrentValue(), keptTuning[k]))
+                    return fail ("the AutoTune's " + juce::String (kTuningIds[k]) + " changed while the preset was applied");
+            }
             continue;
         }
         if (auto why = stageMismatch (*created[i], built.stages[(size_t) i]); why.isNotEmpty())
@@ -3173,7 +3180,7 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
 // The user's own track-chain presets — save_track_preset {trackId, name, overwrite?}
 // and delete_track_preset {file}.
 //
-// SAVE writes the track's visible effect chain as a schema-2 preset file in the user
+// SAVE writes the track's visible effect chain as a schema-3 preset file in the user
 // library (<presetsUserRoot>/track-chain/user.<slug>.json). It is file I/O only: nothing
 // in the Edit is read through the UndoManager or written at all, no plugin is re-tagged,
 // no transaction is opened, and the log line is undoable:false. It is allowed while

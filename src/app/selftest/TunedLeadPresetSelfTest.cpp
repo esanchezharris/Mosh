@@ -8,6 +8,8 @@
 //           in the file's own units, is one undo step, and does not duplicate.
 //   KEY     applying a preset keeps an AutoTune's Key and Scale, updates that same plugin
 //           in place, never adds a second tuner, and is one undo step (2026-12-14).
+//   DETUNE  the same holds for its Detune (2026-12-15): kept on a tuner that is there, taken
+//           from the file by a new one, 0 from a file written before presets had it.
 //
 // The AutoTune DSP itself is covered by tests/test_retune_*.cpp and by SelfTest.cpp's
 // "Mosh AutoTune: pitch correction through the plugin" section. None of this is a
@@ -73,7 +75,7 @@ String liveGroupMismatch (MoshEngine& eng, const String& trackId, const TrackPre
 // Every AutoTune parameter away from its default, so a value that silently stayed at the
 // default cannot pass.
 const char* const kAutoTuneProbeJson = R"json({
-  "kind": "mosh.track-chain", "schema": 1,
+  "kind": "mosh.track-chain", "schema": 3,
   "id": "selftest.autotune-probe", "revision": 3, "name": "AutoTune Probe",
   "provenance": { "origin": "selftest" }, "validation": { "listening": "not-run" },
   "target": { "trackType": "audio" },
@@ -88,8 +90,19 @@ const char* const kAutoTuneProbeJson = R"json({
         "mix":       { "value": 50,  "unit": "%" },
         "output":    { "value": -3,  "unit": "dB" },
         "glide":     { "value": 25,  "unit": "%" },
-        "lookahead": { "value": 6,   "unit": "ms" } } }
+        "lookahead": { "value": 6,   "unit": "ms" },
+        "detune":    { "value": -20, "unit": "cents" } } }
   ] })json";
+
+/** The same preset as a build before 2026-12-15 wrote it: schema 2, no detune. */
+String probeBeforeDetune()
+{
+    auto doc = juce::JSON::parse (String (kAutoTuneProbeJson));
+    doc.getDynamicObject()->setProperty ("schema", 2);
+    doc.getDynamicObject()->setProperty ("id", "selftest.autotune-old");
+    doc["stages"][0]["params"].getDynamicObject()->removeProperty ("detune");
+    return juce::JSON::toString (doc);
+}
 } // namespace
 
 void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfTestCallbacks& cb)
@@ -402,7 +415,8 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
         const auto k4 = newTrack ("Key K4");
         check (ok (apply (k4, tunedFile)), "K4: Tuned Lead applied");
         auto* k4Tuner = tuners (k4).empty() ? nullptr : tuners (k4)[0];
-        check (setKey (k4, k4Tuner, 5, 2), "K4: set to F minor");
+        check (setKey (k4, k4Tuner, 5, 2) && setParam (k4, k4Tuner, 9, 0.575f) && near (value (k4Tuner, "detune"), 15.0f),
+               "K4: set to F minor, detuned +15 cents");
         check (rename (k4, "Key K4 named"), "K4: a real edit is the newest step");
         {
             const auto before = steps();
@@ -413,6 +427,8 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
             auto* t = list.empty() ? nullptr : list[0];
             check (list.size() == 1 && t->itemID == itemId, "K4: one AutoTune, the same plugin");
             check (near (value (t, "root"), 5.0f) && near (value (t, "scale"), 2.0f), "K4: F minor is kept (the file says A minor)");
+            check (near (value (t, "detune"), 15.0f), "K4: the +15 cents detune is kept (the file says -20)");
+            check ((int) dataOf (applied).getProperty ("keyKept", var()).getProperty ("detune", -999) == 15, "K4: keyKept reports the kept detune");
             check (near (value (t, "retune"), 12.0f) && near (value (t, "amount"), 0.75f) && near (value (t, "range"), 200.0f)
                        && near (value (t, "mix"), 0.5f) && near (value (t, "output"), -3.0f) && near (value (t, "glide"), 0.25f)
                        && near (value (t, "lookahead"), 6.0f),
@@ -572,6 +588,86 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
                        at + "one undo takes the batch back, and the tuner is still as it was");
             }
         }
+        // ── DETUNE ───────────────────────────────────────────────────────────────────
+        section ("TUNED-PRESET DETUNE: kept on the tuner that is there, taken from the file by a new one");
+
+        // D1: a detuned Tuned Lead re-applied is a no-op, like a keyed one.
+        const auto d1 = newTrack ("Detune D1");
+        check (ok (apply (d1, tunedFile)) && tuners (d1).size() == 1 && near (value (tuners (d1)[0], "detune"), 0.0f),
+               "D1: a bundled (schema 1) Tuned Lead's new AutoTune is at 0 cents");
+        check (setParam (d1, tuners (d1)[0], 9, 0.4f) && near (value (tuners (d1)[0], "detune"), -20.0f), "D1: detuned to -20 cents");
+        check (rename (d1, "Detune D1 named"), "D1: a real edit is the newest step");
+        {
+            const auto before = steps();
+            const auto again = apply (d1, tunedFile);
+            check (ok (again) && ! (bool) dataOf (again).getProperty ("changed", true) && steps() == before
+                       && near (value (tuners (d1)[0], "detune"), -20.0f),
+                   "D1: re-applying Tuned Lead is a no-op, no undo step, still -20 cents");
+            // The strict comparison (TunerKey::compare) still tells a detuned tuner from a
+            // preset that says nothing about detune.
+            const auto tuned = parseTrackPresetText (juce::File (tunedFile).loadFileAsString());
+            const auto why = tuned.ok ? stageMismatch (*tuners (d1)[0], tuned.preset.stages[0]) : String();
+            check (why.contains ("detune"), "D1: compared strictly, a detuned AutoTune is not the bundled stage (" + why + ")");
+        }
+
+        // D2: saving records it, under the format's own version, and a new tuner takes it.
+        String savedFile;
+        {
+            const auto saved = command (ops, "save_track_preset", object ({ { "trackId", d1 }, { "name", "Detune D2 Chain" } }));
+            savedFile = dataOf (saved).getProperty ("file", var()).toString();
+            check (ok (saved) && savedFile.isNotEmpty(), "D2: the detuned chain is saved" + (ok (saved) ? String() : " -- " + errorOf (saved)));
+            const auto doc = juce::JSON::parse (juce::File (savedFile).loadFileAsString());
+            const auto detune = doc["stages"][0]["params"]["detune"];
+            check ((int) doc["schema"] == 3 && (double) detune["value"] == -20.0 && detune["unit"].toString() == "cents",
+                   "D2: the file is schema 3 and says detune -20 cents");
+            const auto d2 = newTrack ("Detune D2");
+            check (ok (apply (d2, savedFile)) && tuners (d2).size() == 1 && near (value (tuners (d2)[0], "detune"), -20.0f),
+                   "D2: a NEW tuner takes the file's -20 cents");
+            check (ok (command (ops, "undo")) && tuners (d2).empty() && ok (command (ops, "redo"))
+                       && tuners (d2).size() == 1 && near (value (tuners (d2)[0], "detune"), -20.0f),
+                   "D2: undo removes the chain and redo brings it back at -20 cents");
+        }
+
+        // D3: a file from before presets had a detune. It loads, its new tuner is at 0, and
+        // every other value is the file's; a kept tuner keeps its own.
+        const auto oldFile = eng.sessionDir().getChildFile ("selftest-autotune-old.json");
+        check (oldFile.replaceWithText (probeBeforeDetune()), "D3: the probe as an older build saved it (schema 2, no detune)");
+        {
+            const auto old = parseTrackPresetText (oldFile.loadFileAsString());
+            check (old.ok && old.preset.schema == 2 && old.preset.stages[0].findParam ("detune") == nullptr
+                       && old.preset.stages[0].params.size() == 9,
+                   "D3: it parses as schema 2 with the nine settings it has" + (old.ok ? String() : " -- " + old.error));
+            const auto d3 = newTrack ("Detune D3");
+            const auto applied = apply (d3, oldFile.getFullPathName());
+            check (ok (applied) && tuners (d3).size() == 1, "D3: it applies" + (ok (applied) ? String() : " -- " + errorOf (applied)));
+            auto* t = tuners (d3).empty() ? nullptr : tuners (d3)[0];
+            check (near (value (t, "detune"), 0.0f) && t != nullptr && ! t->state.hasProperty ("moshAutoTuneDetune"),
+                   "D3: its new AutoTune is at 0 cents, and the apply wrote no detune at all");
+            check (old.ok && t != nullptr && stageMismatch (*t, old.preset.stages[0]).isEmpty(), "D3: every setting the file has is on it");
+            check (setParam (d3, t, 9, 0.6f) && setParam (d3, t, 2, 0.9f), "D3: the user detunes it +20 and moves the retune speed");
+            const auto again = apply (d3, oldFile.getFullPathName());
+            check (ok (again) && (bool) dataOf (again).getProperty ("changed", false) && tuners (d3).size() == 1
+                       && near (value (tuners (d3)[0], "detune"), 20.0f) && near (value (tuners (d3)[0], "retune"), 12.0f),
+                   "D3: the old file applied again puts the retune speed back and leaves +20 cents alone");
+        }
+
+        // D4: nothing is guessed. A schema-2 file that names a detune, and a schema-3 file
+        // that does not, are both refused with the key's name.
+        {
+            const auto early = String (kAutoTuneProbeJson).replace ("\"schema\": 3", "\"schema\": 2");
+            const auto late = probeBeforeDetune().replace ("\"schema\": 2", "\"schema\": 3");
+            const auto d4 = newTrack ("Detune D4");
+            for (const auto& text : { early, late })
+            {
+                check (oldFile.replaceWithText (text), "D4: file written");
+                const auto refused = apply (d4, oldFile.getFullPathName());
+                check (! ok (refused) && errorOf (refused).contains ("detune") && tuners (d4).empty(),
+                       "D4: refused, nothing added (" + errorOf (refused) + ")");
+            }
+        }
+        if (savedFile.isNotEmpty())
+            check (ok (command (ops, "delete_track_preset", object ({ { "file", savedFile } }))), "D2: the saved preset is deleted again");
+        oldFile.deleteFile();
         probeFile.deleteFile();
     }
 }

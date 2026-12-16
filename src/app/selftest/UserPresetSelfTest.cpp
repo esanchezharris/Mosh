@@ -489,7 +489,7 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
     };
 
     // ── PRESET-SAVE ──────────────────────────────────────────────────────────────────
-    section ("PRESET-SAVE: a saved chain re-applies exactly (schema 2, every native processor)");
+    section ("PRESET-SAVE: a saved chain re-applies exactly (schema 3, every native processor)");
     {
         // Two chains cover every row of the table (a preset holds eight stages).
         const std::vector<std::vector<const char*>> chains {
@@ -560,12 +560,12 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
             if (! parsed.ok)
                 continue;
             const auto& preset = parsed.preset;
-            check (preset.schema == 2 && preset.id == wantedId && preset.name == title && preset.revision == 0
+            check (preset.schema == 3 && preset.id == wantedId && preset.name == title && preset.revision == 0
                        && preset.provenance["source"].toString() == "user"
                        && preset.provenance["fromTrack"].toString() == (chainNumber == 1 ? "FF4 Source A" : "FF4 Source B")
                        && preset.provenance["savedAt"].toString().isNotEmpty()
                        && preset.validation["listening"].toString() == "not reviewed",
-                   tag + ": schema 2, the id and title, and provenance that says a user saved it");
+                   tag + ": schema 3, the id and title, and provenance that says a user saved it");
             check (preset.stages.back().bypassed && ! preset.stages.front().bypassed,
                    tag + ": the bypassed stage is saved bypassed");
             String fileMismatch;

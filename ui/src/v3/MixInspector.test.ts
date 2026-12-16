@@ -7,6 +7,7 @@ import { ContextMenu } from "./ContextMenu";
 import { useV3 } from "./shellState";
 import type { CommandResult, Plugin, Snapshot, Track } from "../types";
 import { PANELS } from "./panels/registry";
+import { builtinPlugin } from "../mock/builtins";
 import type { PanelDef, PanelProps, SummaryContext } from "./panels/types";
 
 vi.mock("../ui/GenDrawer", () => ({ GenDrawer: () => React.createElement("div", { "data-testid": "v3-gen" }, "gen") }));
@@ -102,6 +103,64 @@ describe("v3 Mix inspector", () => {
     const values = [...row!.querySelectorAll(".fader .v")].map((el) => el.textContent);
     expect(values).toEqual(["-3.2 dB", "0.50"]);
     expect(row!.textContent).not.toContain("0.85");
+  });
+
+  describe("AutoTune's Detune row", () => {
+    const show = (detune: number) => {
+      const snap = snapshot();
+      const tuner = builtinPlugin("moshAutoTune", 0)!;
+      tuner.params[9] = { ...tuner.params[9]!, value: (detune + 100) / 200, display: `${detune > 0 ? "+" : ""}${detune} cents` };
+      snap.tracks[0]!.plugins = [tuner];
+      useStore.setState({ snapshot: snap });
+      act(() => root.render(React.createElement(MixInspector, { snapshot: snap })));
+      return host.querySelector<HTMLInputElement>('input[aria-label="Detune"]')!;
+    };
+    const slide = (el: HTMLInputElement, to: number) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, String(to));
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const pointer = (el: HTMLInputElement, type: string) => act(() => { el.dispatchEvent(new Event(type, { bubbles: true })); });
+    const sent = () => calls.filter((c) => c.command === "set_plugin_param").map((c) => c.args!);
+
+    it("is a whole-cent slider either side of 0, reading the engine's signed cents", () => {
+      const el = show(-20);
+      expect([el.min, el.max, el.step, el.value]).toEqual(["-100", "100", "1", "-20"]);
+      expect(el.getAttribute("aria-valuetext")).toBe("-20 cents");
+      expect(el.closest(".fader")!.querySelector(".v")!.textContent).toBe("-20 cents");
+      expect(el.classList.contains("mid")).toBe(true);
+      expect(host.querySelector('input[aria-label="Retune speed"]')!.classList.contains("mid")).toBe(false);
+    });
+
+    it("an arrow key is one cent, sent as the engine's 0-1 value", () => {
+      const el = show(-20);
+      slide(el, -19);                                   // what the browser does for one arrow press
+      expect(sent()).toHaveLength(1);
+      expect(sent()[0]).toMatchObject({ trackId: "t1", index: 0, paramIndex: 9 });
+      expect(sent()[0]!.value).toBeCloseTo(81 / 200, 12);
+      slide(el, 1);                                     // the keys do not catch on 0
+      expect(sent()[1]!.value).toBeCloseTo(101 / 200, 12);
+    });
+
+    it("a drag is one gesture and catches on exactly 0", () => {
+      const el = show(-20);
+      pointer(el, "pointerdown");
+      slide(el, -10);
+      slide(el, 2);
+      pointer(el, "pointerup");
+      expect(sent().at(-1)!.value).toBe(0.5);
+      expect(new Set(sent().map((a) => a.gesture)).size).toBe(1);
+      expect(typeof sent()[0]!.gesture).toBe("string");
+    });
+
+    it("a double click goes back to 0, and does nothing when it is there already", () => {
+      pointer(show(-20), "dblclick");
+      expect(sent().map((a) => [a.paramIndex, a.value])).toEqual([[9, 0.5]]);
+    });
+
+    it("a double click at 0 sends nothing (it would be an undo step that undoes nothing)", () => {
+      pointer(show(0), "dblclick");
+      expect(sent()).toEqual([]);
+    });
   });
 
   // ── drag a plugin above or below another to reorder the chain ──

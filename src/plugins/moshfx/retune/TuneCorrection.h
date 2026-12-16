@@ -9,6 +9,11 @@
 // and the anti-warble target hysteresis. Added here: the glide control (how much
 // of a new note's correction lands at once) and a reset after a real gap, so a new
 // phrase never starts with the previous phrase's correction. Pure arithmetic.
+//
+// Detune (2026-12-15) is added to the ratio AFTER the decision: the note, the retune
+// smoothing, the glide and `correctionCents` never see it. So it is there in full from a
+// phrase's first voiced hop, a change lands on the next hop of a held note, and detune 0
+// leaves every number what it was without it.
 
 namespace mosh::moshfx::retune
 {
@@ -31,12 +36,13 @@ public:
         double maxCorrectionCents = 100.0;
         double glide = 1.0; // 0 snaps onto each new note, 1 eases in at the retune speed
         double hysteresisCents = 60.0;
+        double detuneCents = 0.0; // a fixed offset on the corrected voice, not a correction
     };
 
     struct Out
     {
-        double ratio = 1.0;
-        double correctionCents = 0.0;
+        double ratio = 1.0; // the correction and the detune together
+        double correctionCents = 0.0; // the correction alone
         int targetNote = -1; // MIDI note, -1 before the first voiced hop
         bool active = false;  // this hop was voiced
         bool holding = false; // unvoiced, but inside the hold window of a note
@@ -53,7 +59,6 @@ public:
     {
         smoothedCents = 0.0;
         heldNote = -1;
-        heldRatio = 1.0;
         unvoicedRun = gapHops; // start as "after a gap"
     }
 
@@ -62,9 +67,10 @@ public:
         Out out;
         if (! voiced || f0Hz <= 0.0)
         {
-            // Hold: a short dip inside a note resumes where it left off.
+            // Hold: a short dip inside a note resumes where it left off. smoothedCents
+            // does not move here, so without a detune change this is the last voiced ratio.
             unvoicedRun = std::min (unvoicedRun + 1, gapHops);
-            out.ratio = heldRatio;
+            out.ratio = heldNote >= 0 ? ratioFor (smoothedCents, params.detuneCents) : 1.0;
             out.correctionCents = smoothedCents;
             out.targetNote = heldNote;
             out.active = false;
@@ -112,10 +118,9 @@ public:
             smoothedCents += (requested - smoothedCents) * (1.0 - glide);
         smoothedCents += (requested - smoothedCents) * response;
         out.correctionCents = smoothedCents;
-        out.ratio = std::pow (2.0, smoothedCents / 1200.0);
+        out.ratio = ratioFor (smoothedCents, params.detuneCents);
         out.targetNote = heldNote;
         out.active = true;
-        heldRatio = out.ratio;
         return out;
     }
 
@@ -160,11 +165,15 @@ public:
 private:
     static constexpr double kGapSeconds = 0.060;
 
+    [[nodiscard]] static double ratioFor (double correction, double detune) noexcept
+    {
+        return std::pow (2.0, (correction + detune) / 1200.0);
+    }
+
     double hopSeconds = 0.005;
     int gapHops = 12;
     int unvoicedRun = 12;
     double smoothedCents = 0.0;
     int heldNote = -1;
-    double heldRatio = 1.0;
 };
 }

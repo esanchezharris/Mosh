@@ -119,7 +119,27 @@ Per voiced hop:
    `glide = 1` eases in at the retune speed.
 4. Retune smoothing: `smoothed += (requested − smoothed) × (1 − exp(−hop / retune))`.
    A retune time at the bottom of the knob (5 ms or less) means hard tune.
-5. `ratio = 2^(smoothed / 1200)`.
+5. `ratio = 2^((smoothed + detune) / 1200)`.
+
+**Detune (2026-12-15, owner request).** A fixed −100 to +100 cents added after the
+correction, whatever Amount and Range are: a C sung with Retune at 5 ms and Detune −20 comes
+out 20 cents flat, and at Amount 0 the control is a plain fine pitch shift.
+
+- Which note is snapped to is decided from the pitch as sung, so Detune never changes it.
+- It is not smoothed and does not touch the smoothed correction: it takes effect on the next
+  hop, while a note is held, inside a short dip, and on the first hop after a gap. The shifter
+  glides between ratios as it does for any change.
+- Breath, consonants and silence are passed unshifted, exactly as they are without it. Only
+  what the tracker hears as a pitch is detuned.
+- Below Mix 1 the detuned voice is blended with the undetuned one, which beats (a doubling
+  effect). For a retuned voice, leave Mix at 100 %.
+- Range's 300 cents plus Detune's 100 are exactly the shifter's ±4 semitones, so neither is
+  ever cut short and the latency does not depend on it.
+- `correctionCents` is the correction alone, and the live display's target is the scale note:
+  a detuned A3 still lights A.
+- At 0 the output is bit for bit what it was before the control existed. Checked on
+  2026-12-15 against the engine at `c141e461`, on synthetic voices and local vocal takes at
+  44.1, 48 and 96 kHz.
 
 Unvoiced hops hold the last state, so a short dip inside a note resumes smoothly. After a
 gap of 60 ms or more the held note and smoothed correction are cleared, so a new phrase
@@ -250,7 +270,7 @@ A power of two holding at least `D + 2.6 × (fs/55) + 0.010 fs + 32` samples.
 
 ## 8. Plugin parameters
 
-Unchanged ids, order and ranges for the first seven; one appended.
+Unchanged ids, order and ranges for the first seven; three appended.
 
 | # | Param | Range | Maps to |
 |---|---|---|---|
@@ -263,15 +283,20 @@ Unchanged ids, order and ranges for the first seven; one appended.
 | 6 | Output | −18…+6 dB | output gain |
 | 7 | **Glide** (new) | 0–1 | 0 snaps onto each new note, 1 eases in (default 1) |
 | 8 | **Look-ahead** (new) | 0–12 ms | delays the audio into the shifter so the correction is decided from pitch as new as the audio (default 0) |
+| 9 | **Detune** (2026-12-15) | −100…+100 cents, whole | a fixed shift after the correction (§6; default 0). Saved as `moshAutoTuneDetune`; a session without it loads at 0 |
 
 **How the controls present (2026-10-05, owner request).** Key and Scale are stepped
 parameters that name their choices; the snapshot carries those names (`params[].choices`)
 and the inspector shows a menu. A value that falls between two choices (an old slider
 position, an automation point) lands on the nearest. Every other control reads back in its
-own units ("80 ms", "100 %", "100 cents", "0.0 dB"). The V3 inspector shows all nine,
-ordered Key, Scale, Retune speed, Glide, Amount, Range, Mix, Output, Look-ahead, and says
-so when the scale is Chromatic, because Key then changes nothing. Ids, order and ranges
-are unchanged, so saved sessions and presets load as before.
+own units ("80 ms", "100 %", "100 cents", "0.0 dB"). The V3 inspector shows all ten,
+ordered Key, Scale, Detune, Retune speed, Glide, Amount, Range, Mix, Output, Look-ahead, and
+says so when the scale is Chromatic, because Key then changes nothing. Ids, order and ranges
+are unchanged, so saved sessions and presets load as before. Detune reads "-20 cents",
+"+20 cents" or "0 cents", fills from the middle, moves one cent per arrow key, catches on 0
+when dragged past it, and goes back to 0 on a double click. It belongs to the tuning, like
+Key and Scale: a preset applied to a track that already has an AutoTune leaves all three
+alone.
 
 **Live note display (2026-10-05, owner request; keyboard version the same day).** The
 inspector row shows a one-octave keyboard: the notes of the chosen key and scale lit (the
@@ -317,8 +342,9 @@ compensation hides the latency.
 
 ## 9. Not in v1
 
-Formant control, key detection, MIDI target notes, more scales, a reference-pitch (detune)
-control, a pitch-graph UI, following the project key, any GPL code, any Tracktion patch.
+Formant control, key detection, MIDI target notes, more scales, a pitch-graph UI, following
+the project key, any GPL code, any Tracktion patch. (A detune control was on this list; it
+was added on 2026-12-15.)
 
 ## 10. Acceptance
 

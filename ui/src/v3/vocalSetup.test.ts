@@ -259,6 +259,19 @@ describe("mirrorLeadChain (the Takes lane gets the Lead's preset, found by its i
     expect(f.calls).toEqual([]);
   });
 
+  it("the Lead's Detune goes with its key: the live voice and the kept one are tuned the same", async () => {
+    const detuned = (detune: number) => ownStages(0, 0).map((p) => p.type === "moshAutoTune"
+      ? { ...p, params: [...p.params, { index: 9, value: detune }] } : p);
+    // lanes that differ in Detune alone are not in step
+    const f = fake([lane("L", detuned(0.4)), lane("T", detuned(0.5))]);
+    expect(await mirrorLeadChain(f.io, "L", "T", f.io.snapshot()!, { replace: true })).toBeNull();
+    expect(writes(f.calls).filter((c) => c.command === "set_plugin_param"))
+      .toEqual([{ command: "set_plugin_param", args: { trackId: "T", index: 0, paramIndex: 9, value: 0.4 } }]);
+    const same = fake([lane("L", detuned(0.4)), lane("T", detuned(0.4))]);
+    expect(await mirrorLeadChain(same.io, "L", "T", same.io.snapshot()!, { replace: true })).toBeNull();
+    expect(same.calls).toEqual([]);
+  });
+
   it("the bundled Tuned Lead is still mirrored, and by file stem on an engine that lists no ids", async () => {
     const tunedLead = [tag("mosh.tuned-lead", "Mosh Tuned Lead v0", "moshAutoTune", 0, [{ index: 0, value: 0 }, { index: 1, value: 0 }])];
     const f = fake([lane("L", tunedLead), lane("T")]);
