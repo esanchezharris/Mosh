@@ -2316,12 +2316,15 @@ juce::var MoshOps::cmdRenameProject (const juce::var& args)
         logLine ("rename_project", args, true, {}, false);
         return okResult ("rename_project", data (oldFile));
     }
-    // A different file already there is never overwritten. (A case-only change on a
-    // case-insensitive disk names the song's own file: that one is allowed.)
-    if (target.exists() && ! target.getFullPathName().equalsIgnoreCase (oldFile.getFullPathName()))
+    // A different file already there is never overwritten. A case-only change on a
+    // case-insensitive disk names the song's own file: that one is allowed. Whether the two
+    // spellings ARE one file is asked of the disk, not of the names: on a case-sensitive disk
+    // (Linux, some external drives) "song" and "Song" are two songs.
+    const bool caseOnly = target.getFullPathName().equalsIgnoreCase (oldFile.getFullPathName());
+    auto oneFile = [&] { return caseOnly && target.getFileIdentifier() == oldFile.getFileIdentifier(); };
+    if (target.exists() && ! oneFile())
         return fail ("a song called \"" + legal + "\" is already there");
 
-    const bool caseOnly = target.getFullPathName().equalsIgnoreCase (oldFile.getFullPathName());
     auto saveArgs = new DynamicObject();
     saveArgs->setProperty ("file", target.getFullPathName());
     const auto saved = cmdSaveAs (var (saveArgs));
@@ -2348,8 +2351,9 @@ juce::var MoshOps::cmdRenameProject (const juce::var& args)
     }
 
     // The old file goes to the Trash (recoverable), never deleted. A case-only rename on a
-    // case-insensitive disk wrote over the same file: nothing to trash.
-    if (! caseOnly && oldFile.existsAsFile() && oldFile != eng.editFile())
+    // case-insensitive disk wrote over the same file: nothing to trash. (juce::File's !=
+    // ignores case on macOS, so it cannot answer this.)
+    if (oldFile.existsAsFile() && ! oneFile())
         if (! (renameTrash_ ? renameTrash_ (oldFile) : oldFile.moveToTrash()))
             logLine ("rename_project", args, true, "the old file could not be moved to the Trash: " + oldFile.getFullPathName(), false);
 
