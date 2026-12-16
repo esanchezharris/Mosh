@@ -864,11 +864,14 @@ bool Proxy::processRemote (Link& l, juce::AudioBuffer<float>& buffer, bool bypas
     const bool offline = core->nonRealtime.load (std::memory_order_relaxed);
     const double rate = juce::jmax (8000.0, getSampleRate());
     // A prepare is posted, not waited for. Until the helper has applied it, its plug-in
-    // cannot run: an offline render waits for it (up to the hang limit), real time does not.
+    // cannot run: an offline render waits for it, real time does not. Getting ready is set-up
+    // work, so it gets the time a state load gets, not the hang limit: a plug-in may load
+    // samples here, and a new helper says "ready" before its message loop runs, so the first
+    // prepare also waits out the rest of its launch.
     if (const auto want = sh->prepareSeq.load (std::memory_order_acquire);
         sh->preparedAck.load (std::memory_order_acquire) != want)
     {
-        const auto until = nowNs() + (offline ? stallLimitNs() : (uint64_t) (0.5e9 * buffer.getNumSamples() / rate));
+        const auto until = nowNs() + (offline ? kStateTimeoutNs : (uint64_t) (0.5e9 * buffer.getNumSamples() / rate));
         for (auto ack = sh->preparedAck.load(); ack != want && nowNs() < until; ack = sh->preparedAck.load())
             waitChange (sh->preparedAck, ack, until);
         if (sh->preparedAck.load (std::memory_order_acquire) != want)

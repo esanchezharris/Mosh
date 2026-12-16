@@ -339,7 +339,11 @@ private:
             if (sh->quitSeq.load() != quitSeen)
                 _exit (0);   // the host never waits on a plug-in's destructor
 
-            // Posted operations, in the order Tracktion issues them.
+            // Posted operations, in the order Tracktion issues them. The prepare is read BEFORE
+            // the release: a prepare seen here means the release posted ahead of it is seen
+            // below too. Read the other way round, a release and a prepare arriving between
+            // the two reads ran prepare first, and the release then left the plug-in off.
+            const auto prepareWanted = sh->prepareSeq.load (std::memory_order_acquire);
             if (const auto s = sh->releaseSeq.load(); s != releaseSeen)
             {
                 releaseSeen = s;
@@ -350,7 +354,7 @@ private:
                     instance->releaseResources();
                 });
             }
-            if (const auto s = sh->prepareSeq.load (std::memory_order_acquire); s != prepSeen)
+            if (const auto s = prepareWanted; s != prepSeen)
             {
                 prepSeen = s;
                 const double rate = sh->prepareRate;
