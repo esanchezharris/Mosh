@@ -327,6 +327,11 @@ export function isGuardNote(text: string | null | undefined): boolean {
     || text.startsWith("Sound is playing through ") || text.startsWith("Mosh switches back to ")
     || text.startsWith("Hear myself turns ");
 }
+/** Good news that asks for nothing: shown for a few seconds, then gone by itself
+ *  (noteCountdown.ts). Every other note, and every error, stays until it is dismissed. */
+export function isSelfDismissingNote(text: string | null | undefined): boolean {
+  return text === HEADPHONES_BACK_NOTE || text === HEADPHONES_BACK_PENDING_NOTE;
+}
 /** A note that is only true while sound plays through the speakers: cleared when it stops. */
 export function isSpeakerNote(text: string | null | undefined): boolean {
   if (!text) return false;

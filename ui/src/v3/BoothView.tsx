@@ -10,6 +10,7 @@ import { PADS, pickLeadTrack } from "./loopPads";
 import { useLoopRunner } from "./useLoopRunner";
 import { phoneStatusLine } from "./phoneStatus";
 import { outputRouteOf, setupVocalLoop, type VocalSetupIO } from "./vocalSetup";
+import { useSelfDismissingNote } from "./noteCountdown";
 import { heardMonitorOf, requestHearOn, speakerGuard, useSpeakerGuardStore } from "./speakerGuard";
 import { InputMeter } from "./InputMeter";
 
@@ -47,7 +48,8 @@ export function BoothView({ snapshot }: { snapshot: Snapshot }) {
   const recording = loopRecording(loop);
   // The pads' runner (useLoopRunner.ts): one command in flight, its answer as the note, and
   // a "recording from bar N" answer dropped when the take ends from outside the Booth.
-  const { pending, note, setNote, run } = useLoopRunner(recording);
+  const { pending, note, setNote, clearNote, run } = useLoopRunner(recording);
+  useSelfDismissingNote("booth", note, clearNote);   // "Headphones are back" leaves on its own
   const context = { loop, selected, pending };
   const targetId = loopTarget(loop, selected);
   const shown = loop?.contributions.find((part) => part.id === targetId);

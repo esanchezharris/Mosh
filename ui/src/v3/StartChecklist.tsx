@@ -18,6 +18,7 @@ import {
 import { useStartMemory } from "./startMemory";
 import { createRecordingSong, friendlyError, startIO, startRun } from "./startSong";
 import { heardMonitorOf, requestHearOn, speakerGuard } from "./speakerGuard";
+import { useSelfDismissingNote } from "./noteCountdown";
 import { micFromEngineError, micFromPermission, type MicReport } from "./micCheck";
 import { AUDIO_FILTERS, DROP_CAP_BYTES, formatBpm, importBeat, loopBeat, type BeatSource } from "./beatImport";
 import { acceptSuggestion, analyseBeat, proposeBeat, sessionVoiceKey } from "./beatSuggest";
@@ -74,6 +75,8 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const memory = useStartMemory();
   const { beat, phone, progress, settingUp, songError, note } = memory;
   const { patchBeat, patchPhone, setItem, setNote } = memory;
+  // "Headphones are back" leaves on its own, like in the workspace notice.
+  useSelfDismissingNote("checklist", note, (gone) => { if (useStartMemory.getState().note === gone) setNote(null); });
   const ids = resolveIds(snapshot, memory.ids);
 
   const [current, setCurrent] = useState<CheckKey | null>(() => firstOpenItem(progress));

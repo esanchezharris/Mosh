@@ -1337,7 +1337,16 @@
 }
 .v3-shell .v3-notice-text { flex: 1; min-width: 0; padding-top: 1px; }
 .v3-shell .v3-notice-x {
-  flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px;
+  position: relative; flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px;
   background: transparent; color: var(--muted); font-size: 15px; line-height: 20px; cursor: pointer;
 }
+/* "Headphones are back" leaves on its own: a thin ring around the × empties over its time
+   (WorkspaceNotice.tsx sets the duration, the starting point and the pause). */
+.v3-shell .v3-notice-ring { position: absolute; inset: 0; width: 20px; height: 20px; transform: rotate(-90deg); pointer-events: none; }
+.v3-shell .v3-notice-ring circle {
+  fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 1 1;
+  animation: v3-notice-leaving linear both;
+}
+@keyframes v3-notice-leaving { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 1; } }
+@media (prefers-reduced-motion: reduce) { .v3-shell .v3-notice-ring { display: none; } }
 .v3-shell .v3-notice-x:hover { color: var(--text); background: color-mix(in srgb, var(--text) 10%, transparent); }

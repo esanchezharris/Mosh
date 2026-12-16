@@ -167,3 +167,43 @@ test("a .mid in the Browser's MIDI tab lands as one clip on a new MIDI track, an
   await expect(tracks).toHaveCount(tracksBefore);
   await expect(clips).toHaveCount(clipsBefore);
 });
+
+test("'Headphones are back' leaves the notice line by itself; its ring drains, and the pointer holds both", async ({ page }) => {
+  test.setTimeout(60_000);                                      // real seconds: held past six, then two leavings
+  await bootV3(page);
+  const say = (text: string) => page.evaluate((t) => {
+    (window as unknown as { __moshStore: { setState: (s: object) => void } }).__moshStore.setState({ lastError: t });
+  }, text);
+  const notice = page.getByTestId("v3-notice");
+  const ring = page.getByTestId("v3-notice-ring");
+  const gone = () => ring.locator("circle").evaluate((el) => parseFloat(getComputedStyle(el).strokeDashoffset));
+  await say("Headphones are back — Hear myself is on");
+  await expect(notice).toHaveAttribute("data-kind", "info");
+  await expect(ring).toBeVisible();
+  const x = page.getByTestId("v3-notice-dismiss");
+  const box = (await x.boundingBox())!;
+  expect([box.width, box.height]).toEqual([20, 20]);
+  expect(await ring.boundingBox()).toEqual(box);
+  await expect.poll(gone).toBeGreaterThan(0.2);                 // it drains…
+  await notice.hover({ position: { x: 20, y: 10 } });
+  await expect(ring).toHaveAttribute("data-paused", "1");
+  const held = await gone();
+  await page.waitForTimeout(6500);                              // …longer than its whole time, held
+  expect(await gone()).toBeCloseTo(held, 2);
+  await expect(notice).toBeVisible();
+  await page.mouse.move(700, 500);
+  await expect.poll(gone, { intervals: [100] }).toBeGreaterThan(held + 0.1);
+  await expect(notice).toHaveCount(0);
+
+  // Reduced motion: no ring, the same leaving.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await say("Headphones are back — Hear myself is on");
+  await expect(notice).toBeVisible();
+  await expect(ring).toBeHidden();
+  await expect(notice).toHaveCount(0);
+
+  // An error has no ring (that it stays is WorkspaceNotice.test.ts's).
+  await say("Export failed");
+  await expect(notice).toContainText("Export failed");
+  await expect(ring).toHaveCount(0);
+});

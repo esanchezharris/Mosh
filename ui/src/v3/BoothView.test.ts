@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BoothView } from "./BoothView";
 import { useV3 } from "./shellState";
 import { useStore } from "../store";
-import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests, hearOverSpeakersNote } from "./speakerGuard";
+import { HEADPHONES_BACK_NOTE, __resetSpeakerGuardForTests, hearOverSpeakersNote, speakerMutedNote, useSpeakerGuardStore } from "./speakerGuard";
 import { useSpeakerGuard } from "./useSpeakerGuard";
 import type { CommandResult, LoopContribution, LoopState, Snapshot, Track } from "../types";
 
@@ -471,6 +471,24 @@ describe("v3 Booth — the desktop recording pad", () => {
         { command: "set_input_monitor", args: { trackId: "12", mode: "automatic" } },
       ]);
       expect(note()).toBe(HEADPHONES_BACK_NOTE);
+    });
+
+    it("'Headphones are back' leaves the Booth's line on its own, and never takes a newer line with it", async () => {
+      setUp(withAudio(live("automatic"), "External Headphones"));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const say = (text: string) => act(() => useSpeakerGuardStore.setState((s) => ({ note: text, noteSeq: s.noteSeq + 1 })));
+        say(HEADPHONES_BACK_NOTE);
+        act(() => { vi.advanceTimersByTime(5999); });
+        expect(note()).toBe(HEADPHONES_BACK_NOTE);
+        act(() => { vi.advanceTimersByTime(1); });
+        expect(note()).not.toBe(HEADPHONES_BACK_NOTE);
+        say(HEADPHONES_BACK_NOTE);
+        act(() => { vi.advanceTimersByTime(3000); });
+        say(speakerMutedNote("MacBook Pro Speakers"));
+        act(() => { vi.advanceTimersByTime(60_000); });
+        expect(note()).toBe(speakerMutedNote("MacBook Pro Speakers"));
+      } finally { vi.useRealTimers(); }
     });
 
     // A reopened song: monitoring is back on automatic and nothing is armed. Any loop start
