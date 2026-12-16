@@ -616,7 +616,13 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
             const auto saved = command (ops, "save_track_preset", object ({ { "trackId", d1 }, { "name", "Detune D2 Chain" } }));
             savedFile = dataOf (saved).getProperty ("file", var()).toString();
             check (ok (saved) && savedFile.isNotEmpty(), "D2: the detuned chain is saved" + (ok (saved) ? String() : " -- " + errorOf (saved)));
+            if (! ok (saved) || savedFile.isEmpty())
+                return;
             const auto doc = juce::JSON::parse (juce::File (savedFile).loadFileAsString());
+            const auto written = parseTrackPresetText (juce::File (savedFile).loadFileAsString());
+            check (written.ok, "D2: the saved file parses");
+            if (! written.ok)
+                return;
             const auto detune = doc["stages"][0]["params"]["detune"];
             check ((int) doc["schema"] == 3 && (double) detune["value"] == -20.0 && detune["unit"].toString() == "cents",
                    "D2: the file is schema 3 and says detune -20 cents");

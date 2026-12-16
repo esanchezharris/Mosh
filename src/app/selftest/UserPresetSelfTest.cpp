@@ -1031,6 +1031,15 @@ void runUserPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelf
         const auto tunedFile = bundledFile ("mosh-tuned-lead-v0");
         check (cleanFile.isNotEmpty() && tunedFile.isNotEmpty(), "the two bundled chains are listed");
 
+        // This section counts undo steps, and the preset sections before it fill one project's
+        // history: at the undo manager's cap a new step pushes the oldest one out and the
+        // count stays the same (seen 2026-12-15). So it starts from an empty history.
+        auto& history = eng.edit().getUndoManager();
+        const int unitsHeld = history.getNumberOfUnitsTakenUpByStoredCommands(), stepsHeld = undoSteps();
+        history.clearUndoHistory();
+        check (undoSteps() == 0, "the undo history starts empty here (it held " + String (stepsHeld) + " steps, "
+                                     + String (unitsHeld) + " units)");
+
         // The user's preset: a soft clipper into a phaser, values off their defaults.
         const auto source = newTrack ("FF4 Swap Source");
         const bool built = moveOffDefaults (source, load (source, "softclip"), 11)
