@@ -157,6 +157,64 @@ describe("v3 Mix inspector", () => {
       expect(sent().map((a) => [a.paramIndex, a.value])).toEqual([[9, 0.5]]);
     });
 
+    /** A whole double click whose presses land at `at`, `gapMs` apart. */
+    const doubleClick = (el: HTMLInputElement, at: number, gapMs = 120) => {
+      for (const press of [0, 1]) {
+        pointer(el, "pointerdown");
+        if (press === 0) slide(el, at);                 // the browser jumps the cap to the press
+        pointer(el, "pointerup");
+        act(() => { vi.advanceTimersByTime(press === 0 ? gapMs : 10); });
+      }
+      pointer(el, "dblclick");
+    };
+
+    describe("double-clicked off the cap", () => {
+      beforeEach(() => { vi.useFakeTimers(); });
+      afterEach(() => { vi.useRealTimers(); });
+
+      it("only ever sends 0: the clicked place is never heard and is no undo step", () => {
+        const el = show(-20);
+        doubleClick(el, 50);
+        expect(el.value).toBe("0");
+        act(() => { vi.advanceTimersByTime(2000); });
+        expect(sent().map((a) => a.value)).toEqual([0.5]);
+      });
+
+      it("slowly, the click has been sent: the reset joins its undo step", () => {
+        doubleClick(show(-20), 50, 450);
+        expect(sent().map((a) => a.value)).toEqual([0.75, 0.5]);
+        expect(new Set(sent().map((a) => a.gesture)).size).toBe(1);
+      });
+
+      it("at 0 already, it sends nothing at all and shows 0", () => {
+        const el = show(0);
+        doubleClick(el, 50);
+        expect(el.value).toBe("0");
+        act(() => { vi.advanceTimersByTime(2000); });
+        expect(sent()).toEqual([]);
+      });
+
+      it("a single click still lands where it was, a moment later; a drag is sent as it moves", () => {
+        const el = show(-20);
+        pointer(el, "pointerdown"); slide(el, 50); pointer(el, "pointerup");
+        expect(el.value).toBe("50");
+        expect(sent()).toEqual([]);
+        act(() => { vi.advanceTimersByTime(260); });
+        expect(sent().map((a) => a.value)).toEqual([0.75]);
+        pointer(el, "pointerdown"); slide(el, 20); slide(el, 30);
+        act(() => { vi.advanceTimersByTime(40); });
+        expect(sent().map((a) => a.value)).toEqual([0.75, 0.65]);
+        pointer(el, "pointerup");
+      });
+
+      it("a click is not lost when the row goes away at once", () => {
+        const el = show(-20);
+        pointer(el, "pointerdown"); slide(el, 50); pointer(el, "pointerup");
+        act(() => root.render(null));
+        expect(sent().map((a) => a.value)).toEqual([0.75]);
+      });
+    });
+
     it("a double click at 0 sends nothing (it would be an undo step that undoes nothing)", () => {
       pointer(show(0), "dblclick");
       expect(sent()).toEqual([]);

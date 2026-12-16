@@ -471,6 +471,18 @@ test("AutoTune: Key and Scale are menus, all ten controls show with units, and a
   await detune.dblclick({ position: { x: box.width * 0.75, y: box.height / 2 } });
   await expect(cents).toHaveText("0 cents");
   await expect(detune).toHaveValue("0");
+  // Both presses and the reset are one undo step: it goes back to the value before them, not
+  // to the place that was clicked on the way.
+  await page.mouse.click(box.x + box.width * 0.25, box.y + box.height / 2);
+  await expect(cents).toHaveText(/^-[45]\d cents$/);
+  const chosen = (await cents.textContent())!;
+  await detune.dblclick({ position: { x: box.width * 0.75, y: box.height / 2 } });
+  await expect(cents).toHaveText("0 cents");
+  await page.waitForTimeout(700);
+  await expect(cents).toHaveText("0 cents");
+  // (The store's undo: in a browser the page leaves ⌘Z alone while an input has focus.)
+  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { exec: (c: string) => Promise<unknown> } } }).__moshStore.getState().exec("undo"));
+  await expect(cents).toHaveText(chosen);
 
   // on the chromatic scale Key changes nothing, and the row says so until a scale is chosen
   const hint = tuner.getByTestId("v3-plugin-hint");
