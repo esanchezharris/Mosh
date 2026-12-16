@@ -7,8 +7,8 @@ import { bootV3, expectDispatched, useHeadphones } from "./helpers";
 //   master-bus       master fader/pan: PORT (V3 Mixer view). Master plugin chain: by mouse in
 //                    v3-master.spec.ts (the Master row under the tracks and its inspector);
 //                    the bridge-level test below stays as the command contract.
-//                    Sends: ALREADY COVERED by v3-mix.spec.ts ("+ Bus creates a
-//                    return, Add routes a send ..." — create_bus / add_send / set_send_level).
+//                    Sends: out of the interface since 2026-12-16; v3-mix.spec.ts covers
+//                    listing and removing an old song's send.
 //                    Meters: V3's Mixer draws no meters; the only V3 meter is the Booth input
 //                    meter (v3-keys-dock / v3-record), so the v2 ".v2-meter" check has no home.
 //   record-arm       Record button: ALREADY COVERED (v3-shell.spec.ts:12, :84-85). Takes tab:

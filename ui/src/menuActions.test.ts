@@ -582,6 +582,13 @@ describe("runAction — clip nudge (FU-CLIP-NUDGE)", () => {
     expect(execCalls).toEqual([{ command: "move_clip", args: { clipId: "c1", start: 1.5 } }]);
   });
 
+  it("a group keeps its spacing: the earliest clip stops at 0 and the rest stop with it", async () => {
+    const snapshot = snapshotWithClips([{ id: "c1", start: 0.2 }, { id: "c2", start: 4 }]);
+    const { ctx, execCalls } = makeCtx({}, { selection: new Set(["c1", "c2"]), snapshot });
+    await runAction("nudge_left", ctx);
+    expect(execCalls.map((c) => (c.args as { start: number }).start)).toEqual([0, expect.closeTo(3.8, 9)]);
+  });
+
   it("clamps the new start at 0 instead of going negative", async () => {
     const snapshot = snapshotWithClips([{ id: "c1", start: 0.2 }]);
     const { ctx, execCalls } = makeCtx({}, { selection: new Set(["c1"]), snapshot });

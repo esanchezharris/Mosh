@@ -11,7 +11,7 @@ import { bootV3, commandTrace } from "./helpers";
 // rebinds mock ids to engine ids). Keep the flow to WAVE-clip + mixer ops: the replay stands
 // unknown clips in with test tones, so MIDI ops would not survive it.
 //
-// V3 has UI for the bus (the inspector's + Bus). It has NO UI for clip fades, clip gain, clip
+// V3 has NO UI for buses and sends (out since 2026-12-16), clip fades, clip gain, clip
 // loop, the master fader, or a bare "add audio track" (V3 adds tracks only through the Start
 // template / beat / drum flows). Those are NO-V3-UI: they go through the store's exec, the same
 // seam every V3 control uses, so the trace shape the replay consumes is unchanged.

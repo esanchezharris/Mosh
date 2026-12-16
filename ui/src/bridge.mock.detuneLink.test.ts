@@ -51,4 +51,20 @@ describe("a Detune set on one vocal lane is on the other", () => {
     expect(await value(lead, "retune")).not.toBe(before);
     expect(await value(takes, "retune")).toBe(before);
   });
+
+  it("not in a multiplayer session, where a person holds one track at a time", async () => {
+    expect((await exec("mp_create_session", {})).ok).toBe(true);
+    expect((await set(takes, 9, 0.4)).data?.linkedTrackId).toBeUndefined();
+    expect([await value(lead, "detune"), await value(takes, "detune")]).toEqual([0.5, 0.4]);
+  });
+
+  it("a new AutoTune on one lane starts at the other lane's Detune", async () => {
+    await set(takes, 9, 0.35);
+    expect((await exec("remove_plugin", { trackId: lead, index: (await tuner(lead)).index })).ok).toBe(true);
+    expect((await exec("load_builtin", { trackId: lead, type: "moshAutoTune" })).ok).toBe(true);
+    expect(await value(lead, "detune")).toBe(0.35);
+    expect((await exec("remove_plugin", { trackId: other, index: (await tuner(other)).index })).ok).toBe(true);
+    expect((await exec("load_builtin", { trackId: other, type: "moshAutoTune" })).ok).toBe(true);
+    expect(await value(other, "detune")).toBe(0.5);
+  });
 });

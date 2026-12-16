@@ -2,6 +2,7 @@ import { useEffect, useState, type RefObject } from "react";
 import { pushEscapeHandler } from "../hooks/escapeStack";
 import { liveFeel } from "../interaction/config";
 import { passedDragThreshold } from "../interaction/feel";
+import { isMacCtrlClick } from "../platform";
 import { useStore } from "../store";
 import { boxBetween, edgeScroll, sameIds, touches, type Box, type Pt } from "./boxGeometry";
 
@@ -15,6 +16,8 @@ interface Drag {
   /** The press in the rows' own px, fixed once the drag starts. */
   anchor: Pt; bounds: Box;
   engaged: boolean;
+  /** A move has come since the press. A press on a scrollbar sends none. */
+  moved: boolean;
   /** Shift or ⌘ held at the press: add to what was selected. */
   additive: boolean;
   /** The selection at the press, for adding to and for Escape. */
@@ -40,6 +43,7 @@ export function SelectionBox({ scrollerRef, frame }: {
     let drag: Drag | null = null;
     let disposeEscape: (() => void) | null = null;
     let cancelFrame: (() => void) | null = null;
+    let lostUp: ReturnType<typeof setTimeout> | null = null;
     // The click the browser sends after a drag would seek and clear the selection.
     let swallowClick = false;
 
@@ -70,6 +74,7 @@ export function SelectionBox({ scrollerRef, frame }: {
       drag = null;
       disposeEscape?.(); disposeEscape = null;
       cancelFrame?.(); cancelFrame = null;
+      if (lostUp !== null) clearTimeout(lostUp); lostUp = null;
       setBox(null);
     };
     const cancel = () => {
@@ -95,12 +100,12 @@ export function SelectionBox({ scrollerRef, frame }: {
       e.stopPropagation(); e.preventDefault();
     };
     const onDown = (e: PointerEvent) => {
-      if (e.button !== 0 || e.pointerType === "touch" || drag) return;
+      if (e.button !== 0 || e.pointerType === "touch" || drag || isMacCtrlClick(e)) return;
       if (!(e.target instanceof Element) || e.target.closest(NOT_EMPTY)) return;
       const st = useStore.getState();
       const at = { x: e.clientX, y: e.clientY };
       drag = {
-        pointerId: e.pointerId, from: at, at, anchor: at, bounds: { left: 0, top: 0, right: 0, bottom: 0 }, engaged: false,
+        pointerId: e.pointerId, from: at, at, anchor: at, bounds: { left: 0, top: 0, right: 0, bottom: 0 }, engaged: false, moved: false,
         additive: e.shiftKey || e.metaKey || e.ctrlKey, before: new Set(st.selection), epoch: st.projectEpoch,
       };
       const to = toRows();
@@ -112,9 +117,8 @@ export function SelectionBox({ scrollerRef, frame }: {
         bottom: Math.max(rows.offsetHeight, to.y(view.top) - scroller.scrollTop + scroller.scrollHeight),
       };
     };
-    const onMove = (e: PointerEvent) => {
-      if (!drag || e.pointerId !== drag.pointerId) return;
-      if (e.buttons === 0) { onUp(e); return; }      // let go somewhere we were not told about
+    const advance = (e: PointerEvent) => {
+      if (!drag) return;
       drag.at = { x: e.clientX, y: e.clientY };
       if (!drag.engaged) {
         if (!passedDragThreshold(drag.at.x - drag.from.x, drag.at.y - drag.from.y, liveFeel().dragThreshold)) return;
@@ -125,15 +129,28 @@ export function SelectionBox({ scrollerRef, frame }: {
       }
       update();
     };
-    const onUp = (e: PointerEvent) => {
-      if (!drag || e.pointerId !== drag.pointerId) return;
-      const engaged = drag.engaged;
+    const finish = () => {
+      const engaged = !!drag?.engaged;
       end();
       // Through the store's own action once, so a multiplayer session learns of it.
       if (engaged) useStore.getState().select([...useStore.getState().selection]);
     };
+    const onMove = (e: PointerEvent) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      drag.moved = true;
+      // No button down: let go somewhere we were not told about, or (WebKit reports the button
+      // as it is NOW, not as it was at the move) a drag that waited behind a busy app, whose
+      // pointer-up is next in line. Give that one a moment; it knows where the drag ended.
+      if (e.buttons === 0) { lostUp ??= setTimeout(finish, 100); return; }
+      advance(e);
+    };
+    const onUp = (e: PointerEvent) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      if (drag.moved) advance(e);
+      finish();
+    };
     const onCancel = (e: PointerEvent) => { if (drag && e.pointerId === drag.pointerId) cancel(); };
-    // Ctrl-click on a Mac is a right-click: its menu opens, no box starts.
+    // A menu opened by any other route while the button is down: no box starts.
     const onMenu = () => { if (drag && !drag.engaged) end(); };
 
     window.addEventListener("pointerdown", onAnyDown, true);

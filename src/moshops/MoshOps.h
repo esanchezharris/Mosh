@@ -986,6 +986,9 @@ private:
     /** The AutoTune on the pair's other lane that a Detune written on `plugin` is written to
         as well, or nullptr (MoshOps.Plugins.cpp). */
     te::Plugin* linkedDetuneTuner (te::AudioTrack& track, te::Plugin& plugin, const te::AutomatableParameter& param);
+    /** The Detune (cents) a NEW AutoTune on `track` starts at: the one on the pair's other
+        lane. Empty when that lane has no AutoTune or its Detune is automated. */
+    std::optional<float> pairDetune (te::AudioTrack& track);
     /** "blocked: locked by ..." when a multiplayer peer holds `track`'s lock, else empty.
         For Unguarded commands that reach a track they were not named with. */
     juce::String peerLockRefusal (te::Track* track);

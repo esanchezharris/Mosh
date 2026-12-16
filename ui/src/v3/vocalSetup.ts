@@ -178,7 +178,8 @@ export async function findPresetFileById(io: Pick<VocalSetupIO, "query">, preset
 /** AutoTune's tuning, as its parameter indices: Key, Scale, Detune. Where the voice is tuned
  *  to belongs to the song, so a preset never changes it on a tuner already there, and a
  *  mirrored lane gets all three from the Lead. Afterwards the engine keeps Detune equal on
- *  the pair (set_plugin_param on one lane writes the other, 2026-12-16), and the Beat step
+ *  the pair (set_plugin_param on one lane writes the other, and a new AutoTune starts at the
+ *  other lane's; not in a multiplayer session or over automation, 2026-12-16), and the Beat step
  *  writes the song's key to both; any other knob turned in Mix is that track's alone. A
  *  Detune apart (a song from before the link) is not "out of step" for the checklist:
  *  sameVoice compares presets. */

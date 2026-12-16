@@ -25,6 +25,7 @@ import { spawnSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { buildSystemPrompt, DEFAULT_RULES, parseReply } from "../src/agent/brainCore";
+import { withoutAiTools } from "../src/aiTools";
 import { validateCommand } from "../src/agent/commands";
 import { TUPLE_SCHEMA_VERSION, isAgentCallable, type Tuple, type TupleCommand } from "../src/harvest/tupleSchema";
 import type { Snapshot } from "../src/types";
@@ -125,7 +126,7 @@ function runScript(lines: Cmd[], session: string): RunOut {
 function snapshotAt(lines: Cmd[], session: string): { snap: Snapshot; results: Array<Record<string, unknown>> } {
   const out = runScript([...lines, { command: "__snapshot", args: { label: "s" } }], session);
   const snapRes = out.results.filter((r) => r.command === "__snapshot");
-  const snap = (snapRes[snapRes.length - 1]?.data ?? {}) as Snapshot;
+  const snap = withoutAiTools((snapRes[snapRes.length - 1]?.data ?? {}) as Snapshot);
   return { snap, results: out.results };
 }
 

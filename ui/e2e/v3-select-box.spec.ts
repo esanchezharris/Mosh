@@ -210,3 +210,90 @@ test("held past the right edge the timeline scrolls, the box keeps its start and
   expect(await scroller.evaluate((el) => el.scrollLeft)).toBe(after);                  // and it stops on release
   expect(await selected(page)).toEqual([keysId]);
 });
+
+// WebKit reports the mouse button as it is when a move is HANDLED, not when it happened, so a
+// quick drag that waited behind a busy app arrives as moves with no button, then the pointer-up.
+const late = (page: Page, from: { x: number; y: number }, to: { x: number; y: number }, up: boolean) =>
+  page.evaluate(([a, b, withUp]) => {
+    const at = (type: string, p: { x: number; y: number }, buttons: number) =>
+      document.elementFromPoint(p.x, p.y)!.dispatchEvent(new PointerEvent(type,
+        { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: type === "pointermove" ? -1 : 0, buttons, clientX: p.x, clientY: p.y }));
+    at("pointerdown", a, 1);
+    at("pointermove", { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, 0);
+    if (withUp) {
+      at("pointerup", b, 0);
+      document.elementFromPoint(a.x, a.y)!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: a.x, clientY: a.y }));
+    }
+  }, [from, to, up] as const);
+
+test("a quick drag the app only got to after the button was let go still selects, and does not seek", async ({ page }) => {
+  await bootV3(page);
+  const keys = await mid(clipOn(page, "Keys"));
+  const keysId = await clipOn(page, "Keys").getAttribute("data-clip-id");
+  const from = { x: keys.b.x - 30, y: keys.y };
+  const position = () => page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { transport: { position: number } } } }).__moshStore.getState().transport.position);
+  const before = await position();
+  await late(page, from, { x: keys.b.x + 60, y: keys.y }, true);
+  expect(await selected(page)).toEqual([keysId]);
+  expect(await position()).toBe(before);
+  await expect(box(page)).toHaveCount(0);
+
+  // With no pointer-up at all (a scrollbar press), nothing is drawn or changed.
+  await late(page, from, { x: keys.b.x + 200, y: keys.y }, false);
+  await page.waitForTimeout(250);
+  await expect(box(page)).toHaveCount(0);
+  expect(await selected(page)).toEqual([keysId]);
+  await page.mouse.move(keys.b.x + 90, keys.y + 5);
+  await expect(box(page)).toHaveCount(0);
+});
+
+test("a Mac ctrl-click on a clip outside the selection opens the menu for that clip alone", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, "platform", { get: () => "MacIntel" }));
+  await bootV3(page);
+  await dragOverThree(page);
+  const drums = clipOn(page, "Drums");
+  await drums.click({ position: { x: 40, y: 20 } });                                   // one clip selected
+  const keys = clipOn(page, "Keys");
+  const keysId = await keys.getAttribute("data-clip-id");
+  await keys.dispatchEvent("pointerdown", { button: 0, buttons: 1, ctrlKey: true, pointerId: 1, pointerType: "mouse", bubbles: true });
+  await keys.dispatchEvent("contextmenu", { button: 0, ctrlKey: true, bubbles: true, cancelable: true });
+  expect(await selected(page)).toEqual([keysId]);
+  await expect(page.getByTestId("v3-context-delete")).not.toContainText("clips");
+});
+
+test("a drag begun with Shift still held moves the whole group", async ({ page }) => {
+  await bootV3(page);
+  await dragOverThree(page);
+  const ids = await selected(page);
+  expect(ids).toHaveLength(3);
+  const before = await starts(page);
+  const keys = await mid(clipOn(page, "Keys"));
+  await page.keyboard.down("Shift");
+  await page.mouse.move(keys.x, keys.y);
+  await page.mouse.down();
+  await page.mouse.move(keys.x + 160, keys.y, { steps: 6 });
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+  await expect.poll(async () => { const now = await starts(page); return ids.map((id) => now[id]! - before[id]!); }).toEqual([2, 2, 2]);
+  expect(await selected(page)).toEqual(ids);
+});
+
+test("Delete in the middle of a group drag leaves nothing drawn out of place once it is undone", async ({ page }) => {
+  await bootV3(page);
+  await dragOverThree(page);
+  const ids = await selected(page);
+  const before = await starts(page);
+  const keys = await mid(clipOn(page, "Keys"));
+  await page.mouse.move(keys.x, keys.y);
+  await page.mouse.down();
+  await page.mouse.move(keys.x + 160, keys.y, { steps: 6 });
+  await expect.poll(async () => clipNum(clipOn(page, "Keys"), "data-clip-start")).toBe(4);
+  await page.keyboard.press("Delete");
+  await expect(clipOn(page, "Keys")).toHaveCount(0);
+  await page.mouse.up();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(clipOn(page, "Keys")).toHaveCount(1);
+  expect(await clipNum(clipOn(page, "Keys"), "data-clip-start")).toBe(2);
+  const now = await starts(page);
+  for (const id of ids) expect(now[id]).toBe(before[id]);
+});

@@ -15,6 +15,7 @@ import { pushEscapeHandler } from "../hooks/escapeStack";
 import { beatPx, clipBeats, clipBox, gridBeatCount, gridDensity, gridMarks, laneContentPx, secondsAtLaneX, visibleBeatWindow, type GridMark } from "./timeline";
 import { Playhead, RulerMarker, StartMarker } from "./Playhead";
 import { SectionStrip } from "./SectionStrip";
+import { isMacCtrlClick } from "../platform";
 import { SelectionBox } from "./SelectionBox";
 import { attachTimelineZoom, zoomScrollLeft } from "./timelineZoom";
 import { isTrackLockedByOther, lockOwnerOfTrack } from "../multiplayer/sync";
@@ -337,7 +338,9 @@ function ClipBody({
   useEffect(() => { setPreview(null); }, [clip.start, clip.length, clip.offset]);
   const drag = useRef<{ kind: DragKind; startX: number; startY: number; engaged: boolean; orig: DragPos; epoch: number; row: ClipRowHit | null;
     /** Set when a selected clip of several is pressed: a drag moves them all, a click picks this one. */
-    group: GroupStarts | null; groupTo: GroupStarts | null } | null>(null);
+    group: GroupStarts | null; groupTo: GroupStarts | null;
+    /** Shift or ⌘ held: the press added this clip, and letting go keeps the rest selected. */
+    additive: boolean } | null>(null);
   const escDispose = useRef<(() => void) | null>(null);
   const shown = preview ?? { start: groupStart ?? clip.start, length: clip.length, offset: clip.offset };
   const { left, width } = clipBox(shown, pxPerSec);
@@ -352,9 +355,13 @@ function ClipBody({
   };
   const cancelDrag = () => { drag.current = null; setPreview(null); onGhost(null); onGroup(null); escDispose.current?.(); escDispose.current = null; };
 
+  // The clip can go away under the drag (Delete, undo, a friend, another song): no
+  // pointer-up reaches it then, and what it was showing for the others must go with it.
+  useEffect(() => () => { if (drag.current) cancelDrag(); }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+
   const onDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    if (e.button !== 0 || !editable) return;
+    if (e.button !== 0 || !editable || isMacCtrlClick(e)) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const localX = e.clientX - rect.left;
     // A clip drawn narrow (a whole song zoomed into the window) keeps a middle to move it by:
@@ -365,17 +372,18 @@ function ClipBody({
     const table = liveGestureTable();
     const clickAction = resolveGesture(table, { region, gesture: "click", mods, tool: "move" });
     const dragAction = resolveGesture(table, { region, gesture: "drag", mods, tool: "move" });
-    const group = clickAction === EA.SELECT ? dragGroup(clip.id) : null;
+    const additive = clickAction === EA.ADDITIVE_SELECT;
+    if (additive) useStore.getState().select([clip.id], true);
+    const group = additive || clickAction === EA.SELECT ? dragGroup(clip.id) : null;
     if (clickAction === EA.SELECT && !group) onSelect();
-    else if (clickAction === EA.ADDITIVE_SELECT) useStore.getState().select([clip.id], true);
     let kind: DragKind | null = null;
     if (dragAction === EA.MOVE) kind = "move";
     else if (dragAction === EA.TRIM || dragAction === EA.STRETCH) kind = localX <= edgePx ? "trim-l" : "trim-r";
-    if (!kind && group) onSelect();
+    if (!kind && group && !additive) onSelect();
     if (!kind) return;            // e.g. a table whose body drag is a time selection — V3 has no range band
     capturePointer(e.currentTarget, e.pointerId);
     drag.current = { kind, startX: e.clientX, startY: e.clientY, engaged: false,
-      orig: { start: clip.start, length: clip.length, offset: clip.offset }, epoch: useStore.getState().projectEpoch, row: null, group, groupTo: null };
+      orig: { start: clip.start, length: clip.length, offset: clip.offset }, epoch: useStore.getState().projectEpoch, row: null, group, groupTo: null, additive };
     escDispose.current?.();
     escDispose.current = pushEscapeHandler(cancelDrag);
   };
@@ -420,7 +428,7 @@ function ClipBody({
     escDispose.current?.(); escDispose.current = null;
     releasePointer(e.currentTarget, e.pointerId);
     if (!d) return;
-    if (!d.engaged) { if (d.group) onSelect(); return; }
+    if (!d.engaged) { if (d.group && !d.additive) onSelect(); return; }
     if (useStore.getState().projectEpoch !== d.epoch) { setPreview(null); onGhost(null); onGroup(null); return; }
     if (d.kind === "move" && d.group) {
       const to = d.groupTo;

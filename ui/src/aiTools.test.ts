@@ -125,8 +125,9 @@ describe("sends are parked for Moshi", () => {
   const bus = [{ bus: 0, name: "Reverb", trackId: "9" }] as unknown as Snapshot["buses"];
 
   it("a song with no buses has no send commands at all", () => {
-    for (const prompt of [systemPrompt(song(), "more reverb on the vocal"), buildLoopSystemPrompt(song(), "send the vocal to a bus")])
-      for (const command of ["create_bus", "add_send", "set_send_level", "remove_bus"])
+    for (const prompt of [systemPrompt(song(), "more reverb on the vocal"), buildLoopSystemPrompt(song(), "send the vocal to a bus"),
+      buildLoopSystemPrompt(song(), "lower the master volume"), buildLoopSystemPrompt(song(), "pull the vocal out of the bus")])
+      for (const command of ["create_bus", "add_send", "set_send_level", "remove_send", "remove_bus"])
         expect(prompt, command).not.toContain(command);
   });
 

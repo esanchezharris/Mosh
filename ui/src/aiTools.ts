@@ -45,8 +45,9 @@ const NEEDS_SA3 = [
 ] as const;
 
 /** Agent commands to leave out of the brain's catalog: the AI tools this Mac doesn't have,
- *  and sends. Always empty for a snapshot without `aiTools`, so prompts built for
- *  datasets and benches stay byte-identical. */
+ *  and sends. Always empty for a snapshot without `aiTools`. Datasets and benches use such
+ *  snapshots, so their prompts don't change with what a Mac has or the app offers: the mock
+ *  through __mockWholeCatalogForTests, the real engine through withoutAiTools. */
 export function unavailableAgentCommands(snapshot: Snapshot | null | undefined): ReadonlySet<string> {
   const t = aiToolsOf(snapshot);
   const out = new Set<string>();
@@ -55,6 +56,12 @@ export function unavailableAgentCommands(snapshot: Snapshot | null | undefined):
   if (!t.sa3) NEEDS_SA3.forEach((c) => out.add(c));
   parkedSendCommands(snapshot).forEach((c) => out.add(c));
   return out;
+}
+
+/** A real engine's snapshot as a dataset or bench should see it (scripts/lib/realEngine.mts). */
+export function withoutAiTools(snapshot: Snapshot): Snapshot {
+  const { aiTools: _left, ...rest } = snapshot;
+  return rest as Snapshot;
 }
 
 /** The refusal for one command, or null when Moshi can run it here. */

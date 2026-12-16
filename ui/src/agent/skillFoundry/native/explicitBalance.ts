@@ -19,9 +19,10 @@
 // epoch, target existence, and source status on BOTH the before_begin and before_commit
 // checkpoints (spec 8.5's two-guard protocol).
 //
-// A send move NEVER creates a send: "more reverb on the drums" with no Drums→Reverb send is
-// blocked with a sentence saying to add one (audit F3 caught the loop auto-creating a send
-// plus a reverb plug-in). "another N dB" binds to the last COMPLETED relative move in this
+// A send move NEVER creates a send (audit F3 caught the loop auto-creating one plus a reverb
+// plug-in). Sends are out of the interface since 2026-12-16 (../../parkedSends.ts), so "more
+// reverb on the drums" with no bus, or no Drums→Reverb send, is handed back as a no-match:
+// the loop then puts the reverb on the track itself, and it has no command to make a send. "another N dB" binds to the last COMPLETED relative move in this
 // project epoch within ten minutes, else it asks which track (audit F2).
 //
 // Vague requests ("mix this", "make it sound professional") are UNSUPPORTED, not
@@ -30,6 +31,7 @@
 // mute/unmute/solo — there is no fuzzy taste inference here to weaken.
 
 import type { Bus, Snapshot, Track } from "../../../types";
+import { SENDS_PARKED } from "../../parkedSends";
 import { trackVolumeReachedV1 } from "../../skills";
 import type { SkillCheck } from "../../skills";
 import {
@@ -370,6 +372,9 @@ const direction = (delta: number): 1 | -1 => (delta < 0 ? -1 : 1);
 /** Plans the one command for `request` on an already-resolved track, or the blocked outcome
  *  that explains why nothing will run. Reads every "before" value from `before` — the fresh
  *  snapshot the caller just took — never from a remembered value. */
+/** No send to move: the loop takes the ask, and this is what Moshi says when it can't. */
+const NO_SEND_TO_MOVE_V1: SkillOutcomeV1 = { kind: "unsupported", code: "no_match", say: SENDS_PARKED };
+
 function planMutationV1(
   payload: NativeSkillPayloadV1,
   before: Snapshot,
@@ -404,15 +409,17 @@ function planMutationV1(
     case "send_level": {
       const resolved = resolveBusV1(before, request);
       if (resolved.kind === "missing") {
+        const space = !!request.bus && BUS_WORD_ALIASES_V1.some((aliases) => aliases.includes(normalizeSpokenV1(request.bus!)));
+        if (space) return NO_SEND_TO_MOVE_V1;
+        if (!before.buses?.length) return { kind: "unsupported", code: "no_match", say: "I can't do that reliably yet." };
         const named = request.bus ? `"${request.bus}"` : "that";
         return blocked(payload, "missing_target", `No return bus matches ${named} — name the bus (reverb, delay).`);
       }
       if (resolved.kind === "ambiguous") return blocked(payload, "ambiguous_target", `${resolved.count} buses match "${request.bus}" — say which.`);
       const bus = resolved.bus;
       const send = track.sends?.find((candidate) => candidate.bus === bus.bus);
-      // F3 — never add_send: the ask was about a level, and a send that does not exist has
-      // no level to move.
-      if (!send) return blocked(payload, "missing_target", `${track.name} has no send to ${bus.name} — add one first`);
+      // F3 — never add_send: a send that does not exist has no level to move.
+      if (!send) return NO_SEND_TO_MOVE_V1;
       if (request.mode === "absolute") {
         const db = request.db;
         if (!inFaderRange(db)) return blocked(payload, "invalid_slot", "That send level is out of range (-60..+6 dB).");

@@ -449,19 +449,17 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
     // of the current grid division (session/tempo-aware, via the same snapStep the
     // drag-time grid uses), evaluated at each clip's own position. This is a FIXED
     // step, independent of the drag-time snap toggle — it always applies, snap on
-    // or off. Clamped so a clip can never nudge to a negative start.
+    // or off. Nothing nudges to a negative start: the earliest clip stops at 0 and the
+    // rest stop with it, so a group keeps its spacing (as when it is dragged).
     case "nudge_left":
     case "nudge_right": {
       const dir = id === "nudge_left" ? -1 : 1;
       const division = store.snapDivision ?? "1/4";
       const map = tempoMapFrom(store.snapshot?.session);
-      const starts = new Map<string, number>();
-      for (const track of store.snapshot?.tracks ?? [])
-        for (const clip of track.clips)
-          if (store.selection.has(clip.id)) {
-            const step = snapStep(meterAt(map, clip.start), division);
-            starts.set(clip.id, Math.max(0, clip.start + dir * step));
-          }
+      const picked = (store.snapshot?.tracks ?? []).flatMap((track) => track.clips).filter((clip) => store.selection.has(clip.id))
+        .map((clip) => ({ id: clip.id, to: clip.start + dir * snapStep(meterAt(map, clip.start), division) }));
+      const short = Math.max(0, ...picked.map(({ to }) => -to));
+      const starts = new Map(picked.map(({ id, to }) => [id, to + short]));
       await moveClips(store, starts);
       return;
     }
