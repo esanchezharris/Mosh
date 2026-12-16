@@ -3959,7 +3959,8 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             if (auto* arr = trk.getProperty ("plugins", var()).getArray())
                 for (auto& p : *arr)
                     if (p.getProperty ("type", var()).toString() == "moshAutoTune")
-                        return p.getProperty ("params", var())[9].getProperty ("display", var()).toString();
+                        if (auto* params = p.getProperty ("params", var()).getArray(); params != nullptr && params->size() > 9)
+                            return params->getReference (9).getProperty ("display", var()).toString();
             return "(no AutoTune)";
         };
         check (ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", bt }, { "index", autoIdx }, { "paramIndex", 9 }, { "value", 0.4 }})))
@@ -4316,9 +4317,16 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             const double frozenHz = print.samples.empty() ? 1.0 : toneHz (print);
             check (ok (frozen) && std::abs (cents (frozenHz, flatHz)) < 1.0,
                    "a frozen track prints the detuned voice (" + String (frozenHz, 2) + " Hz)");
-            check (ok (cmd (ops, "undo")) && ! (bool) trackById (at).getProperty ("frozen", false)
-                       && trackById (at).getProperty ("plugins", var())[atIdx].getProperty ("params", var())[9].getProperty ("display", var()).toString() == "-20 cents",
-                   "undoing the freeze leaves the AutoTune at -20 cents");
+            const bool undone = ok (cmd (ops, "undo"));
+            const auto thawed = trackById (at);
+            String detune = "(no AutoTune)";
+            if (auto* plugins = thawed.getProperty ("plugins", var()).getArray())
+                for (auto& p : *plugins)
+                    if ((int) p.getProperty ("index", -1) == atIdx)   // not its place in this array
+                        if (auto* params = p.getProperty ("params", var()).getArray(); params != nullptr && params->size() > 9)
+                            detune = params->getReference (9).getProperty ("display", var()).toString();
+            check (undone && ! (bool) thawed.getProperty ("frozen", false) && detune == "-20 cents",
+                   "undoing the freeze leaves the AutoTune at -20 cents (\"" + detune + "\")");
         }
 
         // Leave no latency behind for the sections that follow.
