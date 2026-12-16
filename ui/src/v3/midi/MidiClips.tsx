@@ -1,8 +1,10 @@
+import { memo } from "react";
 import type { MidiNote } from "../../types";
 import { V3_DRUM_LANES, v3DrumLane } from "./drums";
 
 // Content only: the lane grid is the arrangement's one grid, so clips draw notes/hits and no lines.
-export function DrumsClip({ notes, beats = 32 }: { notes?: MidiNote[]; beats?: number }) {
+// memo, as SilhouetteWave: the picture does not depend on the zoom.
+export const DrumsClip = memo(function DrumsClip({ notes, beats = 32 }: { notes?: MidiNote[]; beats?: number }) {
   const w = 640;
   const h = 48;
   const cell = w / beats;
@@ -27,9 +29,9 @@ export function DrumsClip({ notes, beats = 32 }: { notes?: MidiNote[]; beats?: n
       </svg>
     </div>
   );
-}
+});
 
-export function MelodyClip({ notes, beats = 32 }: { notes?: MidiNote[]; beats?: number }) {
+export const MelodyClip = memo(function MelodyClip({ notes, beats = 32 }: { notes?: MidiNote[]; beats?: number }) {
   const w = 640;
   const h = 48;
   const cell = w / beats;
@@ -55,4 +57,4 @@ export function MelodyClip({ notes, beats = 32 }: { notes?: MidiNote[]; beats?: 
       </svg>
     </div>
   );
-}
+});

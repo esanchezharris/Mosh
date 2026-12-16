@@ -642,7 +642,7 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
       if (next !== cur) store.setSnapDivision(next);
       return;
     }
-    // ⌘+/⌘− — arrangement horizontal zoom (the store's setter owns the 20..400 clamp).
+    // ⌘+/⌘− — arrangement horizontal zoom (the store's setter owns the clamp, zoomRange.ts).
     // Records the pre-zoom view into Live's zoom history first (X pops it).
     case "zoom_in":
       recordZoom();

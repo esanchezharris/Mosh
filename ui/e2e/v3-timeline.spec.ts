@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { bootV3, clipNum, commandTrace, dragClipBy, trimClipRightBy } from "./helpers";
 
 // V3 parity brief row 11 — zoom on the shared pxPerSec, and pointer move / trim / split through
@@ -599,4 +599,204 @@ test("while recording nothing on the ruler drags", async ({ page }) => {
   expect((await transportCalls(page)).slice(before)).toEqual([]);
   expect((await tp(page)).startMarker).toBe(0);
   await run(page, "set_transport", { action: "stop" });
+});
+
+// ── two fingers zoom the timeline (friends round 3, v3/timelineZoom.ts) ────────────────────
+// Chromium sends a trackpad pinch as ctrl + wheel (real input events here); the packaged app's
+// WKWebView sends GestureEvents, which Chromium does not have, so those are dispatched.
+
+/** Where things are drawn at a client x: the second under it on the ruler and on a lane, and
+ *  the second the first clip's left edge claims to be at (its own label says where it is). */
+const under = (page: Page, clientX: number) => page.evaluate((x) => {
+  const px = Number(document.querySelector('[data-testid="v3-arrangement"]')!.getAttribute("data-px-per-sec"));
+  const ruler = document.querySelector('[data-testid="v3-ruler"]')!.getBoundingClientRect();
+  const lane = document.querySelector('[data-testid="v3-track"] .lane')!.getBoundingClientRect();
+  const clip = document.querySelector('[data-testid="v3-clip"]')!;
+  const tracks = document.querySelector(".v3-shell .tracks")!;
+  return {
+    px, ruler: (x - ruler.left) / px, lane: (x - lane.left - 1) / px,
+    clipError: clip.getBoundingClientRect().left - (lane.left + 1 + Number(clip.getAttribute("data-clip-start")) * px),
+    scrollLeft: tracks.scrollLeft, scrollTop: tracks.scrollTop, maxScroll: tracks.scrollWidth - tracks.clientWidth,
+    pageScale: window.visualViewport!.scale, dpr: window.devicePixelRatio,
+  };
+}, clientX);
+const frames = (page: Page) => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+const scrollTo = async (page: Page, left: number) => {
+  await page.evaluate((x) => { document.querySelector(".v3-shell .tracks")!.scrollLeft = x; }, left);
+  await frames(page);
+};
+const pinch = async (page: Page, deltaY: number, times: number) => {
+  await page.keyboard.down("Control");
+  for (let i = 0; i < times; i++) await page.mouse.wheel(0, deltaY);
+  await page.keyboard.up("Control");
+  await frames(page);
+};
+/** Off by less than a pixel and a half at this zoom (scrollLeft may be rounded). */
+const samePlace = (a: { ruler: number; lane: number; px: number }, sec: number) => {
+  expect(Math.abs(a.ruler - sec) * a.px).toBeLessThan(1.5);
+  expect(Math.abs(a.lane - sec) * a.px).toBeLessThan(1.5);
+};
+
+test("a pinch over the lanes zooms around the pointer, and the page itself never zooms", async ({ page }) => {
+  await bootV3(page);
+  await scrollTo(page, 300);
+  const lane = (await page.locator('[data-testid="v3-track"] .lane').nth(1).boundingBox())!;
+  const x = 800, y = lane.y + 30;
+  await page.mouse.move(x, y);
+  const before = await under(page, x);
+  expect(before.scrollLeft).toBe(300);
+  await pinch(page, -6, 12);                                    // out with the fingers: in
+  const zoomed = await under(page, x);
+  expect(zoomed.px).toBeGreaterThan(before.px * 1.8);
+  samePlace(zoomed, before.ruler);
+  expect(Math.abs(zoomed.clipError)).toBeLessThan(1);
+  await pinch(page, 6, 6);
+  const back = await under(page, x);
+  expect(back.px).toBeLessThan(zoomed.px);
+  samePlace(back, before.ruler);
+  expect([back.pageScale, back.dpr]).toEqual([before.pageScale, before.dpr]);
+  // The same over the ruler.
+  const ruler = (await page.getByTestId("v3-ruler").boundingBox())!;
+  await page.mouse.move(x, ruler.y + 10);
+  await pinch(page, -6, 5);
+  const onRuler = await under(page, x);
+  expect(onRuler.px).toBeGreaterThan(back.px);
+  samePlace(onRuler, before.ruler);
+});
+
+test("⌘ + scroll zooms at the pointer; a plain two-finger swipe still scrolls both ways", async ({ page }) => {
+  await bootV3(page);
+  const lane = (await page.locator('[data-testid="v3-track"] .lane').nth(1).boundingBox())!;
+  await page.mouse.move(700, lane.y + 30);
+  await page.mouse.wheel(240, 0);
+  await expect.poll(async () => (await under(page, 700)).scrollLeft).toBe(240);
+  expect((await under(page, 700)).px).toBe(80);
+  await page.waitForTimeout(300);                               // a new movement, not the swipe's inertia
+  const before = await under(page, 700);
+  await page.keyboard.down("Meta");
+  for (let i = 0; i < 5; i++) await page.mouse.wheel(0, -40);
+  await page.keyboard.up("Meta");
+  await frames(page);
+  const zoomed = await under(page, 700);
+  expect(zoomed.px).toBeGreaterThan(120);
+  samePlace(zoomed, before.ruler);
+  await page.waitForTimeout(300);
+  await page.mouse.wheel(-100, 0);
+  await expect.poll(async () => Math.round((await under(page, 700)).scrollLeft)).toBe(Math.round(zoomed.scrollLeft - 100));
+  expect((await under(page, 700)).px).toBe(zoomed.px);
+});
+
+test("WebKit's pinch (gesture events) does the same, never jumps on the way, and stops cleanly at both ends", async ({ page }) => {
+  await bootV3(page);
+  await scrollTo(page, 500);
+  const at = await under(page, 760);
+  // One change per frame, and the picture read back after each commit: the second under the
+  // pointer never moves by more than the rounding of scrollLeft, on the ruler or the lanes.
+  const worst = await page.evaluate(async ({ x, sec }) => {
+    const target = document.querySelector('[data-testid="v3-track"] .lane')!;
+    const fire = (type: string, scale: number) => {
+      const e = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale, clientX: x, clientY: 0 });
+      target.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    let off = 0, prevented = fire("gesturestart", 1);
+    const read = () => {
+      const px = Number(document.querySelector('[data-testid="v3-arrangement"]')!.getAttribute("data-px-per-sec"));
+      for (const el of [document.querySelector('[data-testid="v3-ruler"]')!, document.querySelector('[data-testid="v3-track"] .lane')!]) {
+        off = Math.max(off, Math.abs((x - el.getBoundingClientRect().left) - sec * px));
+      }
+    };
+    for (let i = 1; i <= 90; i++) {
+      prevented = fire("gesturechange", 1 + 1.6 * Math.sin((i / 90) * Math.PI)) && prevented;
+      // Registered after the zoom's own frame callback, so it reads the frame being painted.
+      await new Promise<void>((done) => requestAnimationFrame(() => { read(); done(); }));
+    }
+    prevented = fire("gestureend", 1) && prevented;
+    return { off, prevented };
+  }, { x: 760, sec: at.ruler });
+  expect(worst.prevented).toBe(true);
+  expect(worst.off).toBeLessThan(2.1);                          // the lane's 1 px edge + rounding
+  expect((await under(page, 760)).px).toBeCloseTo(80, 6);
+
+  const pinchTo = (scale: number) => page.evaluate(async (s) => {
+    const target = document.querySelector('[data-testid="v3-track"] .lane')!;
+    for (const [type, v] of [["gesturestart", 1], ["gesturechange", s], ["gestureend", s]] as const) {
+      target.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale: v, clientX: 760, clientY: 0 }));
+    }
+    await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+  }, scale);
+  await pinchTo(50);
+  const top = await under(page, 760);
+  expect(top.px).toBe(400);
+  await pinchTo(3);                                             // against the end: nothing moves
+  expect(await under(page, 760)).toEqual(top);
+  await pinchTo(0.0001);
+  const out = await under(page, 760);
+  expect(out.px).toBe(3);                                       // a four-minute song in 720 px
+  expect(out.maxScroll).toBe(0);                                // lanes no wider than the view: nothing to scroll
+  expect(out.scrollLeft).toBe(0);
+  await expect(page.getByTestId("v3-ruler")).toHaveAttribute("data-beat-labels", "0");
+  const labels = await page.locator('[data-testid="v3-ruler"] .rn.bar').evaluateAll((els) => els.map((e) => e.getBoundingClientRect()).map((r) => [r.left, r.right]));
+  for (let i = 1; i < labels.length; i++) expect(labels[i]![0]).toBeGreaterThan(labels[i - 1]![1]);
+  await pinchTo(0.5);
+  expect(await under(page, 760)).toEqual(out);
+});
+
+test("over the track headers the lanes' left edge stays put; a clip drag in progress is not zoomed under", async ({ page }) => {
+  await bootV3(page);
+  await scrollTo(page, 400);
+  const lane = (await page.locator('[data-testid="v3-track"] .lane').nth(1).boundingBox())!;
+  const left = (await page.locator(".v3-shell .ruler-clip").boundingBox())!.x;
+  const first = (await under(page, left)).ruler;
+  await page.mouse.move(left - 60, lane.y + 30);
+  await pinch(page, -6, 8);
+  const zoomed = await under(page, left);
+  expect(zoomed.px).toBeGreaterThan(110);
+  samePlace(zoomed, first);
+
+  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { setPxPerSec: (v: number) => void } } }).__moshStore.getState().setPxPerSec(80));
+  await scrollTo(page, 0);
+  const box = (await chords(page).boundingBox())!;
+  await page.mouse.move(box.x + 100, box.y + 30);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 180, box.y + 30, { steps: 4 });
+  await pinch(page, -6, 8);
+  expect(await pxPerSec(page)).toBe(80);
+  await page.mouse.up();
+  await expect.poll(() => clipNum(chords(page), "data-clip-start")).toBe(3);   // the drag's own +1 s
+  await page.mouse.move(box.x + 180, box.y + 31);
+  await pinch(page, -6, 8);
+  expect(await pxPerSec(page)).toBeGreaterThan(110);
+});
+
+test("the timeline can be pinched while it plays, and the playhead stays on its second", async ({ page }) => {
+  await bootV3(page);
+  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a: object) => Promise<unknown> } } }).__moshStore.getState().exec("set_transport", { action: "play" }));
+  const lane = (await page.locator('[data-testid="v3-track"] .lane').nth(1).boundingBox())!;
+  await page.mouse.move(700, lane.y + 30);
+  const before = await under(page, 700);
+  await pinch(page, -6, 10);
+  const zoomed = await under(page, 700);
+  expect(zoomed.px).toBeGreaterThan(130);
+  samePlace(zoomed, before.ruler);
+  const gap = await page.evaluate(() => {
+    const line = document.querySelector('[data-testid="v3-playhead"]')!.getBoundingClientRect();
+    const handle = document.querySelector('[data-testid="v3-ruler-marker"]')!.getBoundingClientRect();
+    return Math.abs(line.left + line.width / 2 - (handle.left + handle.width / 2));
+  });
+  expect(gap).toBeLessThan(1.5);
+});
+
+test("zoomed far out, a narrow clip still has a middle to move it by", async ({ page }) => {
+  await bootV3(page);
+  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { setPxPerSec: (v: number) => void } } }).__moshStore.getState().setPxPerSec(3));
+  const clip = chords(page);
+  const box = (await clip.boundingBox())!;
+  expect(Math.round(box.width)).toBe(18);                                   // 6 s × 3 px
+  await page.mouse.move(box.x + 6, box.y + 40);                             // inside the old 7 px trim zone
+  await page.mouse.down();
+  await page.mouse.move(box.x + 21, box.y + 40, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(() => clipNum(clip, "data-clip-start")).toBe(7);        // 2 s + 15 px
+  expect(await clipNum(clip, "data-clip-length")).toBe(6);                  // moved, not trimmed
 });

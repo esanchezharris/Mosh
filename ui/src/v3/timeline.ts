@@ -134,10 +134,11 @@ export function clipBeats(box: TimeBox, tempo: number | undefined): { startBeat:
 // no grid of their own (owner decision: content only, as in Logic / Ableton).
 
 /** What the grid shows at this zoom: beat marks (and their ".2 .3 .4" labels) only when a beat
- *  is at least 20 px, and bars thinned to every 2nd or 4th when a bar gets narrower than 48 px. */
-export function gridDensity(beatPx: number): { beats: boolean; barStep: 1 | 2 | 4 } {
+ *  is at least 20 px, and bars thinned (every 2nd, 4th, 8th, 16th) so drawn bars and their
+ *  numbers stay at least 48 px apart. */
+export function gridDensity(beatPx: number): { beats: boolean; barStep: 1 | 2 | 4 | 8 | 16 } {
   const barPx = beatPx * 4;
-  return { beats: beatPx >= 20, barStep: barPx >= 48 ? 1 : barPx * 2 >= 48 ? 2 : 4 };
+  return { beats: beatPx >= 20, barStep: ([1, 2, 4, 8] as const).find((n) => barPx * n >= 48) ?? 16 };
 }
 
 export type GridMark = { beat: number; x: number; bar: boolean; barNo: number };

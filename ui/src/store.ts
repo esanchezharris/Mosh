@@ -10,6 +10,7 @@ import { versionBannerError } from "./types";
 import type { RemoteStatus } from "./bridge";
 import { type SnapDiv, meterFrom, snapTimeMap, tempoMapFrom } from "./time";
 import { adaptiveDivision } from "./adaptiveGrid";
+import { clampPxPerSec } from "./zoomRange";
 import type { ChangeSet } from "./agent/executor";
 // Schema-driven settings (UI-local, localStorage-backed). The store mirrors a few
 // of its values (theme/uiScale/voiceOn/voiceVol) so existing consumers stay reactive
@@ -781,7 +782,7 @@ export const useStore = create<State>((set, get, api) => ({
     await get().refreshRemote();
   },
 
-  setPxPerSec: (v) => set({ pxPerSec: Math.max(20, Math.min(400, v)) }),
+  setPxPerSec: (v) => set({ pxPerSec: clampPxPerSec(v) }),
   // 12px/beat ≈ a whole 8-bar loop in view; 160 puts 1/32 notes ~5px apart.
   setPianoRollBeatPx: (v) => set({ pianoRollBeatPx: Math.max(12, Math.min(160, v)) }),
   setTool: (t) => set({ tool: t }),
