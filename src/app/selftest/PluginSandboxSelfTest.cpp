@@ -241,12 +241,14 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     check (setGain (index, 0.25), "gain 0.25 (in-process)");
     String error;
     const auto reference = render (error);
-    // 0.25 (the sine) x 0.25 (the gain) x 0.707 (centre pan) = 0.044. The fixture's default gain
+    // 0.25 (the sine) x 0.25 (the gain) x 0.708 (the master's default -3 dB) = 0.044. The fixture's default gain
     // would give 0.088, so this also shows the parameter reached the plug-in.
     check (error.isEmpty() && peak (reference) > 0.042f && peak (reference) < 0.047f,
            "in-process render at gain 0.25 (peak " + String (peak (reference), 4) + ")" + (error.isEmpty() ? String() : " -- " + error));
     // The slow-to-prepare export below runs at another rate, so it needs its own reference.
+    auto timer = juce::Time::getMillisecondCounterHiRes();
     const auto reference44 = render (error, 44100.0);
+    const auto plainMs = juce::Time::getMillisecondCounterHiRes() - timer;
     check (error.isEmpty() && ! reference44.empty(), "in-process render at 44.1 kHz" + (error.isEmpty() ? String() : " -- " + error));
     check (ok (command (ops, "remove_plugin", object ({ { "trackId", tid }, { "index", index } }))), "in-process fixture removed");
 
@@ -295,7 +297,8 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         const auto t0 = juce::Time::getMillisecondCounterHiRes();
         const auto slow = render (error, 44100.0);
         const auto tookMs = juce::Time::getMillisecondCounterHiRes() - t0;
-        check (tookMs > 1400.0, "the fixture did take 1.5 s to get ready for a new rate (export took " + String (tookMs, 0) + " ms)");
+        check (tookMs - plainMs > 1000.0, "the fixture took over 1 s to get ready for a new rate (export " + String (juce::roundToInt (tookMs))
+                                           + " ms, against " + String (juce::roundToInt (plainMs)) + " ms)");
         check (error.isEmpty() && maxDiff (reference44, slow) == 0.0f,
                "an export waits for a plug-in that is slow to get ready, and nulls against in-process (max difference "
                    + String (maxDiff (reference44, slow), 9) + ")" + (error.isEmpty() ? String() : " -- " + error));
@@ -311,9 +314,19 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
         check (spare != nullptr && sandbox::isSandboxed (spare.get()), "a second sandboxed instance" + (loadError.isEmpty() ? String() : " -- " + loadError));
         if (spare != nullptr)
         {
+            juce::MidiBuffer midi;
+            // One block of ones; true when the plug-in processed it (its gain is 0.5; dry is 1).
+            auto blockIsWet = [&]
+            {
+                juce::AudioBuffer<float> b (2, 512);
+                for (int c = 0; c < 2; ++c)
+                    juce::FloatVectorOperations::fill (b.getWritePointer (c), 1.0f, 512);
+                spare->processBlock (b, midi);
+                return b.getSample (0, 511) == 0.5f;
+            };
             spare->setNonRealtime (true);
             spare->prepareToPlay (rate, 512);
-            juce::MidiBuffer midi;
+            sandbox::setPostReadGapMsForTesting (spare.get(), 10);
             int off = 0;
             const int rounds = 42;
             for (int i = 0; i < rounds; ++i)
@@ -324,14 +337,43 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
                 spare->releaseResources();
                 spare->prepareToPlay (rate, 512);
                 juce::Thread::sleep (30);
-                juce::AudioBuffer<float> b (2, 512);
-                for (int c = 0; c < 2; ++c)
-                    juce::FloatVectorOperations::fill (b.getWritePointer (c), 1.0f, 512);
-                spare->processBlock (b, midi);
-                if (b.getSample (0, 511) != 0.5f)  // the fixture's default gain; dry would be 1
+                if (! blockIsWet())
                     ++off;
             }
+            sandbox::setPostReadGapMsForTesting (spare.get(), 0);
             check (off == 0, "release then prepare, back to back, always leaves the plug-in on (off in " + String (off) + " of " + String (rounds) + ")");
+
+            // The same slow plug-in while Mosh is playing: the block passes dry, but that is not
+            // a hang either. Restarting it would only start the same wait again, until the
+            // restart budget is gone and the plug-in is off for good.
+            const String slowChunk ("mosh-sandbox-fixture-v1 gain=0.500000 trim=1.000000 prepareMs=1500");
+            spare->setStateInformation (slowChunk.toRawUTF8(), (int) slowChunk.getNumBytesAsUTF8());
+            const int sparePid = sandbox::helperPidFor (spare.get());
+            spare->setNonRealtime (false);
+            spare->prepareToPlay (44100.0, 512);
+            check (! blockIsWet(), "while playing, a plug-in that is still getting ready is passed dry, not waited for");
+            spare->setNonRealtime (true);
+            check (blockIsWet(), "an export that starts then waits for it, though a live block already found it late");
+
+            spare->setNonRealtime (false);
+            spare->prepareToPlay (rate, 512);
+            blockIsWet();
+            juce::Thread::sleep (1300);
+            check (sandbox::helperPidFor (spare.get()) == sparePid, "getting ready for longer than the hang limit does not restart it");
+            spare->setNonRealtime (true);
+            check (blockIsWet(), "and it plays once it is ready");
+
+            // But a helper that dies while getting ready is noticed at once.
+            spare->prepareToPlay (44100.0, 512);
+            if (signalHelper (sandbox::helperPidFor (spare.get()), SIGKILL))
+            {
+                const auto t = juce::Time::getMillisecondCounterHiRes();
+                blockIsWet();
+                const auto ms = juce::Time::getMillisecondCounterHiRes() - t;
+                check (ms < 4000.0, "an export stops waiting for a helper that died while getting ready (" + String (juce::roundToInt (ms)) + " ms)");
+            }
+            else
+                check (false, "could not signal the second instance's helper");
         }
     }
 
@@ -378,7 +420,12 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
     {
         // A shorter hang limit for this section only: the others must not fail because a busy
         // machine paused a healthy helper for less than Mosh itself would allow.
-        sandbox::setStallLimitMsForTesting (400);
+        struct ShortLimit
+        {
+            ShortLimit()  { sandbox::setStallLimitMsForTesting (400); }
+            ~ShortLimit() { sandbox::setStallLimitMsForTesting (0); }
+        };
+        auto shortLimit = std::make_unique<ShortLimit>();
         const int pid2 = pidOf (index);
         if (! signalHelper (pid2, SIGSTOP)) { check (false, "could not stop the helper (pid " + String (pid2) + "): hang sections skipped"); return; }
         auto t0 = juce::Time::getMillisecondCounterHiRes();
@@ -395,13 +442,13 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
                "the export across the hang fails and names the plug-in (" + error + ")");
         const bool replaced = waitFor ([&] { return sandboxVar (index).getProperty ("state", var()).toString() == "running"
                                                     && (int) sandboxVar (index).getProperty ("restarts", 0) == 2; }, 10000);
+        shortLimit.reset();
         check (replaced && pidOf (index) != pid2, "the supervisor replaced the hung helper (restarts 2; now "
                                                    + juce::JSON::toString (sandboxVar (index), true) + ")");
         // SIGKILL is immediate, but until it is reaped the pid still answers signal 0.
         check (waitFor ([&] { return ! alive (pid2); }, 2000), "the hung process was killed (and reaped)");
         const auto afterHang = render (error);
         check (error.isEmpty() && maxDiff (halved, afterHang) == 0.0f, "the next export is whole again" + (error.isEmpty() ? String() : " -- " + error));
-        sandbox::setStallLimitMsForTesting (0);
     }
 
     // ── REOPEN ───────────────────────────────────────────────────────────────────

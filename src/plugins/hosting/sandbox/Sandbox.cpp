@@ -1337,6 +1337,13 @@ int helperPidFor (juce::AudioPluginInstance* inst)
     return l != nullptr ? (int) l->pid : -1;
 }
 
+void setPostReadGapMsForTesting (juce::AudioPluginInstance* inst, int ms)
+{
+    if (auto* p = asProxy (inst))
+        if (auto l = p->getCore().link())
+            l->sh->testReadGapMs.store ((uint32_t) juce::jlimit (0, 100, ms));
+}
+
 #else   // ── not macOS: no sandbox; the factory only adds the fixture ─────────
 struct RenderCheck::Impl {};
 RenderCheck::RenderCheck() {}
@@ -1358,5 +1365,6 @@ bool isSandboxed (juce::AudioPluginInstance*) { return false; }
 juce::String restart (juce::AudioPluginInstance*) { return "plug-in sandboxing needs macOS 14.4 or later"; }
 void setStateListener (std::function<void (juce::AudioPluginInstance&)>) {}
 int helperPidFor (juce::AudioPluginInstance*) { return -1; }
+void setPostReadGapMsForTesting (juce::AudioPluginInstance*, int) {}
 #endif
 } // namespace mosh::sandbox

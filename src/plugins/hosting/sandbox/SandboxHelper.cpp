@@ -344,6 +344,8 @@ private:
             // below too. Read the other way round, a release and a prepare arriving between
             // the two reads ran prepare first, and the release then left the plug-in off.
             const auto prepareWanted = sh->prepareSeq.load (std::memory_order_acquire);
+            if (const auto gap = sh->testReadGapMs.load (std::memory_order_relaxed); gap > 0)
+                juce::Thread::sleep ((int) gap);
             if (const auto s = sh->releaseSeq.load(); s != releaseSeen)
             {
                 releaseSeen = s;
