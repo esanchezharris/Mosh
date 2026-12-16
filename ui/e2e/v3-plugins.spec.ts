@@ -407,7 +407,7 @@ test("right-click a plugin's header: Move up, Move down and Remove, each undone 
 // Mosh AutoTune reads like a tuner: the key and the scale are menus of named choices, every
 // control is on screen, and each slider reads back in its own units. The row shows what the
 // engine describes (choices + display); this drives it against the mock's copy of that.
-test("AutoTune: Key and Scale are menus, all nine controls show with units, and a picked key sticks", async ({ page }) => {
+test("AutoTune: Key and Scale are menus, all ten controls show with units, and a picked key sticks", async ({ page }) => {
   await bootV3(page);
   await page.getByTestId("v3-add-audio").click();
   const newTrack = page.getByTestId("v3-track").last();
@@ -599,7 +599,7 @@ test("a plugin row minimizes to a one-line summary and expands again; minimizing
 
   await chevron.click();
   await expect(chevron).toHaveAttribute("aria-expanded", "true");
-  await expect(row.getByTestId("v3-plugin-param")).toHaveCount(9);
+  await expect(row.getByTestId("v3-plugin-param")).toHaveCount(10);
   await expect(row.getByTestId("v3-plugin-summary")).toHaveCount(0);
   expect(await sent()).toEqual([]);
 });
