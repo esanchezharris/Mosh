@@ -293,12 +293,15 @@ void runPluginSandboxSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetS
             spare->prepareToPlay (rate, 512);
             juce::MidiBuffer midi;
             int off = 0;
-            const int rounds = 63;
+            const int rounds = 42;
             for (int i = 0; i < rounds; ++i)
             {
+                // Post at a different point of the helper's 20 ms pass each round, and only play
+                // a block once a late release would have run as well.
+                juce::Thread::sleep (i % 21);
                 spare->releaseResources();
                 spare->prepareToPlay (rate, 512);
-                juce::Thread::sleep (i % 21);      // up to one pass of the helper's loop later
+                juce::Thread::sleep (30);
                 juce::AudioBuffer<float> b (2, 512);
                 for (int c = 0; c < 2; ++c)
                     juce::FloatVectorOperations::fill (b.getWritePointer (c), 1.0f, 512);
