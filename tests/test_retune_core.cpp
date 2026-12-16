@@ -852,21 +852,42 @@ TEST_CASE ("Retune core keeps the note it names while detuned", "[retune][core][
     }
 }
 
-TEST_CASE ("Retune core at the ends of Range and Detune stays inside the shifter", "[retune][core][detune]")
+TEST_CASE ("Retune core applies the whole detune at its ends, on top of the correction", "[retune][core][detune]")
 {
     // Range can ask for 300 cents and Detune for 100 more: exactly the shifter's 4 semitones.
     CHECK (300.0 + RetuneCore::kMaxDetuneCents <= 400.0);
 
-    // A slide through an octave and a half, snapped to a scale, with the detune flipping
-    // ends while the voice runs.
+    const auto appliedCents = [] (const RetuneCore& core) { return 1200.0 * std::log2 (core.shifterForDiagnostics().currentRatio()); };
     for (const double rate : { 44100.0, 48000.0, 96000.0 })
     {
+        INFO ("rate " << rate);
+        auto settings = hardChromatic();
+        settings.maxCorrectionCents = 300.0f;
+
+        // A held note 35 cents off: what the shifter runs at is the correction plus ALL of
+        // the detune. A detune cut short (by the shifter's own clamp, say) would not add up.
+        const auto vowel = fx::renderVocal (1.0, [] (double) { return fx::centsToHz (220.0, 35.0); }, -1000.0, rate);
+        for (const float detune : { RetuneCore::kMaxDetuneCents, -RetuneCore::kMaxDetuneCents })
+        {
+            RetuneCore core;
+            REQUIRE (core.prepare (rate));
+            settings.detuneCents = detune;
+            auto buffer = vowel.samples;
+            const auto readout = core.process (buffer.data(), (int) buffer.size() / 2, settings);
+            REQUIRE (readout.voiced);
+            CHECK (readout.correctionCents == Catch::Approx (-35.0).margin (5.0));
+            CHECK (appliedCents (core) == Catch::Approx (readout.correctionCents + (double) detune).margin (1.0));
+            CHECK (core.shifterForDiagnostics().guardTrips() == 0);
+        }
+
+        // A slide through an octave and a half, snapped to a scale, with the detune flipping
+        // ends while the voice runs. (Through the core a correction stays under about 130
+        // cents, because the nearest note of a scale is never further: the 400-cent end is
+        // the next test.)
         const auto slide = fx::renderVocal (2.0, [] (double t) { return fx::centsToHz (130.81, 900.0 * t); }, -1000.0, rate);
         RetuneCore core;
         REQUIRE (core.prepare (rate));
-        auto settings = hardChromatic();
         settings.scale = 1;
-        settings.maxCorrectionCents = 300.0f;
         auto buffer = slide.samples;
         int block = 0;
         for (std::size_t at = 0; at + 256 <= buffer.size(); at += 256)
@@ -874,7 +895,6 @@ TEST_CASE ("Retune core at the ends of Range and Detune stays inside the shifter
             settings.detuneCents = (block++ / 20) % 2 == 0 ? 100.0f : -100.0f;
             core.process (buffer.data() + at, 256, settings);
         }
-        INFO ("rate " << rate);
         CHECK (core.shifterForDiagnostics().guardTrips() == 0);
         for (const float s : buffer)
             REQUIRE (std::isfinite (s));
@@ -889,6 +909,47 @@ TEST_CASE ("Retune core at the ends of Range and Detune stays inside the shifter
         const auto limit = render (slide.samples, rate, settings, 4096);
         CHECK (std::memcmp (wild.data(), limit.data(), limit.size() * sizeof (float)) == 0);
     }
+}
+
+TEST_CASE ("A full Range and a full Detune together are exactly what the shifter can do", "[retune][core][shifter][detune]")
+{
+    // A voice 300 cents from the note it is held to. The core's own hysteresis lets go long
+    // before that, so the decision is driven directly, with one that does not.
+    for (const double rate : { 44100.0, 48000.0, 96000.0 })
+        for (const double side : { 1.0, -1.0 })
+        {
+            INFO ("rate " << rate << ", side " << side);
+            const double hop = 0.005;
+            TuneCorrection correction;
+            correction.prepare (hop);
+            TuneCorrection::Params params;
+            params.retuneMs = 0.0;
+            params.hysteresisCents = 1000.0;
+            params.maxCorrectionCents = 300.0;
+            params.detuneCents = side * (double) RetuneCore::kMaxDetuneCents;
+            (void) correction.update (220.0, true, params);
+            const double hz = fx::centsToHz (220.0, -side * 300.0);
+            const auto out = correction.update (hz, true, params);
+            REQUIRE (out.targetNote == 57);
+            REQUIRE (out.correctionCents == Catch::Approx (side * 300.0).margin (3.0));
+
+            SpliceShifter shifter;
+            shifter.prepare (rate);
+            auto voice = fx::renderVocal (1.0, [hz] (double) { return hz; }, -1000.0, rate).samples;
+            const int block = (int) (hop * rate);
+            auto ratio = out.ratio;
+            for (std::size_t at = 0; at + (std::size_t) block <= voice.size(); at += (std::size_t) block)
+            {
+                ratio = correction.update (hz, true, params).ratio;
+                shifter.setTarget (rate / hz, ratio);
+                shifter.process (voice.data() + at, voice.data() + at, block);
+            }
+            CHECK (1200.0 * std::log2 (ratio) == Catch::Approx (side * 400.0).margin (1.0e-6));
+            CHECK (shifter.currentRatio() == Catch::Approx (ratio).epsilon (1.0e-9));   // not cut short
+            CHECK (shifter.guardTrips() == 0);
+            for (const float s : voice)
+                REQUIRE (std::isfinite (s));
+        }
 }
 
 TEST_CASE ("Retune core detune: any chunking, no allocation, and a held note moves at once", "[retune][core][detune][rtguard]")

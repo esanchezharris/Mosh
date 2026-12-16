@@ -542,6 +542,44 @@ void runTunedLeadPresetSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPrese
             check (steps() == before + 1, "K8: one undo step");
         }
 
+        // K8b: a ramped Detune moves by itself while the song plays, between the preflight's
+        // read and the readback. That is not the preset changing it. A headless run has no
+        // device to play with, so hook 4 makes the transport's own call. An unautomated
+        // Detune that moved (hook 5) is still refused and rolled back.
+        const auto k8b = newTrack ("Key K8b");
+        auto* k8bTuner = loadTuner (k8b);
+        check (k8bTuner != nullptr && rename (k8b, "Key K8b named"), "K8b: an AutoTune of the user's");
+        {
+            auto before = steps();
+            ops.setTrackPresetHooksForSelfTest (5, false);
+            const auto moved = apply (k8b, tunedFile);
+            ops.setTrackPresetHooksForSelfTest (0, false);
+            check (! ok (moved) && errorOf (moved).contains ("detune changed") && steps() == before
+                       && chainOf (k8b) == String (kTunerType) && near (value (k8bTuner, "detune"), 0.0f),
+                   "K8b: a Detune that really changed fails the apply and is rolled back (" + errorOf (moved) + ", detune "
+                       + String (value (k8bTuner, "detune")) + ")");
+
+            auto point = [&] (double time, double norm)
+            {
+                return ok (command (ops, "add_automation_point", object ({ { "trackId", k8b }, { "pluginIndex", indexOf (k8b, k8bTuner) },
+                                                                           { "paramIndex", 9 }, { "time", time }, { "value", norm } })));
+            };
+            check (point (0.0, 0.4) && point (1.0, 0.6), "K8b: its Detune ramps from -20 to +20 cents over a second");
+            if (auto detune = k8bTuner != nullptr ? k8bTuner->getAutomatableParameterByID ("detune") : nullptr)
+                detune->updateToFollowCurve (te::TimePosition());
+            check (near (value (k8bTuner, "detune"), -20.0f), "K8b: it stands at -20 cents when the apply starts");
+            before = steps();
+            ops.setTrackPresetHooksForSelfTest (4, false);
+            const auto applied = apply (k8b, tunedFile);
+            ops.setTrackPresetHooksForSelfTest (0, false);
+            check (ok (applied), "K8b: a Detune moving along its automation does not fail the apply"
+                                     + (ok (applied) ? String() : " -- " + errorOf (applied)));
+            auto detune = k8bTuner != nullptr ? k8bTuner->getAutomatableParameterByID ("detune") : nullptr;
+            check (near (value (k8bTuner, "detune"), 20.0f) && detune != nullptr && detune->hasAutomationPoints()
+                       && chainOf (k8b) == tunedChain && steps() == before + 1,
+                   "K8b: it had moved to +20 in between, its automation is kept, and the preset is on as one step");
+        }
+
         // K9: fault point 3 (after the kept tuner is written) restores it exactly, outside
         // a batch and inside one.
         const auto k9 = newTrack ("Key K9");

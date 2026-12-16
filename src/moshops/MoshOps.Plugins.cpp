@@ -2774,7 +2774,8 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
     // that differ (as set_plugin_param's parameter index + the native value), whether its
     // bypass flips, whether its tags differ, the automated parameters that are skipped (a
     // parameter with automation has no single value to set; it is left alone and named in
-    // the result), and the Key/Scale/Detune it holds now (the readback must still hold them).
+    // the result), and the Key/Scale/Detune it holds now (the readback must still hold those
+    // that are not automated).
     struct KeptWrite { int paramIndex; float native; };
     std::vector<KeptWrite> keptWrites;
     juce::StringArray keptSkipped;
@@ -3150,8 +3151,20 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
     }
     synchronisePlaybackGraph();   // look-ahead is latency: the graph must hear the new value
 
+    // Selftest only: the two ways a kept tuner's Detune can differ from the preflight's read.
+    if (kept != nullptr && (trackPresetFaultPoint_ == 4 || trackPresetFaultPoint_ == 5))
+        if (auto param = kept->getAutomatableParameterByID ("detune"))
+        {
+            if (trackPresetFaultPoint_ == 4)
+                param->updateToFollowCurve (te::TimePosition::fromSeconds (1.0));   // the rolling transport's own call
+            else
+                param->setParameter (param->getCurrentValue() + 7.0f, juce::sendNotificationSync);
+        }
+
     // Readback from the live plugins. Reported as actual values; if they are not the
-    // preset's, that is a failure. The kept tuner must still hold its own Key, Scale and Detune.
+    // preset's, that is a failure. The kept tuner must still hold its own Key, Scale and
+    // Detune, except one that has automation: while the song plays its value is the curve's
+    // at that moment, so two reads of an untouched parameter differ. Nothing here wrote it.
     for (int i = 0; i < numStages; ++i)
     {
         if (kept != nullptr && i == tunerStage)
@@ -3161,6 +3174,8 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
             for (size_t k = 0; k < std::size (kTuningIds); ++k)
             {
                 auto param = kept->getAutomatableParameterByID (kTuningIds[k]);
+                if (param != nullptr && param->hasAutomationPoints())
+                    continue;
                 if (param == nullptr || ! nativeMatches (param->getCurrentValue(), keptTuning[k]))
                     return fail ("the AutoTune's " + juce::String (kTuningIds[k]) + " changed while the preset was applied");
             }
