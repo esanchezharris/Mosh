@@ -444,10 +444,10 @@ const tp = (page: Pg) => page.evaluate(() => (window as unknown as StartWindow).
 const run = (page: Pg, command: string, args: Record<string, unknown> = {}) =>
   page.evaluate(([c, a]) => (window as unknown as StartWindow).__moshStore.getState().exec(c as string, a as Record<string, unknown>), [command, args] as const);
 const transportCalls = async (page: Pg) => (await commandTrace(page)).filter((c) => c.command === "set_transport");
-/** The client x of lane second `sec` at 80 px/s (lane content starts inside its 1 px border). */
-async function laneX(page: Pg, sec: number): Promise<number> {
+/** The client x of lane second `sec` at `px` per second (lane content starts inside its 1 px border). */
+async function laneX(page: Pg, sec: number, px = 80): Promise<number> {
   const lane = page.locator('[data-testid="v3-track"]').first().locator(".lane");
-  return (await lane.boundingBox())!.x + 1 + sec * 80;
+  return (await lane.boundingBox())!.x + 1 + sec * px;
 }
 /** Drag `handle` to client x `toX`, grabbing it `atY` px below its top (default: its middle). */
 async function drag(page: Pg, handle: ReturnType<Pg["getByTestId"]>, toX: number, steps = 12, atY?: number): Promise<void> {
@@ -575,8 +575,12 @@ test("while playing: dragging the marker moves only the return point; dragging t
   expect((await tp(page)).playing).toBe(true);
   await expect.poll(async () => (await tp(page)).startMarker).toBe(5);
   // The playhead: seeks keep the marker; a 40-step drag sends a handful, never one per move.
+  // The handle is 12 px wide and moving: at 80 px/s it has left the pointer 75 ms after it was
+  // measured, and a slow CI runner then pressed the bare ruler. Zoomed out it stays put for 0.6 s.
+  await page.evaluate(() => (window as unknown as { __moshStore: { getState: () => { setPxPerSec: (v: number) => void } } }).__moshStore.getState().setPxPerSec(10));
+  await expect(page.getByTestId("v3-arrangement")).toHaveAttribute("data-px-per-sec", "10");
   before = (await transportCalls(page)).length;
-  await drag(page, page.getByTestId("v3-ruler-marker"), await laneX(page, 10), 40);
+  await drag(page, page.getByTestId("v3-ruler-marker"), await laneX(page, 10, 10), 40);
   calls = (await transportCalls(page)).slice(before);
   expect(calls.length).toBeGreaterThanOrEqual(1);
   expect(calls.length).toBeLessThan(20);
