@@ -503,6 +503,54 @@ describe("runAction — arrangement shortcuts", () => {
   });
 });
 
+// Several selected clips (2026-12-16, the selection box): one undo step, and a duplicated
+// group lands after itself.
+describe("runAction — several clips are one edit", () => {
+  const snapshot = { session: {}, tracks: [
+    { id: "t1", isGroup: false, clips: [{ id: "a", start: 2, length: 2 }, { id: "b", start: 4, length: 2 }] },
+    { id: "t2", isGroup: false, clips: [{ id: "c", start: 3, length: 5 }] },
+  ] } as unknown as import("./types").Snapshot;
+  function grouped(ids: string[]) {
+    const calls: string[] = [];
+    let copy = 0;
+    const exec = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      calls.push(`${command} ${JSON.stringify(args ?? {})}`);
+      return { ok: true, command, ...(command === "duplicate_clip" ? { data: { newClipId: `copy${++copy}` } } : {}) };
+    });
+    const runAtomic = vi.fn(async (label: string, body: (e: typeof exec) => Promise<void>) => {
+      calls.push(`begin ${label}`); await body(exec); calls.push("end");
+    });
+    const select = vi.fn();
+    const { ctx } = makeCtx({}, { exec, runAtomic, select, snapshot, selection: new Set(ids) });
+    return { ctx, calls, select };
+  }
+
+  it("delete: one step for several, a bare command for one", async () => {
+    const many = grouped(["a", "c"]);
+    await runAction("delete", many.ctx);
+    expect(many.calls).toEqual(["begin delete clips", 'remove_clip {"clipId":"a"}', 'remove_clip {"clipId":"c"}', "end"]);
+    const one = grouped(["a"]);
+    await runAction("delete", one.ctx);
+    expect(one.calls).toEqual(['remove_clip {"clipId":"a"}']);
+  });
+
+  it("duplicate: the copies keep their spacing after the whole group (2 s to 8 s), and are selected", async () => {
+    const { ctx, calls, select } = grouped(["a", "b", "c"]);
+    await runAction("duplicate", ctx);
+    expect(calls.filter((c) => c.startsWith("move_clip"))).toEqual([
+      'move_clip {"clipId":"copy1","start":8}', 'move_clip {"clipId":"copy2","start":10}', 'move_clip {"clipId":"copy3","start":9}']);
+    expect([calls[0], calls.at(-1)]).toEqual(["begin duplicate clips", "end"]);
+    expect(select).toHaveBeenCalledWith(["copy1", "copy2", "copy3"]);
+  });
+
+  it("duplicate of one clip is the plain command, where the engine puts it", async () => {
+    const { ctx, calls, select } = grouped(["a"]);
+    await runAction("duplicate", ctx);
+    expect(calls).toEqual(['duplicate_clip {"clipId":"a"}']);
+    expect(select).not.toHaveBeenCalled();
+  });
+});
+
 // FU-CLIP-NUDGE — fine clip nudge: fixed-increment move_clip, independent of
 // drag/snap. The increment is one step of the current snap division (default
 // "1/4"), evaluated at each clip's own position over the session's tempo map —

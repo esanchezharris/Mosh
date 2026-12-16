@@ -515,6 +515,70 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
         check (switched.isEmpty(), "the switch to Tuned Lead ran again" + (switched.isEmpty() ? String() : " -- " + switched));
         check (pluginsOfType (ops, vocal, "moshAutoTune") == 1 && pluginsOfType (ops, takes, "moshAutoTune") == 1,
                "before saving, each lane has one AutoTune");
+
+        // Detune is one setting for the pair (2026-12-16): the mic is heard through Takes,
+        // a kept pass plays back through the Lead. Both ways round, a whole drag is one undo
+        // step, and nothing else on the tuner is carried over.
+        {
+            auto& um = eng.edit().getUndoManager();
+            auto steps = [&um] { return um.getUndoDescriptions().size(); };
+            auto trackOf = [&eng] (const String& id) { return te::findAudioTrackForID (eng.edit(), te::EditItemID::fromString (id)); };
+            auto cents = [&eng] (const String& lane, int param = 9)
+            {
+                const auto found = liveAutoTunes (eng.edit(), lane);
+                return found.size() == 1 ? found[0]->getAutomatableParameter (param)->getCurrentValue() : -999.0f;
+            };
+            auto near = [] (float a, float b) { return std::abs (a - b) < 1.0e-3f; };
+            auto set = [&] (const String& lane, int param, double norm, const String& gesture = {})
+            {
+                const auto found = liveAutoTunes (eng.edit(), lane);
+                auto* track = trackOf (lane);
+                auto args = object ({ { "trackId", lane }, { "paramIndex", param }, { "value", norm },
+                                      { "index", found.size() == 1 && track != nullptr ? track->pluginList.indexOf (found[0]) : -1 } });
+                if (gesture.isNotEmpty())
+                    args.getDynamicObject()->setProperty ("gesture", gesture);
+                return command (ops, "set_plugin_param", args);
+            };
+            auto linkedTo = [] (const var& result) { return dataOf (result).getProperty ("linkedTrackId", var()).toString(); };
+
+            check (near (cents (vocal), 0.0f) && near (cents (takes), 0.0f), "DETUNE LINK: both lanes start at 0 cents");
+            auto before = steps();
+            auto result = set (takes, 9, 0.4, "detune-drag");
+            check (ok (result) && linkedTo (result) == vocal && near (cents (takes), -20.0f) && near (cents (vocal), -20.0f),
+                   "DETUNE LINK: -20 cents set on Takes is on the Lead too" + why (result));
+            result = set (takes, 9, 0.35, "detune-drag");
+            check (ok (result) && near (cents (takes), -30.0f) && near (cents (vocal), -30.0f) && steps() == before + 1,
+                   "DETUNE LINK: the rest of that drag moves both, still one undo step");
+            check (ok (command (ops, "undo")) && near (cents (takes), 0.0f) && near (cents (vocal), 0.0f),
+                   "DETUNE LINK: one undo takes both lanes back to 0");
+            check (ok (command (ops, "redo")) && near (cents (takes), -30.0f) && near (cents (vocal), -30.0f),
+                   "DETUNE LINK: redo puts both back at -30");
+            result = set (vocal, 9, 0.6);
+            check (ok (result) && linkedTo (result) == takes && near (cents (takes), 20.0f) && near (cents (vocal), 20.0f),
+                   "DETUNE LINK: +20 cents set on the Lead is on Takes too");
+
+            // Only Detune: Retune speed stays the track's own, and so does Key here.
+            const auto retuneBefore = cents (takes, 2);
+            result = set (vocal, 2, 0.9);
+            check (ok (result) && linkedTo (result).isEmpty() && near (cents (takes, 2), retuneBefore) && ! near (cents (vocal, 2), retuneBefore),
+                   "DETUNE LINK: Retune speed is not linked");
+            check (ok (command (ops, "undo")), "DETUNE LINK: undo the Retune speed");
+
+            // A frozen lane's sound is a rendered file: it is left alone, the edit still lands.
+            if (auto* lead = trackOf (vocal))
+            {
+                lead->state.setProperty (ids::moshFrozen, true, nullptr);
+                result = set (takes, 9, 0.45);
+                check (ok (result) && linkedTo (result).isEmpty() && near (cents (takes), -10.0f) && near (cents (vocal), 20.0f),
+                       "DETUNE LINK: a frozen Lead is not written");
+                lead->state.removeProperty (ids::moshFrozen, nullptr);
+            }
+            // Lanes left apart (an older song) meet again at the next change.
+            before = steps();
+            result = set (takes, 9, 0.5);
+            check (ok (result) && near (cents (takes), 0.0f) && near (cents (vocal), 0.0f) && steps() == before + 1,
+                   "DETUNE LINK: lanes that were apart are together after the next change");
+        }
         const auto saved = command (ops, "save");
         check (ok (saved), "save ok" + why (saved));
         const auto savedFile = eng.editFile();

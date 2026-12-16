@@ -47,13 +47,12 @@ test("the Master row selects the master: the inspector shows only the master, an
   await firstTrack.getByRole("button", { name: /^Select track/ }).click();
   await expect(firstTrack).toHaveClass(/\bsel\b/);                        // anti-vacuity baseline
   await expect(inspector(page)).toHaveAttribute("data-track-id", (await firstTrack.getAttribute("data-track-id"))!);
-  await expect(inspector(page).getByTestId("v3-sends")).toBeVisible();
+  await expect(inspector(page).getByLabel("Output")).toBeVisible();
 
   await selectMaster(page);
   await expect(masterRow(page)).toHaveClass(/\bsel\b/);
   await expect(page.locator(".trk.sel")).toHaveCount(0);                  // no track shows selected
   await expect(inspector(page)).not.toHaveAttribute("data-track-id", /.+/);
-  await expect(inspector(page).getByTestId("v3-sends")).toHaveCount(0);
   await expect(inspector(page).getByLabel("Output")).toHaveCount(0);
   await expect(inspector(page).getByTestId("v3-track-preset")).toHaveCount(0);
   await expect(inspector(page).getByTestId("v3-plugin")).toHaveCount(0);  // an empty master chain

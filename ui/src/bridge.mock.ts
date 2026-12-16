@@ -1634,6 +1634,7 @@ export function __mockSetTrackChainDefaultForTests(role: MockDefaultRole, stem: 
 }
 const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows" in p;
 /** Mosh AutoTune's parameter ids by index (MoshAutoTunePlugin.cpp / TrackPreset.h). */
+const MOCK_AUTOTUNE_DETUNE = 9;
 const MOCK_AUTOTUNE_PARAM_IDS = ["root", "scale", "retune", "amount", "range", "mix", "output", "glide", "lookahead", "detune"];
 /** The effect types a saved (schema-3) preset holds (the engine's kProcessors; "highpass" is the
  *  low-pass in its other mode): every native effect. */
@@ -2324,6 +2325,12 @@ const loopSecondsToQn = (sec: number): number => (sec * (snapshot.session.tempo 
 const loopQnToBar = (qn: number): number => 1 + qn / loopQnPerBar();
 const loopLeadTrack = (): Track | null => (mockLoop.leadTrackId ? findTrack(mockLoop.leadTrackId) : null);
 const loopTakesTrack = (): Track | null => (mockLoop.takesTrackId ? findTrack(mockLoop.takesTrackId) : null);
+/** The other lane of the vocal loop's pair, or null (MoshOps::loopPairPartner). */
+const loopPairPartner = (track: Track): Track | null => {
+  const lead = loopLeadTrack(), takes = loopTakesTrack();
+  if (!lead || !takes || lead.id === takes.id) return null;
+  return track.id === lead.id ? takes : track.id === takes.id ? lead : null;
+};
 const loopEngaged = (): boolean => loopLeadTrack() !== null && loopTakesTrack() !== null;
 
 /** Every stamped pass on the Lead and Takes tracks, in CAPTURE order — which is what
@@ -2405,7 +2412,7 @@ function mockLoopState(): LoopState {
 const MOCK_AI_TOOLS_OFF = new URLSearchParams(window.location.search).get("mockAiTools") === "off";
 const AI_TOOLS_OFF: AiToolsSnapshot =
   { state: "off", pack: { python: "missing", sketch: "missing", transcribe: "missing" }, sa3: false, pythonSource: "" };
-let MOCK_AI_TOOLS: AiToolsSnapshot = MOCK_AI_TOOLS_OFF
+let MOCK_AI_TOOLS: AiToolsSnapshot | undefined = MOCK_AI_TOOLS_OFF
   ? AI_TOOLS_OFF
   : { state: "on", pack: { python: "ok", sketch: "ok", transcribe: "ok" }, sa3: true, pythonSource: "sa3" };
 
@@ -2479,6 +2486,11 @@ function resetMockAiTools(): void {
   };
 }
 /** TEST-ONLY: start from a friend's Mac (no AI tools) regardless of the URL. */
+/** A snapshot without the `aiTools` field, as benches and datasets see it: Moshi then has the
+ *  whole catalog, whatever the app leaves out (src/aiTools.ts). */
+export function __mockWholeCatalogForTests(): void {
+  MOCK_AI_TOOLS = undefined;
+}
 export function __mockAiToolsOffForTests(): void {
   MOCK_AI_TOOLS = AI_TOOLS_OFF;
 }
@@ -5837,6 +5849,17 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         p.points = p.points ?? [];
         p.points.push({ t: Math.max(0, num(snapshot.transport.position)), v: Math.min(1, Math.max(0, num(args.value))) });
         p.automated = p.points.length > 0;
+      }
+      // AutoTune's Detune is one setting for the vocal loop's Lead / Takes pair (MoshOps::
+      // linkedDetuneTuner): the other lane's tuner takes the same value in the same step.
+      // Not on a frozen lane, and not over an automated Detune.
+      const linked = pl.type === "moshAutoTune" && p.index === MOCK_AUTOTUNE_DETUNE ? loopPairPartner(f.track) : null;
+      const linkedParam = linked && !linked.frozen
+        ? linked.plugins?.find((x) => x.type === "moshAutoTune")?.params?.find((x) => x.index === p.index) : undefined;
+      if (linked && linkedParam && !linkedParam.automated) {
+        linkedParam.value = p.value;
+        linkedParam.display = p.display;
+        invalidate(); return ok(command, { linkedTrackId: linked.id });
       }
       invalidate(); return ok(command);
     }

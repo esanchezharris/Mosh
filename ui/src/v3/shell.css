@@ -393,6 +393,12 @@
   pointer-events: none; z-index: 2; border: 1px dashed var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
+/* The drag-to-select box: over the clips, under the headers (z 2), and never the pointer's target. */
+.v3-shell .select-box {
+  position: absolute; z-index: 1; box-sizing: border-box; pointer-events: none;
+  border: 1px solid var(--accent); border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 .v3-shell .trk[data-clip-drop="ok"] .lane { background: color-mix(in srgb, var(--accent) 8%, var(--lane)); }
 .v3-shell .trk[data-clip-drop="refused"] .lane { opacity: .5; }
 .v3-shell .workspace-empty { position: sticky; left: 0; }

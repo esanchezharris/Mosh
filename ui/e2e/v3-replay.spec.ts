@@ -41,12 +41,10 @@ test("canonical arrangement flow -> command trace artifact", async ({ page }) =>
   // A new audio track (the native replay stands wave clips in with tones; MIDI would not survive).
   expect(await run(page, "create_track", { name: "Replay audio", type: "audio" })).toBe(true);
 
-  // Mixer: master fader, plus a bus from the inspector's real + Bus button.
+  // Mixer: master fader, plus a bus. V3 has no control for buses (2026-12-16), but older songs
+  // have them, so create_bus stays in the native replay through the same exec seam.
   expect(await run(page, "set_master_volume", { db: -4 })).toBe(true);
-  const track = page.locator('[data-testid="v3-track"]').first();
-  await track.getByRole("button", { name: /^Select track/ }).click();
-  await page.getByTestId("v3-inspector").getByTestId("v3-add-bus").click();
-  await expect(page.getByTestId("v3-inspector").getByTestId("v3-send")).toHaveCount(1);
+  expect(await run(page, "create_bus", { name: "Replay bus" })).toBe(true);
 
   const trace = await commandTrace(page);
   expect(trace.length).toBeGreaterThanOrEqual(6);

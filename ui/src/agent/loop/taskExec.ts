@@ -17,6 +17,7 @@
 
 import { useStore } from "../../store";
 import { SCALES, TONICS, inScale, keyLabel, resolveKey, scaleMask } from "../../musicalKey";
+import { aiToolsRefusal } from "../../aiTools";
 import { validateCommand } from "../commands";
 import { parseDrumPattern } from "../../ui/drumPatternUtil";
 import {
@@ -296,7 +297,9 @@ export function createTaskExecutor(label: string, meta: TaskMeta = {}, deps: Tas
       calls.forEach((c, index) => {
         if (MEMORY_COMMANDS.has(c.command)) return;   // already handled above
         const args = (c.args ?? {}) as Record<string, unknown>;
-        let err = validateCommand(c.command, args);
+        // A command Moshi may not use here (aiTools.ts) is refused even if the model was never
+        // told about it: native runs the send commands, so nothing else would stop them.
+        let err = validateCommand(c.command, args) ?? aiToolsRefusal(useStore.getState().snapshot, c.command);
         if (!err && constrainedKey && c.command === "set_key")
           constrainedKey = { tonic: String(args.tonic), mode: String(args.mode) };
         if (!err && constrainedKey) err = noteKeyError(c.command, args, constrainedKey, melodyRequest);

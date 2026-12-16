@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { flushSync } from "react-dom";
 import { pickFiles, pickSaveFile } from "../bridge";
 import { runAction } from "../menuActions";
 import { useStore } from "../store";
 import { isDrumClip } from "../ui/clipRenderers";
+import { moveClips } from "../clipGroup";
 import { commitClipDrag, rowAt, type DragPos, type RowRect } from "../ui/clipDrag";
 import { classifyClipRegion } from "../interaction/region";
 import { resolveGesture } from "../interaction/gestures";
@@ -14,6 +15,7 @@ import { pushEscapeHandler } from "../hooks/escapeStack";
 import { beatPx, clipBeats, clipBox, gridBeatCount, gridDensity, gridMarks, laneContentPx, secondsAtLaneX, visibleBeatWindow, type GridMark } from "./timeline";
 import { Playhead, RulerMarker, StartMarker } from "./Playhead";
 import { SectionStrip } from "./SectionStrip";
+import { SelectionBox } from "./SelectionBox";
 import { attachTimelineZoom, zoomScrollLeft } from "./timelineZoom";
 import { isTrackLockedByOther, lockOwnerOfTrack } from "../multiplayer/sync";
 import type { Clip, Snapshot, Track } from "../types";
@@ -78,6 +80,23 @@ interface ClipGhost {
   name: string;
   refused?: string;
 }
+/** Several selected clips being dragged: where each is drawn (clip id → start, seconds). Kept
+ *  until the move is in the snapshot, so a half-moved group is never seen. */
+type GroupStarts = ReadonlyMap<string, number>;
+type GroupSetter = Dispatch<SetStateAction<GroupStarts | null>>;
+
+/** The selected clips that move when one of them is dragged, or null when it is dragged
+ *  alone. Clips on a track another person holds stay where they are. */
+function dragGroup(clipId: string): GroupStarts | null {
+  const st = useStore.getState();
+  if (st.selection.size < 2 || !st.selection.has(clipId)) return null;
+  const starts = new Map<string, number>();
+  for (const t of st.snapshot?.tracks ?? [])
+    if (!isTrackLockedByOther(t, st.locksByLogicalId, st.mp.selfPeer))
+      for (const c of t.clips) if (st.selection.has(c.id)) starts.set(c.id, c.start);
+  return starts.size > 1 ? starts : null;
+}
+
 const sameGhost = (a: ClipGhost | null, b: ClipGhost | null): boolean =>
   a === b || (!!a && !!b && a.clipId === b.clipId && a.trackId === b.trackId && a.start === b.start
     && a.length === b.length && a.refused === b.refused);
@@ -173,9 +192,10 @@ function LaneGrid({ marks }: { marks: GridMark[] }) {
   );
 }
 
-function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: {
+function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost, group, onGroup }: {
   track: Track; snapshot: Snapshot; marks: GridMark[]; lanePx: number; pxPerSec: number;
   ghost: ClipGhost | null; onGhost: (ghost: ClipGhost | null) => void;
+  group: GroupStarts | null; onGroup: GroupSetter;
 }) {
   const exec = useStore((s) => s.exec);
   const selectedTrackId = useStore((s) => s.selectedTrackId);
@@ -265,6 +285,8 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
             trackId={track.id}
             lifted={!!ghost && ghost.clipId === clip.id && !ghost.refused}
             onGhost={onGhost}
+            groupStart={group?.get(clip.id)}
+            onGroup={onGroup}
             onSelect={() => {
               useStore.getState().setSelectedTrack(track.id);
               useStore.getState().select([clip.id]);
@@ -287,7 +309,7 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost }: 
 }
 
 function ClipBody({
-  clip, pxPerSec, tempo, selected, peaks, editable = true, trackId, lifted = false, onGhost, onSelect, onContext,
+  clip, pxPerSec, tempo, selected, peaks, editable = true, trackId, lifted = false, onGhost, groupStart, onGroup, onSelect, onContext,
 }: {
   clip: Clip;
   /** The track this clip is on. */
@@ -295,6 +317,9 @@ function ClipBody({
   /** Dimmed in place while its ghost sits in another row. */
   lifted?: boolean;
   onGhost: (ghost: ClipGhost | null) => void;
+  /** Where this clip is drawn while the group it is in is dragged. */
+  groupStart?: number;
+  onGroup: GroupSetter;
   pxPerSec: number;
   tempo: number | undefined;
   selected: boolean;
@@ -310,9 +335,11 @@ function ClipBody({
   // (ui/clipDrag.ts): the preview stays until the snapshot lands, or reverts on refusal.
   const [preview, setPreview] = useState<DragPos | null>(null);
   useEffect(() => { setPreview(null); }, [clip.start, clip.length, clip.offset]);
-  const drag = useRef<{ kind: DragKind; startX: number; startY: number; engaged: boolean; orig: DragPos; epoch: number; row: ClipRowHit | null } | null>(null);
+  const drag = useRef<{ kind: DragKind; startX: number; startY: number; engaged: boolean; orig: DragPos; epoch: number; row: ClipRowHit | null;
+    /** Set when a selected clip of several is pressed: a drag moves them all, a click picks this one. */
+    group: GroupStarts | null; groupTo: GroupStarts | null } | null>(null);
   const escDispose = useRef<(() => void) | null>(null);
-  const shown = preview ?? { start: clip.start, length: clip.length, offset: clip.offset };
+  const shown = preview ?? { start: groupStart ?? clip.start, length: clip.length, offset: clip.offset };
   const { left, width } = clipBox(shown, pxPerSec);
   // Notes are laid out on the clip's exact beat length (it follows the drag preview too).
   const { lengthBeats } = clipBeats(shown, tempo);
@@ -323,7 +350,7 @@ function ClipBody({
     const rect = e.currentTarget.getBoundingClientRect();
     return Math.max(0, shown.start + (e.clientX - rect.left) / pxPerSec);
   };
-  const cancelDrag = () => { drag.current = null; setPreview(null); onGhost(null); escDispose.current?.(); escDispose.current = null; };
+  const cancelDrag = () => { drag.current = null; setPreview(null); onGhost(null); onGroup(null); escDispose.current?.(); escDispose.current = null; };
 
   const onDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
@@ -338,15 +365,17 @@ function ClipBody({
     const table = liveGestureTable();
     const clickAction = resolveGesture(table, { region, gesture: "click", mods, tool: "move" });
     const dragAction = resolveGesture(table, { region, gesture: "drag", mods, tool: "move" });
-    if (clickAction === EA.SELECT) onSelect();
+    const group = clickAction === EA.SELECT ? dragGroup(clip.id) : null;
+    if (clickAction === EA.SELECT && !group) onSelect();
     else if (clickAction === EA.ADDITIVE_SELECT) useStore.getState().select([clip.id], true);
     let kind: DragKind | null = null;
     if (dragAction === EA.MOVE) kind = "move";
     else if (dragAction === EA.TRIM || dragAction === EA.STRETCH) kind = localX <= edgePx ? "trim-l" : "trim-r";
+    if (!kind && group) onSelect();
     if (!kind) return;            // e.g. a table whose body drag is a time selection — V3 has no range band
     capturePointer(e.currentTarget, e.pointerId);
     drag.current = { kind, startX: e.clientX, startY: e.clientY, engaged: false,
-      orig: { start: clip.start, length: clip.length, offset: clip.offset }, epoch: useStore.getState().projectEpoch, row: null };
+      orig: { start: clip.start, length: clip.length, offset: clip.offset }, epoch: useStore.getState().projectEpoch, row: null, group, groupTo: null };
     escDispose.current?.();
     escDispose.current = pushEscapeHandler(cancelDrag);
   };
@@ -357,6 +386,14 @@ function ClipBody({
     if (!d.engaged) { if (!passedDragThreshold(dx, dy, threshold)) return; d.engaged = true; }
     const delta = dx / pxPerSec, o = d.orig;
     const t = (raw: number) => e.altKey ? raw : snapTime(raw);   // Option bypasses snap for this gesture
+    if (d.kind === "move" && d.group) {
+      // Every selected clip goes the same distance in time and stays on its track. The
+      // earliest one stops at 0 and the rest stop with it. The pressed clip is the one snapped.
+      const delta = Math.abs(dx) <= threshold ? 0 : Math.max(-Math.min(...d.group.values()), t(o.start + dx / pxPerSec) - o.start);
+      d.groupTo = delta === 0 ? null : new Map([...d.group].map(([id, start]) => [id, start + delta]));
+      onGroup(d.groupTo);
+      return;
+    }
     if (d.kind === "move") {
       // Sideways is time, up and down is the track; a drag can do both. A drag that has not
       // gone sideways keeps the clip's own start (no preview), so straight up or down moves
@@ -382,8 +419,17 @@ function ClipBody({
     const d = drag.current; drag.current = null;
     escDispose.current?.(); escDispose.current = null;
     releasePointer(e.currentTarget, e.pointerId);
-    if (!d || !d.engaged) return;
-    if (useStore.getState().projectEpoch !== d.epoch) { setPreview(null); onGhost(null); return; }
+    if (!d) return;
+    if (!d.engaged) { if (d.group) onSelect(); return; }
+    if (useStore.getState().projectEpoch !== d.epoch) { setPreview(null); onGhost(null); onGroup(null); return; }
+    if (d.kind === "move" && d.group) {
+      const to = d.groupTo;
+      if (!to) return;                 // brought back to where it was: nothing to send
+      const store = useStore.getState();
+      // Drawn where they were let go until the snapshot has them there (or has refused them).
+      void moveClips(store, to).then(() => store.refresh()).finally(() => onGroup((now) => (now === to ? null : now)));
+      return;
+    }
     const row = d.kind === "move" ? d.row : null;
     if (row?.kind === "refused") {
       // Let go over a row that will not take this clip: nothing moves, not even in time.
@@ -412,7 +458,7 @@ function ClipBody({
       onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={cancelDrag}
       onDoubleClick={(e) => { e.stopPropagation(); edit(); }}
       onClick={(e) => { e.stopPropagation(); }}
-      onContextMenu={(e) => { e.preventDefault(); onSelect(); onContext(e.clientX, e.clientY, snapTime(timeAt(e))); }}>
+      onContextMenu={(e) => { e.preventDefault(); if (!dragGroup(clip.id)) onSelect(); onContext(e.clientX, e.clientY, snapTime(timeAt(e))); }}>
       <span className="clip-name" title={clip.name}>{clip.name}</span>
       {drums ? <DrumsClip notes={clip.notes} beats={lengthBeats} />
         : midi ? <MelodyClip notes={clip.notes} beats={lengthBeats} />
@@ -461,6 +507,8 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
   // A new snapshot is the answer to the move (or anything else that changed the session):
   // whatever the ghost was promising is now either real or stale.
   useEffect(() => { setClipGhostState(null); }, [snapshot]);
+  // Several selected clips being dragged together (GroupStarts).
+  const [group, setGroup] = useState<GroupStarts | null>(null);
   const locked = (what: string) => `Moshi is working — ${what} when it finishes`;
   const beatWidth = beatPx(snapshot.session.tempo, pxPerSec);
   const tracks = snapshot.tracks.filter((t) => !t.isReturn && t.active !== false);
@@ -594,8 +642,9 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
       }}>
         {tracks.length === 0 && <div className="workspace-empty"><b>Start your session</b><p>Add an audio track to record, a MIDI track to write notes, drop in a drum beat or a chord progression, or import audio from the browser.</p></div>}
         <div className="rows">
-          {tracks.map((t) => <TrackRow key={t.id} track={t} snapshot={snapshot} marks={marks} lanePx={lanePx} pxPerSec={pxPerSec} ghost={clipGhost} onGhost={setClipGhost} />)}
+          {tracks.map((t) => <TrackRow key={t.id} track={t} snapshot={snapshot} marks={marks} lanePx={lanePx} pxPerSec={pxPerSec} ghost={clipGhost} onGhost={setClipGhost} group={group} onGroup={setGroup} />)}
           {tracks.length > 0 && <Playhead />}
+          <SelectionBox scrollerRef={scrollerRef} frame={scheduleFrame} />
         </div>
         <MasterRow />
       </div>

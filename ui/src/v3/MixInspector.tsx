@@ -235,6 +235,9 @@ export function acceptsTrackPreset(track: Track): boolean {
     && !(track.plugins ?? []).some((p) => p.isInstrument);
 }
 
+/** The old send slider's bottom: at or under it the send cannot be heard. */
+const SEND_SILENT_DB = -60;
+
 export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
   const exec = useStore((s) => s.exec);
   const selectedTrackId = useStore((s) => s.selectedTrackId);
@@ -245,7 +248,10 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
   const waveInputs = useStore((s) => s.waveInputs);
   const midiInputs = useStore((s) => s.midiInputs);
   const trackOutputs = useStore((s) => s.trackOutputs);
-  const buses = snapshot.buses ?? [];
+  // Sends are out of the interface (2026-12-16). A song from before may still have one that
+  // can be heard; it is listed so it can be taken off. One turned right down is silent and
+  // needs nothing from anybody.
+  const oldSends = (track?.sends ?? []).filter((s) => !s.mute && s.db > SEND_SILENT_DB);
   const recording = useStore((s) => s.transport.recording);
   // What the engine said about the last In choice made here, kept only while it still
   // describes the track's current choice (trackInputHint checks both ids).
@@ -317,32 +323,24 @@ export function MixInspector({ snapshot }: { snapshot: Snapshot }) {
 
         <ReImagineSection snapshot={snapshot} />
 
-        <details className="grp quiet" open>
-          <summary className="grphd"><span className="sec">Sends</span></summary>
-          <div className="grp-body" data-testid="v3-sends">
-            {buses.length === 0 && <div className="set-hint">No buses yet</div>}
-            {buses.map((b) => {
-              if (b.trackId === track.id) return null;
-              const send = (track.sends ?? []).find((s) => s.bus === b.bus);
-              return (
-                <div key={b.bus} className="send" data-testid="v3-send" data-bus={b.bus} data-send-db={send ? send.db : undefined}>
-                  <span className="nm">{b.name}</span>
-                  {send ? (
-                    <>
-                      <Range min={-60} max={6} step={0.5} value={send.db}
-                        aria-label={`${b.name} send`}
-                        onChange={(e) => void exec("set_send_level", { trackId: track.id, bus: b.bus, db: Number(e.target.value) })} />
-                      <span className="v">{send.db.toFixed(0)}</span>
-                    </>
-                  ) : (
-                    <button type="button" className="btn sm" data-testid="v3-send-add" onClick={() => void exec("add_send", { trackId: track.id, bus: b.bus, db: 0 })}>Add</button>
-                  )}
-                </div>
-              );
-            })}
-            <button type="button" className="btn sm" data-testid="v3-add-bus" onClick={() => void exec("create_bus", {})}>+ Bus</button>
-          </div>
-        </details>
+        {oldSends.length > 0 && (
+          <details className="grp quiet" open>
+            <summary className="grphd"><span className="sec">Old sends</span></summary>
+            <div className="grp-body" data-testid="v3-old-sends">
+              {oldSends.map((send) => {
+                const name = snapshot.buses?.find((b) => b.bus === send.bus)?.name ?? `Bus ${send.bus + 1}`;
+                return (
+                  <div key={send.bus} className="send" data-testid="v3-old-send" data-bus={send.bus} data-send-db={send.db}>
+                    <span className="nm">{name}</span>
+                    <span className="v">{send.db.toFixed(0)} dB</span>
+                    <button type="button" className="btn sm" data-testid="v3-old-send-remove" aria-label={`Remove the send to ${name}`}
+                      onClick={() => void exec("remove_send", { trackId: track.id, bus: send.bus })}>Remove</button>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        )}
 
         <details className="grp quiet" open>
           <summary className="grphd"><span className="sec">Plugins</span></summary>

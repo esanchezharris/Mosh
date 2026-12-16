@@ -168,13 +168,18 @@ export type RetrieveOptions = {
   readonly limit?: number;
   /** The pool to score against (default: the committed store). */
   readonly cards?: readonly KnowledgeCard[];
+  /** Commands the brain cannot use here (aiTools.ts): their cards are left out. */
+  readonly unavailable?: ReadonlySet<string>;
 };
 
 /** The few cards most relevant to `query`, by weighted tag/keyword overlap.
  *  Deterministic: rank by score, ties break by id. Zero-overlap cards are dropped
  *  (an irrelevant card in the prompt is worse than none — the style_corpus principle). */
 export function retrieveCards(query: string, opts: RetrieveOptions = {}): KnowledgeCard[] {
-  const cards = opts.cards ?? PRODUCER_KNOWLEDGE;
+  const pool = opts.cards ?? PRODUCER_KNOWLEDGE;
+  // A card teaches the first command it maps to; with that one unavailable, so is the advice.
+  const missing = opts.unavailable;
+  const cards = missing?.size ? pool.filter((c) => !missing.has(c.maps_to.split(/[^a-z_]/)[0]!)) : pool;
   const limit = opts.limit ?? 3;
   const scored = scorePool(query, cards, cardWeights, (c) => c.id);
   return scored.slice(0, limit).map((s) => s.item);

@@ -11,6 +11,7 @@
 // (the vacuous-pass class this repo has been bitten by before).
 
 import { useStore } from "../store";
+import { __mockWholeCatalogForTests } from "../bridge.mock";
 import { runAgentBatch } from "../agent/executor";
 import type { AgentEnv, StepCommandResult } from "../agent/loopSeam";
 import type { Cmd } from "./cases";
@@ -21,6 +22,9 @@ export async function runMockSetup(setup: readonly Cmd[]): Promise<Record<string
   const substitute = (v: unknown): unknown =>
     typeof v === "string" ? v.replace(/\$\{([A-Za-z0-9_]+)\}/g, (_, k: string) => vars[k] ?? `\${${k}}`) : v;
 
+  // The tasks grade the engine's whole command surface, including what the app keeps from
+  // Moshi (sends, 2026-12-16).
+  __mockWholeCatalogForTests();
   const boot = await exec("new_project", {});
   if (!boot.ok) throw new Error(`mock setup: new_project failed: ${boot.error}`);
 

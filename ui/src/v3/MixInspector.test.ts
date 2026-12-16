@@ -74,7 +74,7 @@ describe("v3 Mix inspector", () => {
     expect(inspectorHasForbiddenTabs(host)).toBe(false);
     expect(host.textContent).toMatch(/Levels/);
     expect(host.textContent).toMatch(/Re-Imagine/);
-    expect(host.textContent).toMatch(/Sends/);
+    expect(host.textContent).not.toMatch(/Send|Bus/);   // out of the interface since 2026-12-16
     expect(host.textContent).toMatch(/Plugins/);
   });
 
@@ -430,7 +430,7 @@ describe("v3 Mix inspector", () => {
       // Out, In, Sends, Re-Imagine and the track preset are a track's.
       expect(host.querySelector('[aria-label="Output"]')).toBeNull();
       expect(host.querySelector('[aria-label="Input"]')).toBeNull();
-      expect(host.querySelector('[data-testid="v3-sends"]')).toBeNull();
+      expect(host.querySelector('[data-testid="v3-old-sends"]')).toBeNull();
       expect(host.querySelector('[data-testid="v3-gen"]')).toBeNull();
       expect(host.querySelector('[data-testid="v3-track-preset"]')).toBeNull();
       expect([...host.querySelectorAll(".sec")].map((el) => el.textContent)).toEqual(["Master levels", "Master plugins"]);

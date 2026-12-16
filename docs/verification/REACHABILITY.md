@@ -38,9 +38,9 @@ Row format (the guard parses these columns exactly):
 | Stem export | export_stems | reachable | testid:export-mode | v3-session.spec.ts |
 | Master volume / pan | set_master_volume, set_master_pan | reachable | testid:master-strip | v3-tracks.spec.ts |
 | Master plugin chain | load_master_builtin, bypass_master_plugin, remove_master_plugin | no-v3-ui | — | v3-tracks.spec.ts |
-| Buses | create_bus | reachable | testid:v3-add-bus | v3-replay.spec.ts |
-| Sends (add + level) | add_send, set_send_level | reachable | testid:v3-send-add | — |
-| Send remove | remove_send | no-v3-ui | — | — |
+| Buses (out of the interface, 2026-12-16) | create_bus | no-v3-ui | — | v3-replay.spec.ts |
+| Sends (add + level; out of the interface, 2026-12-16) | add_send, set_send_level | no-v3-ui | — | v3-mix.spec.ts |
+| Send remove (an old song's audible send) | remove_send | reachable | testid:v3-old-send-remove | v3-mix.spec.ts |
 | Track meters (per-track + master) | enable_track_meter | no-v3-ui | — | — |
 | Warp / stretch (toggle, detect, fit-bars) | set_clip_warp, detect_clip_bpm, stretch_clip | no-v3-ui | — | v3-warp.spec.ts |
 | Tempo / time-sig / metronome / key | set_tempo, set_time_signature, set_metronome, set_key | reachable | role:V3 top bar tempo + click, checklist key | — |

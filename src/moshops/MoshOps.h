@@ -983,6 +983,9 @@ private:
     bool flushQueuedMonitorModes();
     /** The other lane of the vocal loop's Lead / Takes pair, or nullptr. */
     te::AudioTrack* loopPairPartner (te::AudioTrack& track);
+    /** The AutoTune on the pair's other lane that a Detune written on `plugin` is written to
+        as well, or nullptr (MoshOps.Plugins.cpp). */
+    te::Plugin* linkedDetuneTuner (te::AudioTrack& track, te::Plugin& plugin, const te::AutomatableParameter& param);
     /** "blocked: locked by ..." when a multiplayer peer holds `track`'s lock, else empty.
         For Unguarded commands that reach a track they were not named with. */
     juce::String peerLockRefusal (te::Track* track);

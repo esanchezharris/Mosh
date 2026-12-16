@@ -6,6 +6,7 @@
 // pick_save_file) — they only resolve a path; the mutation is still a command.
 
 import { runCaptureMidi } from "./captureMidi";
+import { asOneEdit, duplicateClips, moveClips, removeClips, type ClipGroupStore } from "./clipGroup";
 import { editorKeyFocused } from "./hooks/editorFocus";
 import type { ActionId } from "./keymap";
 import type { Snapshot } from "./types";
@@ -62,6 +63,8 @@ export interface ActionStore {
   pasteClipboard: () => Promise<void>;
   clearSelection: () => void;
   selection: Set<string>;
+  // Several clips as one undo step (clipGroup.ts). Optional so test fakes stay valid.
+  runAtomic?: ClipGroupStore["runAtomic"];
   transport: {
     playing: boolean;
     recording?: boolean;
@@ -390,7 +393,7 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
       // editingClipId alone must not swallow an arrangement-owned Delete. Automation
       // remains modal and keeps its existing arrangement guard.
       if (store.automationTrackId || (store.editingClipId && editorKeyFocused())) return;
-      for (const clipId of [...store.selection]) await store.exec("remove_clip", { clipId });
+      await removeClips(store, [...store.selection]);
       store.clearSelection();
       return;
     }
@@ -414,7 +417,7 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
       await runTransportAction(store, { action: "to_end" });
       return;
     case "duplicate":
-      for (const clipId of [...store.selection]) await store.exec("duplicate_clip", { clipId });
+      await duplicateClips(store, [...store.selection]);
       return;
     case "group": {
       const selected = new Set(store.selection);
@@ -435,10 +438,11 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
     case "split": {
       const position = opts.position ?? store.transport.position;
       if (typeof position !== "number") return;
-      for (const track of store.snapshot?.tracks ?? [])
-        for (const clip of track.clips)
-          if (store.selection.has(clip.id) && clip.start < position && position < clip.start + clip.length)
-            await store.exec("split_clip", { clipId: clip.id, time: position });
+      const crossed = (store.snapshot?.tracks ?? []).flatMap((track) => track.clips)
+        .filter((clip) => store.selection.has(clip.id) && clip.start < position && position < clip.start + clip.length);
+      await asOneEdit(store, crossed.length, "split clips", async (exec) => {
+        for (const clip of crossed) await exec("split_clip", { clipId: clip.id, time: position });
+      });
       return;
     }
     // FU-CLIP-NUDGE — fine-move every selected clip by a fixed increment: one step
@@ -451,12 +455,14 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
       const dir = id === "nudge_left" ? -1 : 1;
       const division = store.snapDivision ?? "1/4";
       const map = tempoMapFrom(store.snapshot?.session);
+      const starts = new Map<string, number>();
       for (const track of store.snapshot?.tracks ?? [])
         for (const clip of track.clips)
           if (store.selection.has(clip.id)) {
             const step = snapStep(meterAt(map, clip.start), division);
-            await store.exec("move_clip", { clipId: clip.id, start: Math.max(0, clip.start + dir * step) });
+            starts.set(clip.id, Math.max(0, clip.start + dir * step));
           }
+      await moveClips(store, starts);
       return;
     }
     case "tool_move":
@@ -477,14 +483,16 @@ export async function runAction(id: ActionId, ctx: ActionCtx, opts: RunActionOpt
       const tracks = (store.snapshot?.tracks ?? []).filter((t) => !t.isGroup && !t.isReturn);
       if (tracks.length === 0) return;
       const dir = id === "nudge_up" ? -1 : 1;
-      for (const track of tracks) {
-        const idx = tracks.indexOf(track);
+      const moves: { clipId: string; trackId: string }[] = [];
+      tracks.forEach((track, idx) => {
         const dest = tracks[idx + dir];
-        if (!dest) continue;   // the boundary track has nowhere to go — drop, not error
+        if (!dest) return;   // the boundary track has nowhere to go — drop, not error
         for (const clip of track.clips)
-          if (store.selection.has(clip.id))
-            await store.exec("move_clip", { clipId: clip.id, trackId: dest.id });
-      }
+          if (store.selection.has(clip.id)) moves.push({ clipId: clip.id, trackId: dest.id });
+      });
+      await asOneEdit(store, moves.length, "move clips", async (exec) => {
+        for (const move of moves) await exec("move_clip", move);
+      });
       return;
     }
     // ⇧⌘G — Ungroup. Live unwraps the group CONTAINING the selection: the selected
