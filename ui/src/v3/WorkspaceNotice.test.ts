@@ -142,6 +142,19 @@ describe("a notice that leaves on its own", () => {
     expect(shown()).toBe("Export failed");
   });
 
+  it("put back after an error covered it, it gets its whole time", () => {
+    say(HEADPHONES_BACK_NOTE);
+    pass(3000);
+    act(() => useStore.setState({ lastError: "Export failed" }));
+    pass(2000);
+    act(() => useStore.setState({ lastError: HEADPHONES_BACK_NOTE }));
+    expect(ringStyle().animationDelay).toBe("0ms");
+    pass(5999);
+    expect(shown()).toBe(HEADPHONES_BACK_NOTE);
+    pass(1);
+    expect(shown()).toBeNull();
+  });
+
   it("said again it starts again; re-renders and re-mounts do not", () => {
     say(HEADPHONES_BACK_NOTE);
     pass(4000);
