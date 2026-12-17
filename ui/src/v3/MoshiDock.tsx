@@ -8,6 +8,7 @@ import { handleFast } from "../agent/performer";
 import { writePreference } from "../agent/memory/writePreference";
 import { resolveSectionRework, planSectionRework } from "../agent/sectionScope";
 import { createDockVoice, type DockVoice } from "./dockVoice";
+import { matchChoiceReply } from "../agent/skillFoundry/native/explicitBalance";
 import { runStudioSkillV1, clearDefaultStudioSkillContinuationsV1 } from "../agent/skillFoundry/runtime";
 import type { SkillChoiceV1, SkillOutcomeV1, StudioSkillEnvironmentV1 } from "../agent/skillFoundry/contracts";
 import { readSkillSourceStatusV1 } from "../agent/skillFoundry/nativeReads";
@@ -53,6 +54,8 @@ export function MoshiDock() {
   const [brainRuntime, setBrainRuntime] = useState<BrainRuntimeStatus | null>(null);
   const runRef = useRef<(text: string, source: "typed" | "push_to_talk") => void>(() => {});
   const pendingSkillToken = useRef<string | null>(null);
+  // The ask a "which track?" question is about: the reply alone ("Lead vocal") is not one.
+  const pendingTrackAsk = useRef<{ text: string; options: readonly SkillChoiceV1[] } | null>(null);
   const voiceRef = useRef<DockVoice | null>(null);
   const holdTimer = useRef<number | undefined>(undefined);
   const pttRef = useRef(false);
@@ -141,6 +144,7 @@ export function MoshiDock() {
     }
     if (skill.kind === "needs_choice") {
       pendingSkillToken.current = skill.continuationToken;
+      pendingTrackAsk.current = skill.skill === "explicit-balance" ? { text, options: skill.options } : null;
       setSay(skill.say);
       setChoices(skill.options);
       pushAgentUtter("HUH", skill.say);
@@ -191,6 +195,13 @@ export function MoshiDock() {
       if (token) {
         const skill = await runStudioSkillV1(text, buildSkillEnvironment(text), token);
         if (!(await finishSkillOutcome(skill, text))) {
+          // As for an ask that needed no question: what the skill can't do, the loop may.
+          const asked = pendingTrackAsk.current;
+          const track = asked && matchChoiceReply(text, asked.options);
+          if (asked && track && loopAllowed() && routeAsk(asked.text) === "loop") {
+            await runLoopTask(`${asked.text} (the track is "${track.label}")`, { say: setSay, utter: pushAgentUtter });
+            return;
+          }
           await logAgentTurn(skill.say, { utterance: text, source: "studio_skill_unsupported" });
           setSay(skill.say);
           pushAgentUtter("HUH", skill.say);

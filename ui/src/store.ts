@@ -912,10 +912,19 @@ export const useStore = create<State>((set, get, api) => ({
   runAtomic: async (label, body) => {
     const exec = get().exec;
     const opened = (await exec("batch_begin", { name: label }))?.ok === true;
+    // Every success clears lastError, batch_end's included, so a refusal in the middle of
+    // the edit is put back at the end: otherwise nothing would say why a clip stayed put.
+    let refused: string | null = null;
+    const noting: State["exec"] = async (command, args) => {
+      const res = await exec(command, args);
+      if (res?.ok === false) refused ??= res.error ?? `${command} failed`;
+      return res;
+    };
     try {
-      await body(exec);
+      await body(noting);
     } finally {
       if (opened) await exec("batch_end", {});
+      if (refused) set({ lastError: refused });
     }
   },
 

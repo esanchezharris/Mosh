@@ -237,6 +237,7 @@ export const AGENT_ONLY_COMMANDS: Readonly<Record<string, string>> = {
  * up forces its removal here and the list can only shrink.
  */
 const RETIRED_SHELL_GAP = "only the retired shells had a control; V3 has none yet (shell retirement §4a)";
+const SENDS_PARKED_GAP = "sends and buses are out of the V3 interface for now (owner, 2026-12-16)";
 
 export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   // ── arrangement / editing ────────────────────────────────────────────────────
@@ -401,6 +402,11 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   // (v3/ContextMenu.tsx; ui/e2e/v3-tracks.spec.ts drives it by mouse).
   accept_lyric_proposal: RETIRED_SHELL_GAP,
   add_automation_point: RETIRED_SHELL_GAP,
+  // Sends left V3's inspector on 2026-12-16 (owner). An old song's audible send can still be
+  // removed there (remove_send), and Moshi can no longer make one (aiTools.ts).
+  add_send: SENDS_PARKED_GAP,
+  create_bus: SENDS_PARKED_GAP,
+  set_send_level: SENDS_PARKED_GAP,
   assert_lyric_line: RETIRED_SHELL_GAP,
   clear_automation: RETIRED_SHELL_GAP,
   create_annotation: RETIRED_SHELL_GAP,
@@ -420,7 +426,6 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   remove_bus: RETIRED_SHELL_GAP,
   remove_lyric_line: RETIRED_SHELL_GAP,
   remove_section: RETIRED_SHELL_GAP,
-  remove_send: RETIRED_SHELL_GAP,
   remove_tempo_change: RETIRED_SHELL_GAP,
   rename_bus: RETIRED_SHELL_GAP,
   rename_clip: RETIRED_SHELL_GAP,

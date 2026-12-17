@@ -74,37 +74,33 @@ test("the level readout box and its slider keep their width at -9.5, -10.0, -60.
   await expect(readout).toHaveCSS("font-variant-numeric", "tabular-nums");
 });
 
-test("+ Bus creates a return, Add routes a send, the level reads back, and each step undoes", async ({ page }) => {
+// Sends are out of the interface (owner, 2026-12-16). Nothing in the inspector makes one; a
+// song from before that has one you can hear lists it, so it can be taken off.
+test("the inspector has no sends; an old song's audible send is listed and can be removed", async ({ page }) => {
   await bootV3(page);
   const { id } = await selectBass(page);
   const inspector = page.getByTestId("v3-inspector");
-  const sends = inspector.getByTestId("v3-send");
-  await expect(sends).toHaveCount(0);                                     // anti-vacuity baseline
-  await expect(inspector.getByTestId("v3-sends")).toContainText("No buses yet");
+  await expect(inspector.getByLabel("Output")).toBeVisible();
+  await expect(inspector).not.toContainText(/\bsends?\b|\bbus\b/i);
 
-  await inspector.getByTestId("v3-add-bus").click();
-  await expect(sends).toHaveCount(1);                                      // the return is a bus row here (return tracks stay out of the arrangement)
-  await expect(sends.first()).not.toHaveAttribute("data-send-db");
-  await sends.first().getByTestId("v3-send-add").click();
-  await expect(sends.first()).toHaveAttribute("data-send-db", "0");
+  // What an older build could leave behind.
+  const run = (command: string, args: Record<string, unknown>) => page.evaluate(([c, a]) =>
+    (window as unknown as { __moshStore: { getState: () => { exec: (c: string, a: unknown) => Promise<{ ok: boolean }> } } })
+      .__moshStore.getState().exec(c as string, a), [command, args] as const);
+  expect((await run("create_bus", { name: "Verb" })).ok).toBe(true);
+  expect((await run("add_send", { trackId: id, bus: 0, db: -60 })).ok).toBe(true);
+  await expect.poll(async () => (await trackState(page, id))?.sends?.length).toBe(1);
+  await expect(inspector.getByTestId("v3-old-sends")).toHaveCount(0);       // turned right down: silent, so not listed
 
-  const level = sends.first().getByRole("slider");
-  await level.fill("-6");
-  await level.blur();
-  await expect(sends.first()).toHaveAttribute("data-send-db", "-6");
-  expect((await trackState(page, id))?.sends?.[0]?.db).toBe(-6);
-  // The send's readout neither wraps nor jitters as its digits change (the fader rule's second half).
-  const sendReadout = sends.first().locator(".v");
-  await expect(sendReadout).toHaveText("-6");
-  await expect(sendReadout).toHaveCSS("white-space", "nowrap");
-  await expect(sendReadout).toHaveCSS("font-variant-numeric", "tabular-nums");
-
-  await page.keyboard.press("ControlOrMeta+z");                            // one undo: level back to 0
-  await expect(sends.first()).toHaveAttribute("data-send-db", "0");
-  await page.keyboard.press("ControlOrMeta+z");                            // send removed
-  await expect(sends.first()).not.toHaveAttribute("data-send-db");
-  await page.keyboard.press("ControlOrMeta+z");                            // bus removed
-  await expect(sends).toHaveCount(0);
+  expect((await run("set_send_level", { trackId: id, bus: 0, db: -6 })).ok).toBe(true);
+  const row = inspector.getByTestId("v3-old-send");
+  await expect(row).toHaveAttribute("data-send-db", "-6");
+  await expect(row).toContainText("Verb");
+  await row.getByTestId("v3-old-send-remove").click();
+  await expect(row).toHaveCount(0);
+  expect((await trackState(page, id))?.sends ?? []).toEqual([]);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(row).toHaveAttribute("data-send-db", "-6");
 });
 
 // PR2 decision 6. The owner: "the input ('In') setting on the vocal track doesn't actually

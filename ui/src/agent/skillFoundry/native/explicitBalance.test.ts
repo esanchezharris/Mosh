@@ -4,6 +4,7 @@
 // declarativeExecutor.test.ts already established for atomicPlan.ts, scoped down to just
 // the three mutation commands this handler ever compiles.
 
+import { SENDS_PARKED } from "../../parkedSends";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Bus, Snapshot, Track } from "../../../types";
 import type { NativeSkillPayloadV1, StudioSkillEnvironmentV1, StudioSkillProvenanceV1 } from "../contracts";
@@ -570,20 +571,33 @@ describe("explicitBalanceV1 — deterministic balance lane (step-1 slice 5)", ()
       expect(vocalSendDb(engine)).toBe(-18);
     });
 
-    it("F3: 'more reverb on the drums' with no Drums->Reverb send blocks, says to add one, and never issues add_send", async () => {
+    it("F3: 'more reverb on the drums' with no Drums->Reverb send is handed to the loop, and never issues add_send", async () => {
       const engine = auditFixture();
       const outcome = await run(engine, "more reverb on the drums", { action: "send_level", db: 3, trackName: "the drums", bus: "reverb", mode: "relative" });
-      expect(outcome).toMatchObject({ kind: "blocked", code: "missing_target", say: "Drums has no send to Reverb — add one first" });
+      expect(outcome).toEqual({ kind: "unsupported", code: "no_match", say: SENDS_PARKED });
       expect(engine.batchBeginCalls).toHaveLength(0);
       expect(engine.mutationCalls).toEqual([]);
       expect(trackNamed(engine, "Drums").sends).toBeUndefined();
     });
 
-    it("a bus word that matches no bus blocks with missing_target; 'verb' and 'echo' alias Reverb and Delay", async () => {
+    it("a song with no buses hands every reverb or delay ask to the loop, never to a bus nobody can make", async () => {
+      const engine = auditFixture();
+      engine.buses.length = 0;
+      trackNamed(engine, "Vocal").sends = [];
+      for (const [ask, bus, db, mode] of [["more reverb on the vocal", "reverb", 3, "relative"], ["less delay on the vocal", "delay", -3, "relative"],
+        ["set the vocal reverb send to -18 dB", "reverb", -18, "absolute"]] as const)
+        expect(await run(engine, ask, { action: "send_level", db, trackName: "the vocal", bus, mode }), ask)
+          .toEqual({ kind: "unsupported", code: "no_match", say: SENDS_PARKED });
+      expect(await run(engine, "more bass on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "bass", mode: "relative" }))
+        .toMatchObject({ kind: "unsupported", code: "no_match" });
+      expect(engine.mutationCalls).toEqual([]);
+    });
+
+    it("a word that matches no bus is handed to the loop; 'verb' and 'echo' alias Reverb and Delay", async () => {
       const engine = auditFixture();
       engine.buses.push({ bus: 1, name: "Delay", trackId: "dl" });
       trackNamed(engine, "Vocal").sends!.push({ bus: 1, db: -20, mute: false });
-      expect(await run(engine, "more space on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "space", mode: "relative" })).toMatchObject({ kind: "blocked", code: "missing_target" });
+      expect(await run(engine, "more space on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "space", mode: "relative" })).toMatchObject({ kind: "unsupported", code: "no_match", say: expect.stringContaining("No return bus matches") });
       expect(await run(engine, "less verb on the vocal", { action: "send_level", db: -3, trackName: "the vocal", bus: "verb", mode: "relative" })).toMatchObject({ kind: "completed" });
       expect(await run(engine, "more echo on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "echo", mode: "relative" })).toMatchObject({ kind: "completed" });
       expect(engine.mutationCalls).toEqual([
@@ -650,6 +664,15 @@ describe("explicitBalanceV1 — deterministic balance lane (step-1 slice 5)", ()
       expect(outcome).toMatchObject({ kind: "completed", say: "Vocal → Reverb send −9 → −6 dB" });
       expect(vocalSendDb(engine)).toBe(-6);
       expect(trackNamed(engine, "Vocal").volumeDb).toBe(-10);
+    });
+
+    it("'another 3 dB' after that send was removed asks for the track, and changes nothing", async () => {
+      const engine = auditFixture();
+      await run(engine, "more reverb on the vocal", { action: "send_level", db: 3, trackName: "the vocal", bus: "reverb", mode: "relative" });
+      trackNamed(engine, "Vocal").sends = [];
+      const done = engine.mutationCalls.length;
+      expect(await run(engine, "another 3 dB", { action: "repeat_last", db: 3 })).toMatchObject({ kind: "blocked", code: "missing_target", say: "another what? name the track" });
+      expect(engine.mutationCalls).toHaveLength(done);
     });
 
     it("an absolute 'set … to N dB' seeds nothing — 'another' after it still asks for the track", async () => {

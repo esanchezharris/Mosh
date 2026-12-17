@@ -11,7 +11,7 @@ import { bootV3, commandTrace } from "./helpers";
 // rebinds mock ids to engine ids). Keep the flow to WAVE-clip + mixer ops: the replay stands
 // unknown clips in with test tones, so MIDI ops would not survive it.
 //
-// V3 has UI for the bus (the inspector's + Bus). It has NO UI for clip fades, clip gain, clip
+// V3 has NO UI for buses and sends (out since 2026-12-16), clip fades, clip gain, clip
 // loop, the master fader, or a bare "add audio track" (V3 adds tracks only through the Start
 // template / beat / drum flows). Those are NO-V3-UI: they go through the store's exec, the same
 // seam every V3 control uses, so the trace shape the replay consumes is unchanged.
@@ -41,12 +41,10 @@ test("canonical arrangement flow -> command trace artifact", async ({ page }) =>
   // A new audio track (the native replay stands wave clips in with tones; MIDI would not survive).
   expect(await run(page, "create_track", { name: "Replay audio", type: "audio" })).toBe(true);
 
-  // Mixer: master fader, plus a bus from the inspector's real + Bus button.
+  // Mixer: master fader, plus a bus. V3 has no control for buses (2026-12-16), but older songs
+  // have them, so create_bus stays in the native replay through the same exec seam.
   expect(await run(page, "set_master_volume", { db: -4 })).toBe(true);
-  const track = page.locator('[data-testid="v3-track"]').first();
-  await track.getByRole("button", { name: /^Select track/ }).click();
-  await page.getByTestId("v3-inspector").getByTestId("v3-add-bus").click();
-  await expect(page.getByTestId("v3-inspector").getByTestId("v3-send")).toHaveCount(1);
+  expect(await run(page, "create_bus", { name: "Replay bus" })).toBe(true);
 
   const trace = await commandTrace(page);
   expect(trace.length).toBeGreaterThanOrEqual(6);

@@ -336,6 +336,10 @@ juce::var MoshOps::cmdLoadBuiltin (const juce::var& args)
         }
     }
     applyNewInsertDefaults (*plugin, type);
+    if (type == MoshAutoTunePlugin::xmlTypeName)
+        if (const auto cents = pairDetune (*track))
+            if (auto detune = plugin->getAutomatableParameterByID ("detune"))
+                detune->setParameter (*cents, juce::sendNotification);
 
     int index = (int) args.getProperty ("index", -1);
     if (index < 0) index = track->pluginList.getPlugins().size();   // append
@@ -1139,6 +1143,50 @@ void MoshOps::expireGestureWindow()
         endGestureWindow (idle);
 }
 
+// The first AutoTune on `track`, or nullptr when it has none or its Detune is automated.
+static te::Plugin* steadyDetuneTuner (te::AudioTrack& track)
+{
+    for (auto* candidate : track.pluginList.getPlugins())
+        if (auto* tuner = dynamic_cast<MoshAutoTunePlugin*> (candidate))
+        {
+            auto detune = tuner->getAutomatableParameterByID ("detune");
+            return detune != nullptr && ! detune->hasAutomationPoints() ? tuner : nullptr;
+        }
+    return nullptr;
+}
+
+// Detune is one setting for the vocal loop's Lead / Takes pair (owner, 2026-12-16): the mic
+// is heard through Takes and a kept pass plays back through the Lead, so a Detune set on
+// one lane only would change the voice the moment a take is kept. Key and Scale have their
+// own writer for both lanes (the Beat step), and every other control stays per track.
+// Answers the partner lane's AutoTune, or nullptr when there is nothing to carry: not
+// paired, no AutoTune there, a frozen lane (its sound is a rendered file), a Detune that
+// follows an automation curve on either lane (or is about to: a track in write mode), or a
+// multiplayer session (a person holds one track at a time, so the other lane's change would
+// never reach the other Mac).
+te::Plugin* MoshOps::linkedDetuneTuner (te::AudioTrack& track, te::Plugin& plugin,
+                                        const te::AutomatableParameter& param)
+{
+    if (param.paramID != "detune" || dynamic_cast<MoshAutoTunePlugin*> (&plugin) == nullptr
+        || lockManager_.isActive() || param.hasAutomationPoints()
+        || track.automationMode.get() == te::AutomationMode::write)
+        return nullptr;
+    auto* partner = loopPairPartner (track);
+    return partner == nullptr || partner->state.hasProperty (ids::moshFrozen) ? nullptr : steadyDetuneTuner (*partner);
+}
+
+// A new AutoTune on one lane of the pair (a preset applied, or AutoTune added by hand)
+// starts where the other lane's is. Reading the other lane needs no lock and is right for a
+// frozen one too: that is the Detune its file was rendered at.
+std::optional<float> MoshOps::pairDetune (te::AudioTrack& track)
+{
+    auto* partner = loopPairPartner (track);
+    auto* tuner = partner != nullptr ? steadyDetuneTuner (*partner) : nullptr;
+    if (tuner == nullptr)
+        return {};
+    return tuner->getAutomatableParameterByID ("detune")->getCurrentValue();
+}
+
 juce::var MoshOps::cmdSetPluginParam (const juce::var& args)
 {
     if (const auto gestureError = gestureArgError (args); gestureError.isNotEmpty())
@@ -1166,6 +1214,18 @@ juce::var MoshOps::cmdSetPluginParam (const juce::var& args)
     // The action re-resolves the parameter by (pluginItemId,paramIndex) at apply time rather
     // than holding this reference — see its comment for the remove_plugin UAF this avoids.
     undoManager().perform (new SetPluginParamValueAction (*param, pi, raw));
+    // The vocal pair's other lane, in the same transaction: one undo takes both back.
+    te::AudioTrack* linkedTrack = nullptr;
+    if (track != nullptr)
+        if (auto* tuner = linkedDetuneTuner (*track, *plugin, *param))
+        {
+            linkedTrack = loopPairPartner (*track);
+            // The value this lane settled on (whole cents), and only when it differs. Both
+            // are the same plugin type, so the parameter index is the same.
+            auto other = tuner->getAutomatableParameter (pi);
+            if (const auto settled = param->getCurrentValue(); other->getCurrentValue() != settled)
+                undoManager().perform (new SetPluginParamValueAction (*other, pi, settled));
+        }
     // G10 — parameter automation RECORDING (v0): when the owning track is armed `write`,
     // capture a point at the current transport position in the SAME transaction, so one
     // undo reverts the value AND the point together. Deliberately gated on automationMode
@@ -1186,7 +1246,14 @@ juce::var MoshOps::cmdSetPluginParam (const juce::var& args)
     if (track != nullptr) emitTrackPatch (*track);
     else emitSnapshotInvalidated();
     reactiveTouchTrack (trackId);   // Phase 3 — param change → re-bounce
-    return okResult ("set_plugin_param");
+    if (linkedTrack == nullptr)
+        return okResult ("set_plugin_param");
+    const auto linkedId = linkedTrack->itemID.toString();
+    emitTrackPatch (*linkedTrack);
+    reactiveTouchTrack (linkedId);
+    auto* data = new DynamicObject();
+    data->setProperty ("linkedTrackId", linkedId);
+    return okResult ("set_plugin_param", var (data));
 }
 
 juce::var MoshOps::cmdSetPluginState (const juce::var& args)
@@ -2664,7 +2731,9 @@ juce::var MoshOps::cmdLoadPreset (const juce::var& args)
 // edited) ignore those three, so a keyed or detuned Tuned Lead re-applied is a no-op.
 // A NEW tuner (none on the track) takes the song's key if one was set explicitly
 // (set_key / the key pop-up): major or minor at the tonic; otherwise the preset's file
-// values. Its detune is always the file's (0 for a file older than schema 3). A preset with no AutoTune keeps the rule above: a tagged tuner is replaced
+// values. Its detune is the file's (0 for a file older than schema 3), unless the track is
+// one lane of the vocal pair and the other lane has an AutoTune: then it is that one's
+// (pairDetune, 2026-12-16). A preset with no AutoTune keeps the rule above: a tagged tuner is replaced
 // with the rest, an untagged one is left alone. Result (additive): tunerKept,
 // keyKept {root, scale, detune}, skipped[].
 //
@@ -2971,8 +3040,30 @@ juce::var MoshOps::cmdApplyTrackPreset (const juce::var& args)
 
     // A NEWLY inserted AutoTune takes the song's key when the song has an explicit one
     // (major or minor); otherwise the file's root/scale stand. A kept tuner's key is never
-    // written at all. The song has no detune, so a new tuner's is the file's.
+    // written at all. The song has no detune, so a new tuner's is the file's, or that of
+    // the vocal pair's other lane (a file older than schema 3 has no detune to replace).
     TrackPreset built = preset;
+    if (kept == nullptr && tunerStage >= 0)
+        if (const auto cents = pairDetune (*track))
+        {
+            auto& stage = built.stages[(size_t) tunerStage];
+            const ParamSpec* spec = nullptr;
+            for (int i = 0; i < stage.processor->numParams; ++i)
+                if (juce::String (stage.processor->params[i].id) == "detune")
+                    spec = &stage.processor->params[i];
+            if (spec != nullptr && stage.findParam ("detune") == nullptr)
+            {
+                ParamValue added;
+                added.spec = spec;
+                stage.params.push_back (added);
+            }
+            for (auto& p : stage.params)
+                if (p.spec == spec)
+                {
+                    p.canonical = (double) *cents;
+                    p.native = *cents;
+                }
+        }
     {
         const auto node = eng.edit().state.getChildWithName (ids::MOSH_PROJECT);
         const auto tonic = node.getProperty (ids::musicalTonic).toString();

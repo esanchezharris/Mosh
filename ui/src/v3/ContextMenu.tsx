@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { pickFiles, pickSaveFile } from "../bridge";
 import { pushEscapeHandler } from "../hooks/escapeStack";
+import { duplicateClips, removeClips } from "../clipGroup";
 import { runAction, type RunActionOptions } from "../menuActions";
 import { useStore } from "../store";
 import { isTrackLockedByOther } from "../multiplayer/sync";
@@ -81,6 +82,11 @@ export function ContextMenu() {
 function ClipItems({ ctx, close }: { ctx: ClipMenu; close: () => void }) {
   const exec = useStore((s) => s.exec);
   const frozen = useStore((s) => s.snapshot?.tracks.find((t) => t.id === ctx.trackId)?.frozen === true);
+  // Duplicate and Delete act on the whole selection when the clip is part of one (a
+  // right-click on a selected clip keeps it); everything else here is this clip or its track.
+  const selection = useStore((s) => s.selection);
+  const ids = selection.has(ctx.clipId) ? [...selection] : [ctx.clipId];
+  const many = ids.length > 1 ? ` ${ids.length} clips` : "";
   // Freeze and Bounce go through the shared menu actions (the Edit-menu path): they refresh after
   // the engine answers, surface a refusal through lastError, freeze_track toggles to unfreeze on a
   // frozen track, and bounce_track always carries a mode (engine and mock refuse one without).
@@ -96,8 +102,9 @@ function ClipItems({ ctx, close }: { ctx: ClipMenu; close: () => void }) {
           <span>Split here</span>
         </button>
       )}
-      <button type="button" className="mi" onClick={() => { void exec("duplicate_clip", { clipId: ctx.clipId }); close(); }}>
-        <span>Duplicate</span><kbd>⌘D</kbd>
+      <button type="button" className="mi" data-testid="v3-context-duplicate"
+        onClick={() => { void duplicateClips(useStore.getState(), ids); close(); }}>
+        <span>Duplicate{many}</span><kbd>⌘D</kbd>
       </button>
       <button type="button" className="mi" data-testid="v3-context-freeze"
         onClick={() => action("freeze_track", { trackId: ctx.trackId })}>
@@ -109,8 +116,8 @@ function ClipItems({ ctx, close }: { ctx: ClipMenu; close: () => void }) {
       </button>
       <div className="sep" />
       <button type="button" className="mi danger" data-testid="v3-context-delete"
-        onClick={() => { void exec("remove_clip", { clipId: ctx.clipId }); close(); }}>
-        <span>Delete</span><kbd>⌫</kbd>
+        onClick={() => { void removeClips(useStore.getState(), ids); if (many) useStore.getState().clearSelection(); close(); }}>
+        <span>Delete{many}</span><kbd>⌫</kbd>
       </button>
     </>
   );

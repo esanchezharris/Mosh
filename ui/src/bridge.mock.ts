@@ -1634,6 +1634,7 @@ export function __mockSetTrackChainDefaultForTests(role: MockDefaultRole, stem: 
 }
 const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows" in p;
 /** Mosh AutoTune's parameter ids by index (MoshAutoTunePlugin.cpp / TrackPreset.h). */
+const MOCK_AUTOTUNE_DETUNE = 9;
 const MOCK_AUTOTUNE_PARAM_IDS = ["root", "scale", "retune", "amount", "range", "mix", "output", "glide", "lookahead", "detune"];
 /** The effect types a saved (schema-3) preset holds (the engine's kProcessors; "highpass" is the
  *  low-pass in its other mode): every native effect. */
@@ -2324,6 +2325,24 @@ const loopSecondsToQn = (sec: number): number => (sec * (snapshot.session.tempo 
 const loopQnToBar = (qn: number): number => 1 + qn / loopQnPerBar();
 const loopLeadTrack = (): Track | null => (mockLoop.leadTrackId ? findTrack(mockLoop.leadTrackId) : null);
 const loopTakesTrack = (): Track | null => (mockLoop.takesTrackId ? findTrack(mockLoop.takesTrackId) : null);
+/** The other lane of the vocal loop's pair, or null (MoshOps::loopPairPartner). */
+const loopPairPartner = (track: Track): Track | null => {
+  const lead = loopLeadTrack(), takes = loopTakesTrack();
+  if (!lead || !takes || lead.id === takes.id) return null;
+  return track.id === lead.id ? takes : track.id === takes.id ? lead : null;
+};
+/** AutoTune's Detune on the pair's other lane, unless automated (MoshOps steadyDetuneTuner). */
+const pairDetuneParam = (track: Track): Plugin["params"][number] | undefined => {
+  const q = loopPairPartner(track)?.plugins?.find((x) => x.type === "moshAutoTune")?.params?.find((x) => x.index === MOCK_AUTOTUNE_DETUNE);
+  return q && !q.automated && !q.points?.length ? q : undefined;
+};
+/** A NEW AutoTune on one lane of the pair starts at the other lane's Detune (MoshOps::pairDetune). */
+const seedPairDetune = (track: Track, tuner: Plugin): Plugin => {
+  const from = pairDetuneParam(track);
+  const to = tuner.type === "moshAutoTune" ? tuner.params.find((x) => x.index === MOCK_AUTOTUNE_DETUNE) : undefined;
+  if (from && to) { to.value = from.value; to.display = from.display; }
+  return tuner;
+};
 const loopEngaged = (): boolean => loopLeadTrack() !== null && loopTakesTrack() !== null;
 
 /** Every stamped pass on the Lead and Takes tracks, in CAPTURE order — which is what
@@ -2405,7 +2424,7 @@ function mockLoopState(): LoopState {
 const MOCK_AI_TOOLS_OFF = new URLSearchParams(window.location.search).get("mockAiTools") === "off";
 const AI_TOOLS_OFF: AiToolsSnapshot =
   { state: "off", pack: { python: "missing", sketch: "missing", transcribe: "missing" }, sa3: false, pythonSource: "" };
-let MOCK_AI_TOOLS: AiToolsSnapshot = MOCK_AI_TOOLS_OFF
+let MOCK_AI_TOOLS: AiToolsSnapshot | undefined = MOCK_AI_TOOLS_OFF
   ? AI_TOOLS_OFF
   : { state: "on", pack: { python: "ok", sketch: "ok", transcribe: "ok" }, sa3: true, pythonSource: "sa3" };
 
@@ -2477,6 +2496,11 @@ function resetMockAiTools(): void {
     steps: AI_TOOLS_STEP_IDS.map((id) => ({ id, status: "pending" })),
     error: "", detail: "", sizeEstimateMb: 850,
   };
+}
+/** TEST-ONLY: a snapshot without the `aiTools` field, as benches and datasets see it: Moshi then has the
+ *  whole catalog, whatever the app leaves out (src/aiTools.ts). */
+export function __mockWholeCatalogForTests(): void {
+  MOCK_AI_TOOLS = undefined;
 }
 /** TEST-ONLY: start from a friend's Mac (no AI tools) regardless of the URL. */
 export function __mockAiToolsOffForTests(): void {
@@ -5768,7 +5792,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const t = findTrack(str(args.trackId)); if (!t) return err(command, "track not found");
       const b = BUILTINS.find((x) => x.type === str(args.type)); if (!b) return err(command, "unknown builtin");
       pushUndo(); t.plugins = t.plugins ?? [];
-      t.plugins.push(applyNewInsertDefaults(mkBuiltinPlugin(b, t.plugins.length)));
+      t.plugins.push(seedPairDetune(t, applyNewInsertDefaults(mkBuiltinPlugin(b, t.plugins.length))));
       invalidate(); return ok(command);
     }
     case "load_plugin": {
@@ -5820,6 +5844,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const p = pl.params?.find((x) => x.index === num(args.paramIndex)); if (!p) return err(command, "bad paramIndex");
       // One undo step per call, or per drag when the calls share a `gesture` id (as MoshOps).
       gestureUndoStep(str(args.gesture));
+      const onACurve = !!p.automated || !!p.points?.length || f.track.automationMode === "write";
       p.value = num(args.value);
       // 4OSC as the engine stores it: the normalised value clamped, mapped through the
       // parameter's (skewed) range in floats, read back from the raw value (no step snap:
@@ -5837,6 +5862,17 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         p.points = p.points ?? [];
         p.points.push({ t: Math.max(0, num(snapshot.transport.position)), v: Math.min(1, Math.max(0, num(args.value))) });
         p.automated = p.points.length > 0;
+      }
+      // AutoTune's Detune is one setting for the vocal loop's Lead / Takes pair (MoshOps::
+      // linkedDetuneTuner): the other lane's tuner takes the same value in the same step.
+      // Not on a frozen lane, not when either lane's Detune is automated, and not in a
+      // multiplayer session.
+      const linked = pl.type === "moshAutoTune" && p.index === MOCK_AUTOTUNE_DETUNE && !onACurve && !mpActive ? loopPairPartner(f.track) : null;
+      const linkedParam = linked && !linked.frozen ? pairDetuneParam(f.track) : undefined;
+      if (linked && linkedParam) {
+        linkedParam.value = p.value;
+        linkedParam.display = p.display;
+        invalidate(); return ok(command, { linkedTrackId: linked.id });
       }
       invalidate(); return ok(command);
     }
@@ -6779,7 +6815,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         && rack.every((p, i) => processorOf(p.type) === processorOf(fresh[i]!.type));
       const going = (edited ? rack : tagged).filter((p) => p !== keptTuner);
 
-      // A NEWLY inserted AutoTune takes the song's explicit key (major or minor).
+      // A NEWLY inserted AutoTune takes the vocal pair's Detune and the song's explicit key
+      // (major or minor).
+      if (!keptTuner && tunerStage >= 0) seedPairDetune(t, fresh[tunerStage]!);
       const songKey = snapshot.session.key;
       if (!keptTuner && tunerStage >= 0 && songKey?.explicit && (songKey.mode === "major" || songKey.mode === "minor")
         && NOTE_PC[songKey.tonic] !== undefined) {

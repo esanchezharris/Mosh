@@ -434,7 +434,8 @@ struct TrackPreset
 // preset has an AutoTune and the track already has one, that tuner is KEPT and the preset's
 // other AutoTune settings are written onto it in place; no second tuner is added. A file's
 // root/scale/detune only set up a NEWLY inserted tuner (and the song's explicit key wins
-// over its root and scale; the song has no detune, so the file's stands).
+// over its root and scale; the song has no detune, so the file's stands, or the one on
+// the vocal pair's other lane).
 
 inline constexpr const char* kTunerType = "moshAutoTune";
 

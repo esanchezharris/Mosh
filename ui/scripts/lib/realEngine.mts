@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { withoutAiTools } from "../../src/aiTools";
 import type { Snapshot } from "../../src/types";
 
 export type Cmd = { command: string; args?: Record<string, unknown>; capture?: Record<string, string> };
@@ -97,7 +98,7 @@ export function runScript(bin: string, lines: Cmd[], session: string, timeoutMs 
 export function snapshotAt(bin: string, lines: Cmd[], session: string): { snap: Snapshot; results: Array<Record<string, unknown>> } {
   const out = runScript(bin, [...lines, { command: "__wait", args: { ms: 250 } }, { command: "__snapshot", args: { label: "s" } }], session);
   const snaps = out.results.filter((r) => r.command === "__snapshot");
-  const snap = (snaps[snaps.length - 1]?.data ?? {}) as Snapshot;
+  const snap = withoutAiTools((snaps[snaps.length - 1]?.data ?? {}) as Snapshot);
   return { snap, results: out.results };
 }
 
