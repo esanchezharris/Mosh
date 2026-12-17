@@ -4,12 +4,13 @@ import {
   getRemoteStatus, startRemotePairing, stopRemoteCompanion,
 } from "./bridge";
 import type {
-  Snapshot, MoshEvent, CommandResult, Clip,
+  Snapshot, MoshEvent, CommandResult, Clip, AudioStallEvent,
 } from "./types";
 import { versionBannerError } from "./types";
 import type { RemoteStatus } from "./bridge";
 import { type SnapDiv, meterFrom, snapTimeMap, tempoMapFrom } from "./time";
 import { adaptiveDivision } from "./adaptiveGrid";
+import { clampPxPerSec } from "./zoomRange";
 import type { ChangeSet } from "./agent/executor";
 // Schema-driven settings (UI-local, localStorage-backed). The store mirrors a few
 // of its values (theme/uiScale/voiceOn/voiceVol) so existing consumers stay reactive
@@ -24,7 +25,7 @@ import { HISTORY_MOVES, movesUndoHead, noteUndoHeadMove, undoHeadMark } from "./
 // Per-rail "mosh_event" handler bodies (verbatim motion from init(); the dispatch
 // order + conditions stay in init() below, which is load-bearing).
 import {
-  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onSpectrum, onPluginScanProgress,
+  onSnapshotInvalidated, onTransport, onLevels, onMuteAutomation, onTuner, onPluginMeters, onRecWave, adoptLiveTakes, onAudioRoute, audioStallOf, audioStallRecoveredIdOf, withAudioRoute, onSpectrum, onPluginScanProgress,
   onTranscribeStatus, onBuildLyricsStatus, onSkeletonStatus, onSketchStatus,
   onLayerRenderProgress, onLayerStatus, onMpState,
   onPeerSelection, onPeerPresence, onMpCommitDone,
@@ -78,6 +79,11 @@ export type State = {
   // a command — the prime directive keeps pure view state off the bridge).
   recoveryDismissed: boolean;
   dismissRecovery: () => void;
+  // Friends round 2 — the latest "audio_stall" event this run (the notice also reads
+  // snapshot.session.lastAudioStall), and the stall the producer dismissed here.
+  audioStall: AudioStallEvent | null;
+  audioStallDismissedId: string | null;
+  dismissAudioStall: () => Promise<void>;
 
   // UI-local view state (NOT commands — the swappable-seam rule: zoom, tool,
   // snap, selection never cross the bridge).
@@ -122,6 +128,10 @@ export type State = {
   // Stage 3: plugin browser (the catalog lists themselves live in the catalogs
   // slice — ./store/catalogs; these are the pure view-state companions).
   selectedTrackId: string | null;
+  /** The master bus is what the inspector and the plugin browser act on (V3's Master row).
+   *  View state, never a command. While true no track row shows as selected; any track
+   *  selection and any project replace clears it. selectedTrackId is left as it was. */
+  masterSelected: boolean;
   expandedTracks: Set<string>;            // UI-local: tracks whose inline FX drawer is open
   browserOpen: boolean;
   remoteStatus: RemoteStatus | null;       // iPhone companion server state
@@ -191,6 +201,7 @@ export type State = {
   runAtomic: (label: string, body: (exec: State["exec"]) => Promise<void>) => Promise<void>;
 
   setSelectedTrack: (id: string | null) => void;
+  selectMaster: () => void;
   toggleTrackExpanded: (id: string) => void;
   editingClipId: string | null;            // MIDI clip open in the piano-roll
   openPianoRoll: (clipId: string) => void;
@@ -269,6 +280,21 @@ function clearProjectLocalShellRange(): void {
   shell.setTimeRangeDragging(false);
 }
 
+/** The lane Record arms when nothing is armed. A vocal loop's Lead never records itself:
+ *  its takes land on the Takes lane below it, and arming the Lead instead takes the only
+ *  microphone off Takes (the engine moves an input, it does not share it), which is how
+ *  "Keep just stops the recording" started. Any other track records onto itself. */
+export function recordLaneFor(
+  snap: Pick<Snapshot, "tracks" | "loop"> | null | undefined, trackId: string | null | undefined,
+): string | undefined {
+  if (!trackId) return undefined;
+  const loop = snap?.loop;
+  if (loop?.leadTrackId === trackId && loop.takesTrackId && loop.takesTrackId !== trackId
+      && snap?.tracks.some((track) => track.id === loop.takesTrackId))
+    return loop.takesTrackId;
+  return trackId;
+}
+
 async function startRecording(
   get: StateGet, set: StateSet, projectEpoch: number, bar?: number,
 ): Promise<RecordingStoreOutcomeV1> {
@@ -281,10 +307,12 @@ async function startRecording(
   const s = get();
   const snap = s.snapshot;
   const armedTrack = snap?.tracks.find((track) => track.armed);
-  const trackId = armedTrack?.id
-    ?? s.selectedTrackId
+  // With the Master row selected there is no selected track (targetTrackId), so Record
+  // falls to the first audio track rather than a selection the producer cannot see.
+  const pickedId = targetTrackId(s)
     ?? snap?.tracks.find((track) => track.type === "audio")?.id
     ?? snap?.tracks[0]?.id;
+  const trackId = armedTrack?.id ?? recordLaneFor(snap, pickedId);
   if (!trackId) {
     s.pushAgentUtter("HUH", "no track to record into");
     set({ lastError: "Add a track before recording." });
@@ -385,9 +413,14 @@ async function refreshSnapshot(
 ): Promise<boolean> {
   if (!isNative() || (get().projectTransitioning && !allowProjectTransition)) return false;
   try {
-    const snap = await getSnapshot<Snapshot>();
+    const routeSeq = get().audioRouteSeq;
+    let snap = await getSnapshot<Snapshot>();
     if (get().projectEpoch !== projectEpoch
       || (get().projectTransitioning && !allowProjectTransition)) return false;
+    // An "audio_route" event arrived while this snapshot was being fetched: the snapshot may
+    // predate it, and showing the old output again would make the speaker guard flap.
+    const route = get().audioRoute;
+    if (route && get().audioRouteSeq !== routeSeq) snap = withAudioRoute(snap, route);
     set({ snapshot: snap, connected: true, transport: snap.transport });
     // PRJ-FMT — surface a version banner (file-format refusal or snapshot-schema mismatch).
     const banner = versionBannerError(snap);
@@ -428,6 +461,10 @@ async function refreshSnapshot(
       for (const id of stale) delete qaByClip[id];
       return { qaByClip };
     });
+    // A take that was just recorded hands its live picture to its clip (store/events.ts),
+    // so the clip is never blank while the real peaks are fetched just below.
+    const adopted = adoptLiveTakes(snap, get());
+    if (adopted) set(adopted);
     for (const t of snap.tracks) for (const c of t.clips) get().ensurePeaks(c.id);
     return true;
   } catch (e) {
@@ -437,6 +474,13 @@ async function refreshSnapshot(
     return false;
   }
 }
+
+/** The track a track-targeted action lands on: the selected track, or none while the
+ *  Master row is selected. `selectMaster` leaves `selectedTrackId` as it was (so leaving
+ *  the master restores the selection), which makes the raw id a hidden target. Every
+ *  action that acts "on the selected track" reads this instead. */
+export const targetTrackId = (s: { selectedTrackId?: string | null; masterSelected?: boolean }): string | null =>
+  s.masterSelected ? null : (s.selectedTrackId ?? null);
 
 export const useStore = create<State>((set, get, api) => ({
   // RFC 004 slices — field groups + their actions along the existing rails.
@@ -455,6 +499,13 @@ export const useStore = create<State>((set, get, api) => ({
   lastError: null,
   recoveryDismissed: false,
   dismissRecovery: () => set({ recoveryDismissed: true }),
+  audioStall: null,
+  audioStallDismissedId: null,
+  dismissAudioStall: async () => {
+    const id = get().audioStall?.id ?? get().snapshot?.session.lastAudioStall?.id ?? null;
+    set({ audioStall: null, audioStallDismissedId: id });
+    await get().exec("dismiss_audio_stall", {});
+  },
 
   pxPerSec: 80,
   // 42 is load-bearing, not aesthetic: PianoRoll.dragAxes.test.ts and
@@ -472,6 +523,7 @@ export const useStore = create<State>((set, get, api) => ({
   peaksSourceKey: {},
   timeRange: null,
   selectedTrackId: null,
+  masterSelected: false,
   expandedTracks: new Set(),
   browserOpen: false,
   remoteStatus: null,
@@ -495,6 +547,7 @@ export const useStore = create<State>((set, get, api) => ({
         projectEpoch: state.projectEpoch + 1,
         projectTransitioning: true,
         agentChangeSet: null,
+        masterSelected: false,   // the master of the project being left
         takeDecisionPending: false,
         lastTakeClipId: null,
         takeReview: null,
@@ -532,6 +585,7 @@ export const useStore = create<State>((set, get, api) => ({
             projectTransitioning: false,
             selection: new Set<string>(),
             selectedTrackId: null,
+            masterSelected: false,
             expandedTracks: new Set<string>(),
             transport: {
               playing: false,
@@ -608,8 +662,11 @@ export const useStore = create<State>((set, get, api) => ({
             takeReview: null,
             selection: new Set<string>(),
             selectedTrackId: null,
+            masterSelected: false,
             expandedTracks: new Set<string>(),
             timeRange: null,
+            recWave: {},          // a take's picture belongs to the project it was sung into
+            recWaveDone: [],
           }));
         }
         onSnapshotInvalidated(ev, set, get);
@@ -623,6 +680,19 @@ export const useStore = create<State>((set, get, api) => ({
         onTuner(ev, set);
       } else if (ev.type === "plugin_meters") {
         onPluginMeters(ev, set);
+      } else if (ev.type === "rec_wave") {
+        onRecWave(ev, set);
+      } else if (ev.type === "audio_route") {
+        onAudioRoute(ev, set, get);
+      } else if (ev.type === "audio_stall") {
+        // The native side follows it with a snapshot_invalidated (session.lastAudioStall).
+        const stall = audioStallOf(ev.payload);
+        if (stall) set({ audioStall: stall });
+      } else if (ev.type === "audio_stall_recovered") {
+        // The audio came back by itself: the notice stops asking for a restart.
+        const id = audioStallRecoveredIdOf(ev.payload);
+        const live = get().audioStall;
+        if (id && live?.id === id) set({ audioStall: { ...live, recovered: true } });
       } else if (ev.type === "spectrum") {
         onSpectrum(ev, set);
       } else if (ev.type === "plugin_scan_progress") {
@@ -712,7 +782,7 @@ export const useStore = create<State>((set, get, api) => ({
     await get().refreshRemote();
   },
 
-  setPxPerSec: (v) => set({ pxPerSec: Math.max(20, Math.min(400, v)) }),
+  setPxPerSec: (v) => set({ pxPerSec: clampPxPerSec(v) }),
   // 12px/beat ≈ a whole 8-bar loop in view; 160 puts 1/32 notes ~5px apart.
   setPianoRollBeatPx: (v) => set({ pianoRollBeatPx: Math.max(12, Math.min(160, v)) }),
   setTool: (t) => set({ tool: t }),
@@ -798,7 +868,10 @@ export const useStore = create<State>((set, get, api) => ({
   },
 
   pasteClipboard: async () => {
-    const { clipboard, selectedTrackId, snapshot } = get();
+    const { clipboard, snapshot } = get();
+    // With the Master row selected there is no selected track: clips paste onto the track
+    // they were copied from, never onto the hidden selection.
+    const selectedTrackId = targetTrackId(get());
     if (!clipboard || clipboard.clips.length === 0) return;
     const at = get().transport.position;
     const trackExists = (id: string) => !!snapshot?.tracks.some((t) => t.id === id);
@@ -839,14 +912,24 @@ export const useStore = create<State>((set, get, api) => ({
   runAtomic: async (label, body) => {
     const exec = get().exec;
     const opened = (await exec("batch_begin", { name: label }))?.ok === true;
+    // Every success clears lastError, batch_end's included, so a refusal in the middle of
+    // the edit is put back at the end: otherwise nothing would say why a clip stayed put.
+    let refused: string | null = null;
+    const noting: State["exec"] = async (command, args) => {
+      const res = await exec(command, args);
+      if (res?.ok === false) refused ??= res.error ?? `${command} failed`;
+      return res;
+    };
     try {
-      await body(exec);
+      await body(noting);
     } finally {
       if (opened) await exec("batch_end", {});
+      if (refused) set({ lastError: refused });
     }
   },
 
-  setSelectedTrack: (id) => { set({ selectedTrackId: id }); void get().syncActiveTrack(); },
+  setSelectedTrack: (id) => { set({ selectedTrackId: id, masterSelected: false }); void get().syncActiveTrack(); },
+  selectMaster: () => set({ masterSelected: true }),
   toggleTrackExpanded: (id) => set((s) => {
     const next = new Set(s.expandedTracks);
     if (next.has(id)) next.delete(id); else next.add(id);

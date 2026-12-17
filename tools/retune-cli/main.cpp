@@ -1,7 +1,7 @@
 // MoshRetuneCli — renders a WAV through Mosh AutoTune's engine, for listening.
 //
 //   MoshRetuneCli in.wav out.wav [--root 0..11] [--scale chromatic|major|minor]
-//                 [--retune ms] [--amount 0..1] [--range cents] [--glide 0..1]
+//                 [--retune ms] [--amount 0..1] [--range cents] [--glide 0..1] [--detune cents]
 //                 [--mix 0..1] [--lookahead ms] [--chunk frames] [--no-trim]
 //
 // The input is summed to mono. The output is mono 32-bit float at the input rate,
@@ -39,7 +39,7 @@ int main (int argc, char* argv[])
     const juce::StringArray args (argv + 1, argc - 1);
     if (args.size() < 2)
         return fail ("usage: MoshRetuneCli in.wav out.wav [--root N] [--scale chromatic|major|minor] [--retune ms] "
-                     "[--amount A] [--range cents] [--glide G] [--mix M] [--lookahead ms] [--chunk N] [--no-trim]");
+                     "[--amount A] [--range cents] [--glide G] [--detune cents] [--mix M] [--lookahead ms] [--chunk N] [--no-trim]");
 
     mosh::moshfx::retune::RetuneSettings settings;
     int chunk = 512;
@@ -58,6 +58,7 @@ int main (int argc, char* argv[])
         else if (key == "--amount") settings.amount = value.getFloatValue();
         else if (key == "--range") settings.maxCorrectionCents = value.getFloatValue();
         else if (key == "--glide") settings.glide = value.getFloatValue();
+        else if (key == "--detune") settings.detuneCents = value.getFloatValue();
         else if (key == "--mix") settings.mix = value.getFloatValue();
         else if (key == "--lookahead") lookaheadMs = value.getFloatValue();
         else if (key == "--chunk") chunk = juce::jmax (1, value.getIntValue());

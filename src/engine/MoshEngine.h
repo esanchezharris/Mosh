@@ -2,12 +2,14 @@
 
 #include <tracktion_engine/tracktion_engine.h>
 #include "engine/LatencyCalibrationRecord.h"
+#include "audio/OutputRoute.h"
 #include <optional>
 
 namespace mosh
 {
 namespace te = tracktion::engine;
 namespace undotrace { class Tracer; }
+class AudioStallWatchdog;
 
 /** Owns the single te::Engine and the current te::Edit for the app lifetime
     (01 §1). Provides lifecycle + access only — it does NOT expose mutation to
@@ -79,6 +81,26 @@ public:
         Normal launch is output-only so macOS never asks for microphone access during
         playback, MIDI editing, or project browsing. Empty means success. */
     juce::String activateAudioInput (const juce::String& requestedInputName = {});
+
+    /** Would opening `outputName` as the output answer within the AUD-017 bound? Runs the
+        same child-process probe as the launch and the input open, on the setup that is open
+        now with only the output changed. Empty means it opened; otherwise the reason. For
+        an open nobody asked for (putting the chosen output back when it reappears): a
+        Bluetooth device can be listed before it can be opened, and an unbounded open on the
+        message thread is the AUD-017 freeze. */
+    juce::String probeOutputOpen (const juce::String& outputName);
+    /** The bounded open has timed out on `outputName` in this process (at launch / Retry,
+        under the output the launch setup named, or in probeOutputOpen): nothing opens it
+        again unasked. Per device: a timeout on one output says nothing about another.
+        Cleared for a name by a launch-path open of it that answers, and by
+        outputOpenedByHand. */
+    bool outputOpenTimedOut (const juce::String& outputName) const
+    {
+        return timedOutOutputs.contains (outputName);
+    }
+    /** set_audio_device opened `outputName` because the user picked it: whatever its open
+        did earlier in this run, it works now, and may be put back when it returns. */
+    void outputOpenedByHand (const juce::String& outputName)   { timedOutOutputs.opened (outputName); }
     /** LAT-001 — measured round-trip latency calibration (ported from Moshpit M005/M006).
         A CalibrationRecord is MACHINE state (session/latency-calibration.json), never
         project intent. Tracktion already compensates the device-REPORTED input+output
@@ -101,12 +123,24 @@ public:
     juce::File  latencyCalibrationFile() const { return session.getChildFile ("latency-calibration.json"); }
 
     juce::File sessionDir() const { return session; }
+    /** Where audio-stall reports go (AudioStallWatchdog): ~/Library/Mosh/logs for the
+        owner's own session; MOSH_LOGS_DIR when set; otherwise the harness session's own
+        logs folder, so a harness never writes the owner's library. */
+    juce::File logsDir() const;
+    /** The audio-stall watchdog: present whenever audio was requested (never headless). */
+    AudioStallWatchdog* stallWatchdog() { return stallWatchdogPtr.get(); }
+    /** True only for the GUI's own session (~/Library/Mosh/session). Every harness,
+        selftest and script engine is isolated and must keep off the owner's machine-wide
+        libraries (see MoshOps::presetsUserRoot). */
+    bool isOwnerSession() const { return ownerSession; }
     juce::File editFile()   const { return editPath; }
 
     /** Where PluginHost persists the plugin catalog, block reasons and scan pedal, and
         the read-only dir a not-yet-written catalog is seeded from (empty when this
         engine owns the machine-wide copy). See sessionpaths::resolvePluginStateDirs. */
     juce::File pluginStateDir() const { return pluginStateDirectory; }
+    /** The plug-in hosting setting (inProcess | sandboxEffects), one line of text. */
+    juce::File pluginHostingFile() const { return pluginStateDirectory.getChildFile ("plugin-hosting.txt"); }
     juce::File pluginSeedDir()  const { return pluginSeedDirectory; }
 
     /** Attach the Edit to the audio device so the transport can play (01 §5). */
@@ -260,11 +294,14 @@ private:
     std::unique_ptr<te::Edit>   editPtr;
     // MOSH_UNDO_TRACE only (engine/UndoTrace.h): follows the live Edit via wireEditResolvers.
     std::unique_ptr<undotrace::Tracer> undoTracer;
+    std::unique_ptr<AudioStallWatchdog> stallWatchdogPtr;   // friends round 2: see audio/AudioStallWatchdog.h
+    void createStallWatchdog();
     // Borrowed (non-owning) pointer to the MoshEngineBehaviour the Engine owns —
     // typed as the base here because the concrete type is anonymous-namespace-local
     // to MoshEngine.cpp. Lets the PRF-001 accessors mutate its audioThreads atomic.
     te::EngineBehaviour*        behaviourPtr = nullptr;
     juce::File session;
+    bool ownerSession = false;
     juce::File editPath;
     juce::File pluginStateDirectory;
     juce::File pluginSeedDirectory;
@@ -291,6 +328,7 @@ private:
     bool       inputsConfigured = false;   // one-time wave-input enablement latch (audio-only)
     juce::String preferredInputDeviceName;
     juce::String audioError;
+    audio::TimedOutOutputs timedOutOutputs;      // outputs whose bounded open timed out (launch, Retry, probeOutputOpen)
 
     // LAT-001 — see latencyCalibration(). Loaded lazily on first use so the ctor's
     // session-dir setup order is untouched.

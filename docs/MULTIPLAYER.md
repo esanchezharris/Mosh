@@ -29,7 +29,8 @@ The split is enforced in one place — `LockManager::classify()`
 - **Playback, level meters** — local audio, never networked.
 - **Undo / redo** — each person has their own undo stack.
 - **File I/O & project lifecycle** — `save`, `reload`, `save_as`, `new_project`,
-  `open_project`, `export_audio`.
+  `open_project`, `export_audio`, `rename_project` (refused while a session is shared:
+  the song's folder is the stem base both sides use).
 - **Machine prefs** — audio device, buffer size, plugin catalog/scan, `open_plugin_editor`.
 
 **SYNCED — published to your peer:**

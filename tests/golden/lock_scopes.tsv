@@ -62,9 +62,12 @@ create_section	SessionGlobal
 create_track	SessionGlobal
 crop_clip	Clip
 delete_time_range	SessionGlobal
+delete_track_preset	Unguarded
+detect_clip_analysis	Unguarded
 detect_clip_bpm	Unguarded
 disable_track_meter	Unguarded
 discard_recovery	SessionGlobal
+dismiss_audio_stall	Unguarded
 duplicate_clip	Clip
 edit_annotation	SessionGlobal
 enable_all_meters	Unguarded
@@ -157,6 +160,7 @@ open_project	Unguarded
 open_recent	SessionGlobal
 open_without_plugins	Unguarded
 paste_clip	Track
+preview_scale	Unguarded
 promote_lora_checkpoint	Unguarded
 promote_take_region	Clip
 quantize_notes	Clip
@@ -185,6 +189,7 @@ remove_time_sig_change	SessionGlobal
 remove_track	Track
 rename_bus	SessionGlobal
 rename_clip	Clip
+rename_project	Unguarded
 rename_section	SessionGlobal
 rename_track	Track
 render_ahead_arm	Clip
@@ -201,6 +206,7 @@ resolve_note_overlaps	Clip
 retry_audio_device	Unguarded
 save	Unguarded
 save_as	Unguarded
+save_track_preset	Unguarded
 set_audio_device	Unguarded
 set_audio_threads	Unguarded
 set_automation_point	Track
@@ -214,6 +220,7 @@ set_clip_reverse	Clip
 set_clip_warp	Clip
 set_count_in	SessionGlobal
 set_current_take	Track
+set_default_track_preset	Unguarded
 set_drum_lane	Track
 set_drum_pad	Track
 set_input_monitor	Track
@@ -271,3 +278,6 @@ ungroup_track	SessionGlobal
 update_issue	Unguarded
 write_automation_curve	Track
 write_clip_gain_curve	Clip
+restart_master_plugin	Unguarded
+restart_plugin	Unguarded
+set_plugin_hosting	Unguarded

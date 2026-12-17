@@ -16,7 +16,8 @@ export const SETTLE_MS = 300;
  *    the control follows the pointer without waiting for a round trip;
  *  - `update` sends at most once per animation frame, always with the drag's gesture id,
  *    so a whole drag is ONE undo step in the engine;
- *  - `end` sends the last value at once and keeps `live` for SETTLE_MS;
+ *  - `begin` returns the drag's gesture id, or takes an earlier one to join its undo step;
+ *  - `end` sends the last value at once and keeps `live` for SETTLE_MS (or as long as asked);
  *  - `nudge` is for keys and the wheel: a burst of nudges within 600 ms shares one gesture
  *    (one undo step per burst, not per key repeat). */
 export function useDragSend<T>(send: (value: T, gesture: string) => void) {
@@ -36,9 +37,10 @@ export function useDragSend<T>(send: (value: T, gesture: string) => void) {
     if (p && gesture.current) sendRef.current(p.v, gesture.current);
   }, []);
 
-  const begin = useCallback(() => {
+  const begin = useCallback((id: string = newGestureId()) => {
     if (settle.current) { clearTimeout(settle.current); settle.current = null; }
-    gesture.current = newGestureId();
+    gesture.current = id;
+    return id;
   }, []);
 
   const update = useCallback((v: T) => {
@@ -48,13 +50,22 @@ export function useDragSend<T>(send: (value: T, gesture: string) => void) {
     if (frame.current === null) frame.current = raf(flush);
   }, [flush]);
 
-  const end = useCallback(() => {
+  const end = useCallback((settleMs = SETTLE_MS) => {
     if (frame.current !== null) { cancelRaf(frame.current); frame.current = null; }
     flush();
     gesture.current = null;
     if (settle.current) clearTimeout(settle.current);
-    settle.current = setTimeout(() => { settle.current = null; setLive(null); }, SETTLE_MS);
+    settle.current = setTimeout(() => { settle.current = null; setLive(null); }, settleMs);
   }, [flush]);
+
+  /** Let go without sending: show the engine's value again. */
+  const cancel = useCallback(() => {
+    if (frame.current !== null) { cancelRaf(frame.current); frame.current = null; }
+    if (settle.current) { clearTimeout(settle.current); settle.current = null; }
+    pending.current = null;
+    gesture.current = null;
+    setLive(null);
+  }, []);
 
   const nudge = useCallback((v: T) => {
     const now = Date.now();
@@ -68,5 +79,5 @@ export function useDragSend<T>(send: (value: T, gesture: string) => void) {
     if (settle.current) clearTimeout(settle.current);
   }, []);
 
-  return { live, begin, update, end, nudge };
+  return { live, begin, update, end, cancel, nudge };
 }

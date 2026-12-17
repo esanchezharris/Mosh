@@ -1,6 +1,8 @@
 # Moshi phone pad
 
-The local phone pad uses the DAWN companion design and a typed version-1 API.
+The local phone pad wears the V3 look (dark, lime colorway only; see
+[DESIGN.md](DESIGN.md)) and uses a typed version-1 API. The `/web` companion in
+`ui/src/companion` is a different page and keeps its own look.
 `ui/phonepad-dist/index.html` is the complete embeddable page; it has no
 external assets or runtime package/CDN requests. Mosh stages it into the app
 bundle as `pad.html` and serves it as `text/html` at public `GET /pad`.
@@ -14,6 +16,11 @@ npm run build:phonepad
 npm test -- phonepad
 npm run test:phonepad
 ```
+
+`npm test -- phonepad` includes `tests/v3Parity.test.ts`, which compares the colours
+copied into `src/styles.css` with `ui/src/v3/tokens.css`. `npm run test:phonepad`
+includes computed-style checks of the look at 375x812 and 375x635
+(`tests/visual.spec.ts`).
 
 `package.json` pins the directly used versions. Chrome is required for the
 browser suite. Its HTTP fixtures bind ephemeral loopback ports; they never

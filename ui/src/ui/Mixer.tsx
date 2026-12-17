@@ -2,7 +2,7 @@
 // a master strip. Every control is a command on the seam. (Sends / groups /
 // returns / routing from the legacy Mixer are deferred to a later pass.)
 
-import { useStore } from "../store";
+import { targetTrackId, useStore } from "../store";
 import type { Snapshot, Track } from "../types";
 import { Moshi } from "./Moshi";
 
@@ -31,7 +31,8 @@ export function Mixer({ snapshot, showMoshi = true }: { snapshot: Snapshot; show
 
 function Strip({ track }: { track: Track }) {
   const exec = useStore((s) => s.exec);
-  const selectedTrackId = useStore((s) => s.selectedTrackId);
+  // No strip shows as selected while V3's Master row is (store.targetTrackId).
+  const selectedTrackId = useStore(targetTrackId);
   const setSelectedTrack = useStore((s) => s.setSelectedTrack);
   const fxCount = (track.plugins ?? []).filter((p) => p.external || p.builtin).length;
   const selected = selectedTrackId === track.id;

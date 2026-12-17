@@ -4,6 +4,8 @@
 #include "moshops/RecoveryIds.h"
 #include "files/DirectoryListing.h"
 #include "MoshOpsInternal.h"
+#include "LoopRecordTarget.h"
+#include "RecordingLanding.h"
 #include "AgentMemoryStore.h"
 #include "DrumPattern.h"
 #include "AutomationMode.h"
@@ -69,6 +71,7 @@ namespace
             || dynamic_cast<MoshOTTPlugin*> (&plugin) != nullptr
             || dynamic_cast<MoshSoftClipPlugin*> (&plugin) != nullptr
             || dynamic_cast<MoshXFeedbackPlugin*> (&plugin) != nullptr
+            || dynamic_cast<MoshGatePlugin*> (&plugin) != nullptr
             || dynamic_cast<MoshAutoTunePlugin*> (&plugin) != nullptr)
             return parameter.getValueRange();
 
@@ -359,6 +362,7 @@ MoshOps::MoshOps (MoshEngine& engineToUse)
     initTxnLedger();                          // FS-B2a — surface a crash-orphaned agent transaction
     initAgentRequests();
     pluginHost.initialise();                 // formats + curated VST3 scan
+    mosh::sandbox::setStateListener ([this] (juce::AudioPluginInstance& inst) { onSandboxStateChanged (inst); });
     previewFormats.registerBasicFormats();   // audition (file preview) reader formats
     // Live-note audition: we ARE the wasted-message listener, registered for our whole
     // lifetime and read around each individual injection (see MoshOps.Live.cpp).
@@ -430,11 +434,15 @@ MoshOps::MoshOps (MoshEngine& engineToUse)
             runOrHoldMpApply ([this, msg] { cmdMpApplyStructural (msg); });
         });                                                                             // structural
     refreshMpStemDir();
+    wireAudioStallWatchdog();
 }
 
 MoshOps::~MoshOps()
 {
+    mosh::sandbox::setStateListener ({});
     eventSink = {};
+    unwireAudioStallWatchdog();   // the watchdog lives in the engine, which outlives this
+    destroyOutputRouteWatcher();   // HAL listeners + the device-manager listener, before anything else goes
     cancelDirectRenders ("Application closing; inference may continue.");
     restoreDirectAuditions();
     eng.beforePersist = {};
@@ -450,6 +458,7 @@ MoshOps::~MoshOps()
     unregisterAllMeterClients();
     if (previewWired) adm().removeAudioCallback (&previewPlayer);   // stop audio-thread access first
     stopAudition();
+    unwireScalePreview();
     // Silence anything the keyboard/piano roll left sounding, then detach the listener.
     // Order matters: releaseAllVoices injects, which can call back into us, so we must
     // still be registered while it runs — and must not stay registered on the Edit, which
@@ -471,11 +480,27 @@ void MoshOps::timerCallback()
         emit ("transport", transportToVar());
     wasPlaying = playing;
 
+    // A Booth pass that some OTHER stop ended -- Tracktion's own stopIfRecording, a device
+    // that went away -- leaves loopCurrent_ naming a capture that is gone. Commands forget
+    // it when they next run (loopForgetStaleCapture); doing it here too means the Booth, the
+    // quick-record strip and the phone stop showing a pass the moment it stops existing,
+    // without waiting for a button. Never inside a command: loopFinalizeCapture stops the
+    // transport before it clears the pass, and a command that services the message loop
+    // (a render waiting on its sources) must not have the pass pulled from under it.
+    if (execDepth_ == 0 && loopForgetStaleCapture())
+    {
+        emit ("loop", loopStateVar());
+        emitSnapshotInvalidated();
+    }
+
     // Live-note safety net. Force-release any voice past its own TTL — which covers both
     // a blip's short lifetime and a held note whose note-off never arrived (WebView crash,
     // frozen page, dropped event). Running it here means it lives in the native process
     // and survives anything the UI does; it is a no-op when nothing is held.
     sweepStuckVoices();
+
+    // "Hear the scale" ends with the transport: stopped, jumped, or the scale has played.
+    tickScalePreview();
 
     // LAT-001 — finish a calibration sweep that the audio thread has completed.
     pollLatencyCalibration();
@@ -487,6 +512,14 @@ void MoshOps::timerCallback()
     // this is a bool test on every tick after the first.
     if (eng.hasAudio())
         ensureKeyboardInputDevice();
+
+    // Speakers or headphones, and the output the user chose (MoshOps.AudioRoute.cpp). The
+    // watcher is built on the first tick of a session that asked for audio -- never
+    // headless -- and a restore that a take or a command put off is retried here.
+    if (eng.audioRequested())
+        ensureOutputRouteWatcher();
+    if (outputRestorePending_ && execDepth_ == 0)
+        restoreIntendedOutputIfDue();
 
     // Lane A — drive the render-ahead scheduler off the transport clock while a Live clip plays.
     // Gated on hasAudio() so headless --selftest (which never arms it) is untouched.
@@ -605,6 +638,29 @@ void MoshOps::timerCallback()
         hadPluginMeters = any;
     }
 
+    // The take being recorded, drawn as it grows: the "rec_wave" rail (MoshOps.RecWave.cpp).
+    // Void -- so nothing is emitted -- whenever nothing records.
+    if (auto frame = recWaveFrame(); ! frame.isVoid())
+        emit ("rec_wave", frame);
+
+    // An input that arrived with no command (a context rebuilt on its own) gets the monitor
+    // mode that was waiting for it; the snapshot's `monitor` changes, so say so.
+    if (execDepth_ == 0 && flushQueuedMonitorModes())
+        emitSnapshotInvalidated();
+
+    // The loop's count-in ends at the downbeat, with no command to say so: say it here.
+    {
+        const bool countingIn = loopCurrent_.active
+            && recording::loopInCountIn (transport.isRecording(), transport.getPosition().inSeconds(),
+                                         loopQnToSeconds (loopCurrent_.entryQn));
+        if (recording::loopCountInJustEnded (loopCountingInLastTick_, countingIn))
+        {
+            emit ("loop", loopStateVar());
+            emitSnapshotInvalidated();
+        }
+        loopCountingInLastTick_ = countingIn;
+    }
+
     // Master spectral feed (Moshi reactivity). Only live with a real playback context
     // (an audio device) — headless / --selftest has none, so the tap is NEVER inserted
     // and the edit state is untouched. One zero on the play→stop edge so Moshi settles.
@@ -714,20 +770,25 @@ juce::var MoshOps::execute (const juce::var& command)
             return early;   // refused or replayed: no dispatch, no mutation, no journal
     }
 
-    // A panel drag's undo window (set_plugin_param / set_plugin_state with a `gesture`)
+    // A panel drag's undo window (set_plugin_param / set_plugin_state /
+    // set_master_plugin_param with a `gesture`)
     // ends at the next command that is not a read, and its step is closed then: some
     // commands open no transaction of their own (stop_recording lands its take through
     // the Edit's UndoManager), and their writes must not join the drag's step.
     if (outermost)
     {
         const auto name = command.getProperty ("command", var()).toString();
-        if (name != "set_plugin_param" && name != "set_plugin_state" && ! txnsafe::isReadOnlyDuringTransaction (name))
+        if (name != "set_plugin_param" && name != "set_plugin_state" && name != "set_master_plugin_param"
+            && ! txnsafe::isReadOnlyDuringTransaction (name))
             endGestureWindow (true);
     }
 
     prepareDirectCommand (command);
     auto result = executeImpl (command);
     pollDirectRenders();
+    // A queued monitor mode whose track got its input during this command (see the method).
+    if (outermost)
+        flushQueuedMonitorModes();
 
     if (outermost)
         txnPostDispatch (result);
@@ -896,6 +957,7 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "reload")            return cmdReload (args);
     if (name == "recover_session")   return cmdRecoverSession (args);   // A3 — replay the crash tail
     if (name == "discard_recovery")  return cmdDiscardRecovery (args);  // A3 — drop the crash tail
+    if (name == "dismiss_audio_stall") return cmdDismissAudioStall (args);  // friends round 2 — the stall notice
     if (name == "open_without_plugins") return cmdOpenWithoutPlugins (args);  // FS-T2 — plugin-crash safe mode
     if (name == "add_render_layer")  return cmdAddRenderLayer (args);
     if (name == "move_clip")         return cmdMoveClip (args);
@@ -920,6 +982,7 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "set_clip_warp")     return cmdSetClipWarp (args);
     if (name == "stretch_clip")      return cmdStretchClip (args);
     if (name == "detect_clip_bpm")   return cmdDetectClipBpm (args);
+    if (name == "detect_clip_analysis") return cmdDetectClipAnalysis (args);
     if (name == "duplicate_clip")    return cmdDuplicateClip (args);
     if (name == "delete_time_range") return cmdDeleteTimeRange (args);
     if (name == "insert_time")       return cmdInsertTime (args);      // CAP-CLP-017
@@ -989,6 +1052,9 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "list_presets")      return cmdListPresets (args);
     if (name == "load_preset")       return cmdLoadPreset (args);
     if (name == "apply_track_preset") return cmdApplyTrackPreset (args);
+    if (name == "save_track_preset") return cmdSaveTrackPreset (args);
+    if (name == "delete_track_preset") return cmdDeleteTrackPreset (args);
+    if (name == "set_default_track_preset") return cmdSetDefaultTrackPreset (args);
     if (name == "assign_sample")     return cmdAssignSample (args);
     if (name == "set_drum_lane")     return cmdSetDrumLane (args);
     if (name == "set_drum_pad")      return cmdSetDrumPad (args);
@@ -1013,6 +1079,9 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     if (name == "set_track_automation_mode") return cmdSetTrackAutomationMode (args);
     if (name == "write_automation_curve")    return cmdWriteAutomationCurve (args);
     if (name == "open_plugin_editor")return cmdOpenPluginEditor (args);
+    if (name == "restart_plugin")    return cmdRestartPlugin (args);
+    if (name == "restart_master_plugin") return cmdRestartMasterPlugin (args);
+    if (name == "set_plugin_hosting") return cmdSetPluginHosting (args);
     if (name == "add_midi_clip")     return cmdAddMidiClip (args);
     if (name == "add_drum_pattern")  return cmdAddDrumPattern (args);
     if (name == "transcribe_clip")   return cmdTranscribeClip (args);
@@ -1068,11 +1137,14 @@ juce::var MoshOps::executeImpl (const juce::var& command)
     // Live note audition (MoshOps.Live.cpp) — transient, like the two above: no
     // transaction, no log line, no snapshot event. See that file's header for why.
     if (name == "audition_note")     return cmdAuditionNote (args);
+    // "Hear the scale" (MoshOps.ScalePreview.cpp) — transient the same way.
+    if (name == "preview_scale")     return cmdPreviewScale (args);
     if (name == "all_notes_off")     return cmdAllNotesOff (args);
     if (name == "new_project")       return cmdNewProject (args);
     if (name == "open_project")      return cmdOpenProject (args);
     if (name == "open_recent")       return cmdOpenRecent (args);
     if (name == "save_as")           return cmdSaveAs (args);
+    if (name == "rename_project")    return cmdRenameProject (args);
     if (name == "set_project_settings") return cmdSetProjectSettings (args);
     if (name == "set_key")           return broadcastStructuralIfActive (name, args, cmdSetKey (args));
     if (name == "set_count_in")      return broadcastStructuralIfActive (name, args, cmdSetCountIn (args));
@@ -1153,12 +1225,49 @@ std::vector<juce::String> MoshOps::lockKeysFor (LockManager::Scope scope,
 
     if (scope == Scope::Track)
     {
+        // import_clip / import_clip_data {newTrack:true} create a track: structural, so
+        // the peer's session lock decides it, exactly as it decides create_track.
+        if (LockManager::createsTrack (command, args))
+        {
+            keys.push_back (LockManager::sessionKey());
+            return keys;
+        }
+        // The same two commands with NO trackId (legacy) land on the first audio track,
+        // or create one when there is none: guard what they will actually touch.
+        if ((command == "import_clip" || command == "import_clip_data")
+            && args.getProperty ("trackId", var()).toString().isEmpty())
+        {
+            auto tracks = te::getAudioTracks (eng.edit());
+            if (tracks.isEmpty()) keys.push_back (LockManager::sessionKey());
+            else                  addTrackKey (tracks.getFirst());
+            return keys;
+        }
         if (auto* trackIds = args.getProperty ("trackIds", var()).getArray())
             for (const auto& trackId : *trackIds)
                 addTrackKey (findTrack (trackId.toString()));
         if (auto* t = findTrack (args.getProperty ("trackId", var()).toString()))
         {
             addTrackKey (t);
+            // set_track_input on either lane of the vocal loop's Lead / Takes pair writes
+            // the choice on BOTH lanes and retargets whichever records, so a peer's lock on
+            // the other lane has to refuse it too.
+            // A MIDI controller is never mirrored (planTrackInputPair), so it does not
+            // answer to the other lane's lock.
+            if (command == "set_track_input")
+            {
+                auto* chosen = eng.engine().getDeviceManager().findInputDeviceForID (
+                    args.getProperty ("deviceID", var()).toString());
+                const bool midi = chosen != nullptr && chosen->isMidi();
+                auto* lead = loopLeadTrack();
+                auto* takes = loopTakesTrack();
+                recording::TrackInputPairRequest pairRequest;
+                pairRequest.trackId = t->itemID.toString();
+                pairRequest.leadId  = lead  != nullptr ? lead->itemID.toString()  : juce::String();
+                pairRequest.takesId = takes != nullptr ? takes->itemID.toString() : juce::String();
+                pairRequest.isMidiDevice = midi;
+                if (const auto pair = recording::planTrackInputPair (pairRequest); pair.paired)
+                    addTrackKey (findTrack (pair.partnerId));
+            }
             return keys;
         }
         // Track-scoped composites may target via clipId only (add_drum_pattern) —
@@ -1177,6 +1286,10 @@ std::vector<juce::String> MoshOps::lockKeysFor (LockManager::Scope scope,
         };
         if (auto* c = findClip (args.getProperty ("clipId", var()).toString()))
             addTrackKey (c->getTrack());
+        // move_clip {trackId} lands the clip on ANOTHER track: that track's lock guards
+        // it too (an unresolved trackId adds nothing; the handler refuses it).
+        if (command == "move_clip")
+            addTrackKey (findTrack (args.getProperty ("trackId", var()).toString()));
         if (auto* clipIds = args.getProperty ("clipIds", var()).getArray())
             for (auto& clipId : *clipIds)
                 addClipTrack (clipId);
@@ -1198,6 +1311,7 @@ juce::var MoshOps::cmdUndo (const juce::var& args)
     if (did) { eng.markDirty(); ++editRevision_; }   // edit content changed → needs re-save (gap 1)
     if (did && rackBefore != pluginRackTopology (eng.edit()))
         synchronisePlaybackGraph();
+    if (did) closeEditorsWhosePluginLeft();   // an editor must not outlive its plugin's place
     logLine ("undo", args, did, did ? String() : String ("nothing to undo"), false);
     emitSnapshotInvalidated();
     return okResult ("undo", var (did));
@@ -1212,6 +1326,7 @@ juce::var MoshOps::cmdRedo (const juce::var& args)
     if (did) { eng.markDirty(); ++editRevision_; }   // edit content changed → needs re-save (gap 1)
     if (did && rackBefore != pluginRackTopology (eng.edit()))
         synchronisePlaybackGraph();
+    if (did) closeEditorsWhosePluginLeft();
     logLine ("redo", args, did, did ? String() : String ("nothing to redo"), false);
     emitSnapshotInvalidated();
     return okResult ("redo", var (did));
@@ -1273,6 +1388,7 @@ juce::var MoshOps::cmdJumpToHistory (const juce::var& args)
     }
 
     const int from = txnCursor_;
+    const auto rackBefore = pluginRackTopology (eng.edit());
     int undone = 0, redone = 0;
 
     while (txnCursor_ > destination)
@@ -1292,6 +1408,12 @@ juce::var MoshOps::cmdJumpToHistory (const juce::var& args)
 
     const bool arrived = (txnCursor_ == destination);
     if (undone > 0 || redone > 0) { eng.markDirty(); ++editRevision_; }
+    if (undone > 0 || redone > 0)
+    {
+        if (rackBefore != pluginRackTopology (eng.edit()))
+            synchronisePlaybackGraph();
+        closeEditorsWhosePluginLeft();
+    }
 
     logLine ("jump_to_history", args, arrived,
              arrived ? String() : String ("the undo history moved while jumping"), false);
@@ -3617,6 +3739,10 @@ juce::var MoshOps::snapshot()
         u->setProperty ("ids", ids);
         session->setProperty ("unresolvedTransactions", var (u));
     }
+    // Friends round 2 — an audio stall the producer has not dismissed (this run's or a
+    // previous one's): the newest audio-stalls.jsonl entry without an ack. Additive.
+    if (const auto stall = pendingAudioStall(); stall.isObject())
+        session->setProperty ("lastAudioStall", stall);
     if (eng.inSafeMode())
         session->setProperty ("safeModeActive", true);
     if (eng.wasPluginCrashSuspected())
@@ -3807,6 +3933,7 @@ juce::var MoshOps::snapshot()
     // reading this never runs python, so a fresh Mac can't be shown the developer-tools
     // dialog by a snapshot. The UI hides generative surfaces until state is "on".
     root->setProperty ("aiTools", probeAiTools().toVar());
+    root->setProperty ("pluginHosting", pluginHostingToVar());   // sandbox design §7, additive
 
     // Aux buses (Wave 8) — one entry per AuxReturn-carrying track.
     Array<var> buses;
@@ -3961,6 +4088,30 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
             if (! in->hasProperty ("name"))
                 if (auto mi = dm.findMidiInputDeviceForID (chosenID))
                 { in->setProperty ("name", mi->getName()); in->setProperty ("kind", "midi"); }
+            // `applied`: is the choice LIVE -- does an instance of that device feed this
+            // track right now? On a Lead / Takes pair the microphone sits on whichever lane
+            // records, so the other lane's choice is applied through its partner. False
+            // headless and whenever the device is absent: the choice is stored, not active.
+            {
+                auto feeds = [this, &chosenID] (te::AudioTrack* lane)
+                {
+                    if (lane != nullptr)
+                        for (auto* inst : eng.edit().getAllInputDevices())
+                            if (inst != nullptr && inst->getInputDevice().getDeviceID() == chosenID
+                                && te::isOnTargetTrack (*inst, *lane, 0))
+                                return true;
+                    return false;
+                };
+                bool applied = feeds (&t);
+                if (! applied)
+                {
+                    auto* lead = loopLeadTrack();
+                    auto* takes = loopTakesTrack();
+                    if (lead != nullptr && takes != nullptr && lead != takes && (&t == lead || &t == takes))
+                        applied = feeds (&t == lead ? takes : lead);
+                }
+                in->setProperty ("applied", applied);
+            }
             o->setProperty ("input", var (in));
         }
     }
@@ -4069,7 +4220,12 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
     // three default false/"automatic"/false. Monitor mode is read off the shared
     // InputDevice behind the instance (per-device, surfaced per-track).
     {
-        bool armed = false; juce::String monitor = "automatic"; bool hasInput = false;
+        bool armed = false; bool hasInput = false;
+        using MonitorMode = te::InputDevice::MonitorMode;
+        std::optional<MonitorMode> ownMode, queuedMode, partnerMode;
+        // No input feeds the track yet: a mode asked for meanwhile is what it will have.
+        if (const auto queued = queuedMonitorModeFor (t))
+            queuedMode = (MonitorMode) *queued;
         juce::String inputType = "wave"; juce::String midiInputName;
         for (auto* inst : eng.edit().getAllInputDevices())
             if (inst != nullptr && te::isOnTargetTrack (*inst, t, 0))
@@ -4077,13 +4233,7 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
                 hasInput = true;
                 armed    = inst->isRecordingEnabled (t.itemID);
                 auto& dev = inst->getInputDevice();
-                switch (dev.getMonitorMode())
-                {
-                    case te::InputDevice::MonitorMode::off:       monitor = "off"; break;
-                    case te::InputDevice::MonitorMode::on:        monitor = "on"; break;
-                    case te::InputDevice::MonitorMode::automatic: monitor = "automatic"; break;
-                    default:                                      monitor = "automatic"; break;
-                }
+                ownMode = dev.getMonitorMode();
                 // CTL-001 — let the UI label a MIDI-driven instrument track vs a wave
                 // recording track (the routed input device family + its name).
                 if (dev.isMidi())
@@ -4093,6 +4243,28 @@ juce::var MoshOps::trackToVar (te::AudioTrack& t, int index)
                 }
                 break;
             }
+        // The vocal loop's Lead and Takes lanes are ONE microphone that sits on one lane at a
+        // time. The lane it is not on has no instance of its own, and the default would say
+        // "automatic" while the singer has Hear off on the other lane -- the speaker guard
+        // then "mutes" it and turns Hear ON when the headphones return, and the Booth's
+        // switch stays lit. Its mode is the microphone's: read it through the partner, the
+        // way set_input_monitor writes it.
+        if (! hasInput && ! queuedMode.has_value())
+            if (auto* partner = loopPairPartner (t))
+                for (auto* inst : eng.edit().getAllInputDevices())
+                    if (inst != nullptr && ! inst->getInputDevice().isMidi() && te::isOnTargetTrack (*inst, *partner, 0))
+                    {
+                        partnerMode = inst->getInputDevice().getMonitorMode();
+                        break;
+                    }
+        juce::String monitor = "automatic";
+        switch (recording::reportedMonitorMode (ownMode, queuedMode, partnerMode, MonitorMode::automatic))
+        {
+            case MonitorMode::off:       monitor = "off"; break;
+            case MonitorMode::on:        monitor = "on"; break;
+            case MonitorMode::automatic: monitor = "automatic"; break;
+            default:                     monitor = "automatic"; break;
+        }
         if (const auto col = t.state.getProperty (ids::trackColour, var()).toString(); col.isNotEmpty())
             o->setProperty ("color", col);       // "#rrggbb" — absent means the type default
         // CAP-TRK-002 (#613) — the chosen icon NAME; absent means the type's default glyph.
@@ -4375,6 +4547,12 @@ juce::var MoshOps::transportToVar()
     o->setProperty ("looping", transport.looping.get());
     o->setProperty ("loopStart", loop.getStart().inSeconds());
     o->setProperty ("loopEnd", loop.getEnd().inSeconds());
+    // Friends round 2 (additive): where play starts / where Stop returns. While playing or
+    // recording that is the insert marker; stopped, play starts at the playhead, so the
+    // playhead is the truthful answer (a Shift+Space, to_end or recorded-take stop leaves
+    // the playhead away from the old marker). Rides the snapshot and the "transport" event.
+    o->setProperty ("startMarker", (transport.isPlaying() || transport.isRecording())
+                                       ? insertMarkerSec : transport.getPosition().inSeconds());
     return var (o);
 }
 
@@ -4520,10 +4698,15 @@ void MoshOps::emitProjectReplaced (const juce::String& reason)
     // loop_state naming a pass that no longer exists.
     loopCurrent_ = {};
     loopAuditionedId_.clear();
+    stopScalePreview();   // its schedule was in the old Edit's time
+    // The insert marker was a time in the OLD Edit; the new one starts at its own zero.
+    insertMarkerSec = 0.0;
+    playStartedViaContinue = false;
     // 2026-09-24 finding c — a set_input_monitor deferred against the OLD Edit's recording
     // is meaningless once that Edit is gone: drop it rather than applying a stale intent to
     // whatever the new project's input devices happen to be.
     pendingMonitorModes_.clear();
+    queuedMonitorModes_.clear();
     txnFingerprintRevision_ = -1;
     auto* payload = new DynamicObject();
     payload->setProperty ("projectReplaced", true);
@@ -4734,6 +4917,26 @@ bool MoshOps::isReplayableCommand (const juce::String& name) const
 void MoshOps::appendRecoveryJournal (const juce::String& name, const juce::var& args, const juce::var& result)
 {
     if (! (bool) result.getProperty ("ok", false)) return;     // only successful commands
+
+    // A dropped file (import_clip_data) is journaled as the import_clip it amounts to once
+    // its bytes are on disk: the file the engine wrote under imports/ (never the base64),
+    // with the same target (trackId or newTrack), start and name. Replay re-inserts that
+    // file where the drop put it; copyIntoImports leaves a file already in imports/ alone.
+    if (name == "import_clip_data")
+    {
+        const auto file = result.getProperty ("data", var()).getProperty ("file", var()).toString();
+        if (file.isEmpty()) return;
+        auto* a = new DynamicObject();
+        a->setProperty ("file", file);
+        a->setProperty ("name", args.getProperty ("name", var()));
+        const auto trackId = args.getProperty ("trackId", var()).toString();
+        if (trackId.isNotEmpty()) a->setProperty ("trackId", trackId);
+        if ((bool) args.getProperty ("newTrack", false)) a->setProperty ("newTrack", true);
+        a->setProperty ("startSeconds", (double) args.getProperty ("start", 0.0));
+        appendRecoveryJournal ("import_clip", var (a), result);
+        return;
+    }
+
     if (! isReplayableCommand (name)) return;
     auto* o = new DynamicObject();
     o->setProperty ("c", name);
@@ -4827,6 +5030,7 @@ juce::var MoshOps::cmdOpenWithoutPlugins (const juce::var& args)
 
     unregisterAllMeterClients();        // old measurers are still valid here; the Edit is about to swap
     endGestureWindow();                 // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();          // an editor holds its plugin; the plugin must not outlive its Edit
     int skipped = 0;
     if (auto refusal = eng.reloadInSafeMode (&skipped); refusal.isNotEmpty())
     {

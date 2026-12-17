@@ -160,6 +160,17 @@ describe("store lifecycle leaks (BH-store)", () => {
     expect(useStore.getState().lastError).toBeNull();
   });
 
+  it("a command refused inside a several-clip edit is still reported after the batch closes", async () => {
+    useStore.setState({ snapshot: null, lastError: null });
+    let error: string | undefined;
+    await useStore.getState().runAtomic("delete clips", async (exec) => {
+      error = (await exec("split_clip", { clipId: "does-not-exist", time: 1 })).error;
+      expect((await exec("enable_all_meters", {})).ok).toBe(true);
+    });
+    expect(error).toBeTruthy();
+    expect(useStore.getState().lastError).toBe(error);
+  });
+
   it("preserves the version banner across a successful command (does not clobber it)", async () => {
     // Engine schema newer than this UI build → a soft version banner that must persist.
     useStore.setState({

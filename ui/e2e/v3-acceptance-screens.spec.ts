@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3Start, enterBooth } from "./helpers";
+import { bootV3Start, enterBooth, nativeMenu } from "./helpers";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -84,16 +84,11 @@ test.describe("V3-feel: every surface in every colorway", () => {
       await expect(page.getByTestId("v3-plugins-pane")).toHaveCount(0);
       await enterBooth(page);
       await expect(page.getByTestId("v3-booth")).toBeVisible();
-      await expect(page.getByTestId("v3-file-menu")).toHaveAttribute("aria-hidden", "true");   // the menu stays mounted…
-      await expect.poll(() => page.getByTestId("v3-file-menu").evaluate((el) => {                // …and fades: wait for the fade
-        const cs = getComputedStyle(el); return cs.visibility === "hidden" || Number(cs.opacity) === 0 || cs.display === "none";
-      })).toBe(true);
       await shot("07-booth");
       await page.getByTestId("v3-booth-studio").click();
       await expect(page.getByTestId("v3-arrangement")).toBeVisible();
 
-      await page.getByTestId("v3-file-trigger").click();
-      await page.getByTestId("v3-open-settings").click();
+      await nativeMenu(page, "open_settings");   // Mosh › Settings… ⌘, (the native menu bar)
       await expect(page.getByTestId("v3-settings")).toBeVisible();
       await shot("08-settings");
     });
@@ -128,6 +123,29 @@ test.describe("V3-feel: every surface in every colorway", () => {
       await shot("13-checklist-set");
     });
   }
+
+  // The first-beat pop-up (DESIGN.md §5: the Settings dialog's chrome around the checklist's
+  // tempo-and-key form). One colorway: the walks above already show that chrome in all four.
+  test("colorway lime: the first-beat pop-up over the workspace", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await bootV3Start(page, { seed: "fresh", colorway: "lime" });
+    await page.getByTestId("v3-check-dismiss").click();
+    await expect(page.getByTestId("v3-checklist")).toHaveCount(0);
+    const lane = (await page.getByTestId("v3-track").first().locator(".lane").boundingBox())!;
+    await page.evaluate(({ x, y }) => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0])], "night drive 88bpm.wav", { type: "audio/wav" }));
+      const el = document.elementFromPoint(x, y) ?? document.body;
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        el.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true, clientX: x, clientY: y }));
+      }
+    }, { x: lane.x + 300, y: lane.y + lane.height / 2 });
+    await expect(page.getByTestId("v3-beat-suggest-line")).toHaveText("Suggested: 88 BPM, F minor.");
+    await expect(page.getByTestId("v3-beat-suggest-accept")).toHaveText("Use 88 BPM, F minor");
+    // The dialog fades in (v3ModalIn): shoot it once it has settled.
+    await expect.poll(() => page.locator(".modal.beat-suggest").evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+    await page.screenshot({ path: join(OUT, "lime-14-beat-suggest.png"), fullPage: false });
+  });
 
   test("the four colorways render four different accents (the screenshots are not the same page in four folders)", async ({ page }) => {
     // Anti-vacuity for the walk above: read each accent fresh here so this test does not

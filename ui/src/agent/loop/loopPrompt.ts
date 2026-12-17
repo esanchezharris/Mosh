@@ -67,10 +67,11 @@ function melodyTaskGuidance(snap: Snapshot | null, query?: string): string {
  *  is not a per-step cost) and passed through unchanged on every step. Omitted ⇒
  *  byte-identical to the pre-M2 shape (same guarantee as buildSystemPrompt). */
 export function buildLoopSystemPrompt(snap: Snapshot | null, query?: string, memory?: string): string {
-  const knowledge = query ? knowledgePromptSection(retrieveCards(query)) : "";
+  const missing = unavailableAgentCommands(snap);
+  const knowledge = query ? knowledgePromptSection(retrieveCards(query, { unavailable: missing })) : "";
   const keyGuidance = inKeyTaskGuidance(snap, query);
   const melodyGuidance = melodyTaskGuidance(snap, query);
-  const parts = [LOOP_PREAMBLE, commandCatalogPrompt(unavailableAgentCommands(snap))];
+  const parts = [LOOP_PREAMBLE, commandCatalogPrompt(missing)];
   if (knowledge) parts.push(knowledge);
   if (memory) parts.push(memory);
   if (keyGuidance) parts.push(keyGuidance);

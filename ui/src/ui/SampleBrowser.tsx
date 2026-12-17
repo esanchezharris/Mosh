@@ -8,12 +8,14 @@ import { useEffect, useRef, useState } from "react";
 import { pickFiles } from "../bridge";
 import { useStore } from "../store";
 import type { DirListing } from "../types";
-import { filterEntries, loadRecents, addRecentSample, importedFilePath, SAMPLE_DND_MIME } from "./sampleBrowserUtil";
+import { filterEntries, loadRecents, addRecentSample, importedFilePath, SAMPLE_DND_MIME, beginSampleDrag, endSampleDrag } from "./sampleBrowserUtil";
 import { IconArrowUp, IconDrum, IconFolder, IconWaveform } from "./icons";
 import { SketchBeatboxDialog } from "./SketchBeatboxDialog";
 import { aiToolsOf } from "../aiTools";
 import { AddSampleFolderButton, SamplePlaces } from "./SampleBrowserPlaces";
 import { SampleThumb } from "./SampleThumb";
+import { importedClip, importTargetForSelection } from "../v3/fileDrop";
+import { notifyAudioImported, offerToBeatStep } from "../v3/beatSuggestStore";
 
 const baseName = (p: string) => p.split("/").pop() ?? p;
 
@@ -25,7 +27,6 @@ export type SampleBrowserProps = { hidePaths?: boolean };
 export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
   const exec = useStore((s) => s.exec);
   const refresh = useStore((s) => s.refresh);
-  const selectedTrackId = useStore((s) => s.selectedTrackId);
   const sketching = useStore((s) => s.sketchingBeatbox);
   // Beatbox → beat needs the optional AI tools; without them the button is not offered.
   const canSketch = useStore((s) => aiToolsOf(s.snapshot).on);
@@ -59,11 +60,26 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
   // Stop any preview when the browser closes (unmounts).
   useEffect(() => () => { void exec("stop_audition"); }, [exec]);
 
-  const onImport = async (file: string) => {
-    const result = await exec("import_clip", { file, trackId: selectedTrackId ?? undefined });
+  const onImport = async (file: string, offerAsBeat = true) => {
+    // While the checklist's Beat step is open, the file is the song's beat: it goes on the
+    // Beat track and the step proposes its tempo and key (no pop-up beside it).
+    if (offerAsBeat && await offerToBeatStep(file, baseName(file))) {
+      setRecents(addRecentSample(file));
+      return;
+    }
+    // The selected track when it can take audio, else a new audio track: never a MIDI or
+    // instrument track, and never "whichever audio track is first" (the workspace's drop
+    // rule, v3/fileDrop.ts).
+    const before = useStore.getState().snapshot;
+    const result = await exec("import_clip", { file, ...importTargetForSelection() });
+    if (!result?.ok) useStore.getState().setLastError(`${baseName(file)} wasn't added: ${result?.error ?? "the import failed"}`);
     const imported = importedFilePath(result);
     if (imported) setRecents(addRecentSample(imported));
     await refresh();
+    // The song's first beat gets the tempo-and-key suggestion, whichever way it came in
+    // (v3/beatSuggestStore.ts). Each chosen file is announced in turn; the first that is a beat raises it.
+    const landed = importedClip(result);
+    if (landed) void notifyAudioImported({ ...landed, fileName: baseName(file), before });
   };
 
   const chooseFiles = async () => {
@@ -73,7 +89,8 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
       title: "Choose audio files",
     });
     if (!picked.ok) return;
-    for (const file of picked.files) await onImport(file);
+    // Of several files only the first can be the checklist's beat; the rest are ordinary imports.
+    for (const [i, file] of picked.files.entries()) await onImport(file, i === 0);
   };
 
   const toggleAudition = (path: string) => async () => {
@@ -85,6 +102,7 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
     e.dataTransfer.setData(SAMPLE_DND_MIME, path);
     e.dataTransfer.setData("text/plain", path);
     e.dataTransfer.effectAllowed = "copy";
+    beginSampleDrag(path);   // drop targets read this during dragover (WebKit hides the MIME)
   };
   const auditionBtn = (path: string) => (
     <button
@@ -167,7 +185,7 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
             <span className="sb-section-count">{Math.min(recents.length, 6)}</span>
           </div>
           {recents.slice(0, 6).map((p) => (
-            <div key={p} className="plugin-row cb-file" draggable onDragStart={onDragStart(p)} title={hidePaths ? baseName(p) : p}>
+            <div key={p} className="plugin-row cb-file" draggable onDragStart={onDragStart(p)} onDragEnd={endSampleDrag} title={hidePaths ? baseName(p) : p}>
               {auditionBtn(p)}
               <span className="sb-row-icon" aria-hidden><IconWaveform size={14} /></span>
               <div className="pr-name sb-row-copy">
@@ -217,6 +235,7 @@ export function SampleBrowser({ hidePaths = false }: SampleBrowserProps) {
                 data-testid="sample-row"
                 draggable
                 onDragStart={onDragStart(f.path)}
+                onDragEnd={endSampleDrag}
                 title="Drag onto a track, or import it directly."
               >
                 {auditionBtn(f.path)}

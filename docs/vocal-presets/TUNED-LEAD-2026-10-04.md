@@ -19,6 +19,10 @@ Why these:
 
 - **AutoTune first**, so the pitch tracker hears the voice before the compressor shapes it.
 - **Chromatic**, because a preset cannot know the song's key. Set Root and Scale per song.
+  Since 2026-12-14 the file's Root and Scale only seed a NEWLY inserted tuner, and only when
+  the song has no key set (a song key set with the key pop-up or `set_key` seeds it instead).
+  Applying Tuned Lead over a track that already has a Mosh AutoTune keeps that AutoTune and
+  its key, and writes only the other settings (contract: "An AutoTune keeps its key").
 - **Look-ahead 0**, so the chain is safe to sing through (about 1.8 ms). Raise it in the
   mix for tighter tuning (see [AUTOTUNE-SCOPE-2026-10-01.md](../AUTOTUNE-SCOPE-2026-10-01.md) §8).
 - **Stages 2 and 3 are Mosh Clean Lead v0 unchanged.** A unit test fails if they drift apart.
@@ -26,7 +30,7 @@ Why these:
 ## What changed to allow it
 
 The preset format (`src/moshops/TrackPreset.h`) now pins a third processor, `moshAutoTune`,
-with all nine of its parameters. Two encodings were added for it:
+with all nine of its parameters (Detune, its tenth, came on 2026-12-15: this schema 1 file does not name it, so a new tuner from it is at 0). Two encodings were added for it:
 
 - `%` values are stored as a 0–1 fraction (amount, mix, glide);
 - root and scale are choices, so a fractional value is an error rather than being rounded.

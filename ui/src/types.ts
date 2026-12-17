@@ -430,13 +430,22 @@ export type MoshFxCut = {
 };
 
 export type MoshFxReadout = {
-  kind: "autotune" | "ott" | "feedback" | "softclip";
+  kind: "autotune" | "ott" | "feedback" | "softclip" | "gate";
   inputHz?: number;
   targetHz?: number;
   correctionCents?: number;
   confidence?: number;
   amount?: number;
   timeMs?: number;
+  /** Mosh OTT ("ott"), additive: Depth 0-1 (the same number as `amount`), Time as a
+   *  percentage of 120 ms, and the upward (0-2) and downward (0-1) strengths. */
+  depth?: number;
+  timePct?: number;
+  upward?: number;
+  downward?: number;
+  /** Mosh Gate ("gate"): its threshold (dBFS) and the gain of the closed gate (dB). */
+  thresholdDb?: number;
+  rangeDb?: number;
   candidates?: MoshFxCut[];
   activeCuts?: MoshFxCut[];
 };
@@ -472,6 +481,9 @@ export type Plugin = {
   // resolved plugin_by_name binding's identity (docs/superpowers/plans/
   // 2026-08-14-moshi-skill-foundry-slice-a-contract-registry.md, Task 2).
   catalogId?: string;
+  /** Out-of-process hosting (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md). Present only on a
+   *  plug-in running in its own helper process; absent = hosted inside Mosh. */
+  sandbox?: PluginSandbox;
 };
 
 /** One Mosh AutoTune's live pitch reading: the 30 Hz "tuner" event, never the snapshot.
@@ -485,6 +497,26 @@ export type TunerReading = {
   targetHz: number;
   confidence: number;
 };
+
+/** One lane's frame on the "rec_wave" event: the next bins of the take being recorded
+ *  there. Never the snapshot. `key` changes when the lane starts a new take; `file` is the
+ *  recording file, which becomes the landed clip's `sourceFile`. */
+export type RecWaveFrame = {
+  trackId: string;
+  key: string;
+  file: string;
+  /** Edit time of bin 0. */
+  startSec: number;
+  /** Edit time the take is punched in at (after any count-in). */
+  punchInSec: number;
+  secPerBin: number;
+  /** Index of the first bin in `bins`. */
+  from: number;
+  bins: [number, number][];
+};
+
+/** A take as far as it has been recorded: every bin received so far, in order. */
+export type LiveTakeWave = Omit<RecWaveFrame, "from">;
 
 /** One non-automatable plugin setting, as the engine publishes it in `Plugin.state`. */
 export type PluginStateValue = {
@@ -510,8 +542,13 @@ export type PluginMeterBase = {
 export type DynamicsMeter = PluginMeterBase & { grDb: number; inDb: number; outDb: number };
 /** Mosh OTT: per band (low, mid, high) the envelope peak and the applied DYNAMIC gain
  *  change (dB; positive lifts, negative cuts; the band's static trim is NOT included), and
- *  whether the output clamp engaged. */
+ *  `clipped`: an output sample went past 0 dBFS since the last frame. The output is not
+ *  clamped there: the over passes to whatever follows. */
 export type OttMeter = PluginMeterBase & { bands: { levelDb: number; gainDb: number }[]; clipped: boolean };
+/** Mosh Gate: the input's sample peak since the previous frame (dBFS, the louder channel,
+ *  floored at -100), the gate's gain (dB, 0 when fully open, down to its Range) and whether
+ *  it is open, both where the last block ended. */
+export type GateMeter = PluginMeterBase & { levelDb: number; gainDb: number; open: boolean };
 /** Mosh X-FDBK: ring candidates and the notches it is cutting right now. */
 export type FeedbackMeter = PluginMeterBase & {
   candidates: { hz: number; score: number }[];
@@ -525,7 +562,7 @@ export type FourOscMeter = PluginMeterBase & { outDb: number; held: number[]; st
  *  note; the panel's own auditions included), the signal the sampler ADDED (out − in) as a
  *  peak in dBFS, and the keys held down. */
 export type SamplerMeter = PluginMeterBase & { outDb: number; held: number[]; hits: { note: number; vel: number }[] };
-export type PluginMeterReading = DynamicsMeter | OttMeter | FeedbackMeter | FourOscMeter | SamplerMeter;
+export type PluginMeterReading = DynamicsMeter | OttMeter | GateMeter | FeedbackMeter | FourOscMeter | SamplerMeter;
 
 export type AvailablePlugin = {
   id: string;
@@ -656,7 +693,11 @@ export type Track = {
   // `kind` distinguishes the two device families, which matters because a track can
   // carry a wave input and a MIDI input at once; absent on a choice stored before the
   // device could be resolved.
-  input?: { deviceID: string; name?: string; kind?: "wave" | "midi" };
+  // `applied` (additive): an instance of that device feeds this track right now — or, on a
+  // vocal loop's Lead / Takes pair, the other lane (the microphone sits on whichever lane
+  // records). False when the choice is stored but not live (device absent, audio off);
+  // absent on an engine that predates it.
+  input?: { deviceID: string; name?: string; kind?: "wave" | "midi"; applied?: boolean };
   output?: { isTrack: boolean; destId?: string; name: string; deviceID?: string };
   // LYR-001 — the per-track lyric sheet (absent ⇒ no sheet; the Lyrics tab shows its
   // empty state). Additive + optional.
@@ -689,6 +730,10 @@ export type Transport = {
   looping: boolean;
   loopStart: number;
   loopEnd: number;
+  /** Friends round 2 (additive): where play starts / where Stop returns, in seconds. The
+   *  engine's insert marker while playing or recording, the playhead when stopped. Absent
+   *  from an older backend: read it as `startMarker ?? position`. */
+  startMarker?: number;
 };
 
 // Current audio-device selection summary (snapshot.audio) — the settings edit form.
@@ -719,6 +764,31 @@ export type AiToolsInstallStatus = {
   sizeEstimateMb: number;
 };
 
+/** Where the open output plays: a loudspeaker the microphone hears, headphones it does
+ *  not, or "unknown" when the hardware does not say (a USB interface, Bluetooth, a
+ *  headless or non-Mac session). Native: src/audio/OutputRoute.h. */
+export type OutputRoute = "speakers" | "headphones" | "unknown";
+
+/** The "audio_route" event: the route or the open output's name changed (headphones
+ *  pulled or plugged back in, a device picked). Not a command, never in the log, and it
+ *  comes WITHOUT a snapshot_invalidated -- the listener does its own one refresh. */
+export type AudioRouteEvent = { outputRoute: OutputRoute; outputDevice: string };
+
+/** What the audio-stall watchdog saw (src/audio/AudioStallWatchdog.h): the audio callback
+ *  stopped coming back ("callback_stuck"), or it ran while the playhead stood still
+ *  ("playhead_stuck"). */
+export type AudioStallKind = "callback_stuck" | "playhead_stuck";
+
+/** The "audio_stall" event, sent once per stall episode with a snapshot_invalidated after
+ *  it. `reportPath` is the report the watchdog wrote. `recovered` is set here (store.ts) when
+ *  the "audio_stall_recovered" event {id} for it arrives: the audio came back by itself. */
+export type AudioStallEvent = { id: string; kind: AudioStallKind; reportPath: string; sinceMs: number; recovered?: boolean };
+
+/** snapshot.session.lastAudioStall: the newest stall nobody dismissed, this run's or a
+ *  previous one's (dismiss_audio_stall acknowledges it). `suspects` are the third-party
+ *  plugins that were in the song; `recovered` is true once that episode ended. */
+export type AudioStallInfo = AudioStallEvent & { at: string; suspects?: string[] };
+
 export type AudioSelection = {
   type: string;
   outputDevice: string;
@@ -728,6 +798,11 @@ export type AudioSelection = {
   requestedOutputDevice?: string;
   activeOutputDevice?: string;
   audioReady?: boolean;
+  /** Additive (absent on older native builds): see OutputRoute. */
+  outputRoute?: OutputRoute;
+  /** The output last picked by hand, when there is one. It differs from outputDevice
+   *  while that device is unplugged; Mosh re-opens it when it comes back. */
+  intendedOutputDevice?: string;
   /** How the open device joins its input and output: one device, two devices opened as
    *  one (macOS aggregate), two devices through a FIFO (the slow fallback), or "none"
    *  when no input is open. */
@@ -776,7 +851,11 @@ export type DirListing = {
 // Musical key for the session (Moshi sings in-key). ALWAYS present in the snapshot,
 // backend-defaulted, so the UI never sees a missing field. tonic ∈ voice.js NOTE_PC,
 // mode ∈ voice.js SCALES — the two domains must match the voice module exactly.
-export type SessionKey = { tonic: string; mode: string };
+//
+// `explicit` (additive, 2026-12-02) is true once a tonic has been stored on the project:
+// somebody, or the first-beat dialog, chose this key. False means the A minor is only the
+// backend default. Absent from an engine that predates it: read that as "not chosen".
+export type SessionKey = { tonic: string; mode: string; explicit?: boolean };
 
 // MOSHI-LOOP — the Moshi recording loop's state, as MoshOps::loopStateVar() writes it
 // (src/moshops/MoshOps.Loop.cpp). It is embedded in the snapshot as `loop` AND returned
@@ -1096,6 +1175,8 @@ export type Snapshot = {
     // the engine refuses every transactional skill batch, so the notice must be able to see it;
     // it needs no crash, so it is independent of recoveryAvailable. Absent when nothing blocks.
     unresolvedTransactions?: { count: number; ids: string[] };
+    // Friends round 2 — an audio stall nobody dismissed yet (additive; absent when none).
+    lastAudioStall?: AudioStallInfo;
     recentProjects?: { path: string; name: string }[]; // gap 2 — Recent list (newest-first)
     projectExtension?: string; // backend-owned project container extension (no leading dot)
     // SES-001 — the tempo MAP (additive; tempo/timeSig* above stay point 0).
@@ -1169,6 +1250,8 @@ export type Snapshot = {
   /** Optional AI tools present on this Mac (src/generative/AiTools.h), machine state.
    *  Absent on a backend that predates the gate: treat everything as available. */
   aiTools?: AiToolsSnapshot;
+  /** Machine setting: whether newly loaded third-party effects run in their own process. */
+  pluginHosting?: { mode: "inProcess" | "sandboxEffects"; available: boolean; appliesTo?: string };
   training?: TrainingState;
   /** MOSHI-LOOP — the recording loop, additive. Absent on a backend that predates it. */
   loop?: LoopState;
@@ -1228,3 +1311,13 @@ export type CommandLog = {
   currentTxn?: string;
   restorableTxns?: string[];
 };
+
+/** A sandboxed plug-in's helper (sandbox design §7). `stopped` = it crashed or hung three
+ *  times in a minute and now passes audio through dry until restart_plugin. */
+export interface PluginSandbox {
+  mode: "helper";
+  state: "running" | "late" | "restarting" | "stopped";
+  restarts: number;
+  dryBlocks: number;
+  pid?: number;
+}

@@ -15,9 +15,11 @@
 // appear (the swappable seam holds on the web side too).
 
 import { scalePitchClasses } from "./ui/tuner";
-import { ottGainDb } from "./v3/panels/ott";
+import { NOTE_PC } from "./musicalKey";
+import { OTT_AMOUNT_EPS, ottDynamicGainDb, ottMakeupDb, ottPreGainDb } from "./v3/panels/ott";
+import { gateNextOpen } from "./v3/panels/gate";
 import { xfMaxCuts, xfThreshold } from "./v3/panels/xfeedback";
-import type { AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
+import type { OutputRoute, AiToolsInstallStatus, AiToolsSnapshot, AiToolsStepId, Annotation, Snapshot, Clip, ClipGainPoint, LoopState, Track, Transport, CommandResult, RenderLayer, TrainingSource, TrainingState, MidiNote, Plugin, LyricSheet, LyricLine, PluginMeterReading } from "./types";
 import type { MicrophonePermissionResult, MicrophonePermissionStatus, RemoteResult, RemoteStatus } from "./bridge";
 import { syllablesForWord, countSyllables } from "./lyrics/flowMeter";
 import { parseDrumPattern, normalizeDrumVelocity } from "./ui/drumPatternUtil";
@@ -25,12 +27,13 @@ import { TRACK_ICONS, isTrackIconName } from "./trackIconNames";
 import { stepBeats } from "./ui/drumGrid";
 import { transformVelocities, splitmix64 } from "./midi/velocityTransform";
 import { transformNotes, type NoteTransformMode } from "./midi/noteTransform";
-import { BUILTINS, mkParams, builtinParamDisplay, mkBuiltinPlugin, mkBuiltinState, nextMockItemId, STATE_SPECS } from "./mock/builtins";
+import { BUILTINS, mkParams, builtinParamDisplay, builtinParamSnap, mkBuiltinPlugin, mkBuiltinState, nextMockItemId, STATE_SPECS, applyNewInsertDefaults } from "./mock/builtins";
 import { FOUR_OSC_PARAMS, FOUR_OSC_PRESETS, applyFourOscPreset, coerceSetting, fourOscFrom0to1, fourOscSetNorm } from "./mock/fourosc";
 import {
   DEFAULT_KIT, MOCK_KITS, applyDrumLaneGains, importedPathFor, loadKitInto, mockFilePeaks, newSound,
   primarySampler, refreshSamplerViews, resetImportedPaths, sampleStem, soundIndexForNote, soundsOf,
 } from "./mock/sampler";
+import { trackPresetSlug } from "./mock/trackPresetSlug";
 import { fixturePeaksForClip } from "./mock/fixturePeaks";
 import { portfolioSeed } from "./mock/portfolioSeed";
 import { freshSeed } from "./mock/freshSeed";
@@ -221,6 +224,18 @@ const MOCK_FRESH = MOCK_SEED === "fresh";
 //       detect_clip_bpm answers the engine's "cannot estimate BPM (unreadable or no pulse)".
 //   bpm-half
 //       detect_clip_bpm answers HALF the clip's true tempo, with confidence 0.2.
+//   Both also reach detect_clip_analysis, in ITS shape: a beat with no pulse is not an
+//   error there, it is ok with bpm 0 (bpm-fail); bpm-half is half the tempo, bpmConfidence 0.2.
+//   key-fail
+//       detect_clip_analysis hears no key (unpitched drums): ok, with key null.
+//   key-unsure
+//       detect_clip_analysis hears the key, but barely: confidence 0.4 and margin 0.01 over
+//       the runner-up (a near coin toss). The pop-up asks rather than tells, and still fills
+//       the menus with it (the owner's 2026-12-14 case).
+//   analysis-slow
+//       detect_clip_analysis answers 1.5 s late. Native listens on a worker (about 0.2 s for
+//       a four-minute file) while the app stays usable; a refusal still answers at once,
+//       because the clip is resolved before the worker starts.
 //   pairing-fail
 //       Starting phone pairing fails like native when the port is taken
 //       (RemoteCompanionServer.cpp): ok:false, and store.startRemotePairing puts the error
@@ -230,6 +245,10 @@ const MOCK_FRESH = MOCK_SEED === "fresh";
 //   phone-connect
 //       2 s after a pairing is minted, snapshot.loop.phoneConnected turns true (and stays
 //       true), with a snapshot_invalidated + loop event so the UI notices.
+//   route:speakers | route:headphones | route:unknown
+//       snapshot.audio.outputRoute and the audio_route event report THIS route whatever the
+//       output device is called (native reads the hardware, not the name: a USB interface
+//       is "unknown", a television is "speakers"). Without it the route follows the name.
 //   lost-autotune
 //       apply_track_preset of the TUNED preset drops its moshAutoTune stage, as a project
 //       saved before #794 came back from a relaunch.
@@ -238,8 +257,17 @@ const MOCK_FAULTS: ReadonlySet<string> = new Set(
     .split(",").map((f) => f.trim().toLowerCase()).filter(Boolean));
 const mockFault = (name: string): boolean => MOCK_FAULTS.has(name);
 
+// ?mockAudioStall=1 — a stall the last launch left behind (snapshot.session.lastAudioStall),
+// for the audio-stall notice. Dev/e2e only, like the fixtures above.
+const MOCK_AUDIO_STALL = new URLSearchParams(window.location.search).get("mockAudioStall") === "1";
+const MOCK_STALL_FIXTURE = {
+  id: "20261214-120000000Z-callback_stuck", at: "2026-12-14T12:00:00.000Z", kind: "callback_stuck" as const,
+  reportPath: "/mock/logs/audio-stall-20261214-120000000Z-callback_stuck.txt", sinceMs: 1840,
+  suspects: ["The God Particle"],
+};
+
 function seedSnapshot(): Snapshot {
-  const base = defaultSeed();
+  const base = withMockAudioStall(defaultSeed());
   // ?mockSeed=portfolio — the Song A showcase session (mock/portfolioSeed.ts): a real
   // song's stems drawn from their fixture peaks, a full arrangement, buses and chains.
   // ?mockSeed=fresh — a first launch on a fresh install (mock/freshSeed.ts).
@@ -247,6 +275,11 @@ function seedSnapshot(): Snapshot {
   if (MOCK_SEED === "portfolio") return portfolioSeed(base);
   if (MOCK_FRESH) return freshSeed(base);
   return base;
+}
+
+function withMockAudioStall(s: Snapshot): Snapshot {
+  if (MOCK_AUDIO_STALL) s.session.lastAudioStall = { ...MOCK_STALL_FIXTURE };
+  return s;
 }
 
 function defaultSeed(): Snapshot {
@@ -302,7 +335,9 @@ function defaultSeed(): Snapshot {
       recentProjects: [],
       audioEnabled: true, bitDepth: 24, bufferSize: 512,
       availableCores: 8, audioThreads: 8, audioThreadsAuto: true,
-      key: { tonic: "A", mode: "minor" },
+      // `explicit` (additive) is false until set_key names a tonic: the A minor here is a
+      // default nobody chose (projectSettingsToVar, MoshOps.TempoProject.cpp).
+      key: { tonic: "A", mode: "minor", explicit: false },
       // Dev/e2e boot fixture (no engine side — the failed-open state is HARDWARE):
       // ?mockAudioDead=1 seeds the DEGRADED session, so the Settings recovery
       // pickers + banner-clear flow are exercisable end-to-end. list_audio_devices
@@ -362,6 +397,9 @@ const mockProjects = new Map<string, Snapshot>();
 const seedRecentPaths = (): string[] =>
   MOCK_FRESH ? [] : ["/mock/session.mosh", "/mock/late-night.mosh", "/mock/demo-2.mosh"];
 let recentPaths: string[] = seedRecentPaths();
+// A shared (multiplayer) session is running: set by mp_create_session / mp_join_session,
+// cleared by mp_leave_session. Native reads LockManager::isActive (rename_project refuses).
+let mpActive = false;
 const projectName = (p: string): string => (p.split("/").pop() ?? p).replace(/\.[^.]+$/, "");
 function syncRecents(): void {
   snapshot.session.recentProjects = recentPaths.map((path) => ({ path, name: projectName(path) }));
@@ -437,11 +475,77 @@ function agentMemoryItemValid(item: unknown): boolean {
 // A fresh install (?mockSeed=fresh) boots on headphones, so the Start page's speaker
 // warning is opt-in through ?mockFault=speakers; every other seed keeps the speakers
 // default existing specs rely on.
-const mockAudioSel = {
+const seedAudioSel = () => ({
   type: "CoreAudio",
   outputDevice: MOCK_FRESH && !mockFault("speakers") ? "External Headphones" : "MacBook Pro Speakers",
   inputDevice: "MacBook Pro Microphone",
-};
+});
+const mockAudioSel = seedAudioSel();
+
+// ── The output route (native: src/audio/OutputRoute.h, MoshOps.AudioRoute.cpp) ──────
+// Native asks CoreAudio; the mock's two outputs are both built-in devices, which native
+// tells apart by name too, so the name is the whole model here. ?mockFault=route:<route>
+// pins it for the cases a name cannot express.
+/** The output the user last picked by hand ("" = never): snapshot.audio.intendedOutputDevice. */
+let mockIntendedOutput = "";
+export function mockOutputRouteFor(outputDevice: string): OutputRoute {
+  for (const route of ["speakers", "headphones", "unknown"] as const)
+    if (mockFault(`route:${route}`)) return route;
+  const name = outputDevice.trim();
+  if (/headphone/i.test(name)) return "headphones";
+  if (/speakers?\b/i.test(name) || /^built-in output$/i.test(name)) return "speakers";
+  return "unknown";
+}
+/** MoshOps::publishOutputRoute: "audio_route" when the route or the output's name moved,
+ *  and no snapshot_invalidated with it. */
+function mockRouteNow(): { outputRoute: OutputRoute; outputDevice: string } {
+  const outputDevice = snapshot.session?.audioDeviceError ? "" : mockAudioSel.outputDevice;
+  return { outputRoute: mockOutputRouteFor(outputDevice), outputDevice };
+}
+function publishMockOutputRoute(before: { outputRoute: OutputRoute; outputDevice: string }): void {
+  const now = mockRouteNow();
+  if (now.outputRoute !== before.outputRoute || now.outputDevice !== before.outputDevice)
+    emit("audio_route", now);
+}
+/** Outputs that are unplugged right now: list_audio_devices leaves them out. The built-in
+ *  speakers never go away. */
+const mockUnpluggedOutputs = new Set<string>();
+/** TEST-ONLY: the hardware changed under Mosh, as when headphones are pulled (JUCE falls
+ *  back to the system default, here `outputDevice`) or plugged back in (Mosh re-opens the
+ *  intended output). The open output becomes `outputDevice`. Nobody picked anything, so an
+ *  intention on file is not touched; with none on file, the output that was LOST (pulled:
+ *  no longer listed) becomes the intention, as native's lostOutputToAdopt does (friends
+ *  round 2), so plugging it back in re-opens it. Emits audio_route exactly as native does. */
+export function __mockOutputHardwareChangedForTests(outputDevice: string): void {
+  const before = mockRouteNow();
+  const previous = mockAudioSel.outputDevice;
+  mockUnpluggedOutputs.delete(outputDevice);
+  if (previous && previous !== outputDevice && mockOutputRouteFor(previous) !== "speakers") {
+    mockUnpluggedOutputs.add(previous);
+    if (!mockIntendedOutput) mockIntendedOutput = previous;   // implicit: the output JUCE lost
+  }
+  mockAudioSel.outputDevice = outputDevice;
+  publishMockOutputRoute(before);
+}
+/** TEST-ONLY: an unplugged output is plugged back in. Mosh re-opens it only when it is the
+ *  intended output (native restoreIntendedOutputIfDue); otherwise JUCE stays where it is.
+ *  `restore: false` models a restore that did not happen (the probe failed): the output is
+ *  listed again but the speakers stay open. */
+export function __mockOutputReturnedForTests(outputDevice: string, opts: { restore?: boolean } = {}): void {
+  mockUnpluggedOutputs.delete(outputDevice);
+  if (opts.restore === false) { invalidate(); return; }
+  if (mockIntendedOutput !== outputDevice || mockAudioSel.outputDevice === outputDevice) return;
+  const before = mockRouteNow();
+  mockAudioSel.outputDevice = outputDevice;
+  publishMockOutputRoute(before);
+  invalidate();
+}
+if (MOCK_ENABLED && typeof window !== "undefined") {
+  (window as Window & { __moshMockOutputChangedForTests?: typeof __mockOutputHardwareChangedForTests })
+    .__moshMockOutputChangedForTests = __mockOutputHardwareChangedForTests;
+  (window as Window & { __moshMockOutputReturnedForTests?: typeof __mockOutputReturnedForTests })
+    .__moshMockOutputReturnedForTests = __mockOutputReturnedForTests;
+}
 
 // ── the macOS microphone permission (dev/e2e) ─────────────────────────────────
 // The bridge's microphonePermissionStatus / requestMicrophonePermission land here outside
@@ -529,6 +633,10 @@ const mockRestorableTxns = () => [
 // Agent batch grouping (mirrors the backend batch_begin/batch_end): while a batch
 // is open, per-command pushUndo() is suppressed so the whole batch is ONE undo step.
 let inBatch = false;
+/** What the legacy (id-less) batch_begin pushed, so a batch that changed nothing can be
+ *  taken back at batch_end. Natively that batch is lazy (JUCE opens the transaction with
+ *  the first action), so an empty one is no undo step and keeps the redo tail. */
+let mockLegacyBatch: { depth: number; before: string; future: Snapshot[]; txnIds: number[] } | null = null;
 // A panel drag's undo window, as MoshOps::joinGestureTxn keeps it: the gesture id that owns
 // the newest undo step, that step's txn id, and the time of the gesture's last call. See
 // gestureUndoStep().
@@ -682,12 +790,16 @@ const MOCK_TXN_READS = new Set([
   // keypress still works while an agent transaction is open (asserted byte-equal by
   // txnSafeRegistry.test.ts).
   "audition_note", "all_notes_off",
+  // "Hear the scale" — the same: a sound over the beat, no Edit state, no beginTxn.
+  "preview_scale",
   // LoRA Lab audition — renders a candidate adapter to a file and mutates no Edit
   // state, so listening to takes stays possible while an agent transaction is open.
   "render_lora_take", "promote_lora_checkpoint",
   // MOSHI-LOOP — the phone pad polls loop_state every 200 ms (5 Hz); blocking it
   // for the length of a skill run would freeze the phone on stale state.
   "loop_state",
+  // The audio-stall notice's Dismiss: one acknowledgement line in this Mac's logs.
+  "dismiss_audio_stall",
 ]);
 
 function mockTxnStatusData(t: MockTxn): Record<string, unknown> {
@@ -725,7 +837,15 @@ const listeners = new Map<string, Set<Listener>>();
 
 // Mock command log (drives the CommandLog panel). Read-only commands don't log.
 const cmdLog: { command: string; ok: boolean; undoable: boolean; ts: number; txn: string }[] = [];
-const READONLY = new Set(["get_snapshot", "get_clip_peaks", "file_peaks", "audition_file", "stop_audition", "get_command_log", "list_plugins", "list_builtins", "list_colors", "list_loras", "list_rave_models", "list_audio_devices", "list_wave_inputs", "list_midi_inputs", "list_track_outputs", "list_takes", "list_training_sources", "training_job_status",
+/** The last preview_scale start the UI sent, cleared by its stop. preview_scale is READONLY,
+ *  so it is not in window.__moshCmdTrace; e2e reads this (dev-only, like that trace) to pin
+ *  what "Hear the scale" asked for. The mock has no audio: this is what was asked, not heard. */
+type MockScaleAsked = { tonic: string; mode: string; bpm: number; clipId?: string } | null;
+function setMockScaleAsked(asked: MockScaleAsked): void {
+  if (typeof window !== "undefined") (window as unknown as { __moshScalePreview?: MockScaleAsked }).__moshScalePreview = asked;
+}
+const READONLY = new Set(["get_snapshot", "get_clip_peaks", "file_peaks", "audition_file", "stop_audition", "preview_scale", "get_command_log", "list_plugins", "list_builtins", "list_colors", "list_loras", "list_rave_models", "list_audio_devices", "list_wave_inputs", "list_midi_inputs", "list_track_outputs", "list_takes", "list_training_sources", "training_job_status",
+  "detect_clip_analysis",  // native writes no log line for it: the first-beat dialog's read must not look like an edit
   "agent_memory_read"]);   // AGT-MEM — reads are never logged, same posture as get_lyric_corpus_stats/get_rhymes
 /** set_transport's loop fields, as MoshOps::cmdSetTransport applies them: `loop` sets the flag,
  *  and loopStart/loopEnd set the range whenever BOTH are present, independently of the flag.
@@ -738,11 +858,12 @@ function applyMockLoopArgs(next: Transport, args: Record<string, unknown>): void
   }
 }
 
-const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_recording", "set_input_monitor", "undo", "redo", "jump_to_history", "save", "reload", "new_project", "render_layer", "reset_render_layer", "open_plugin_editor", "export_audio", "mark_take", "import_training_source", "approve_training_source", "build_training_corpus", "submit_training_job", "cancel_training_job", "import_lora_adapter", "get_rhymes", "render_lora_take", "promote_lora_checkpoint",
+const NON_UNDOABLE = new Set(["set_transport", "set_key", "arm_track", "stop_recording", "set_input_monitor", "undo", "redo", "jump_to_history", "save", "reload", "new_project", "render_layer", "reset_render_layer", "open_plugin_editor", "restart_plugin", "restart_master_plugin", "set_plugin_hosting", "export_audio", "mark_take", "import_training_source", "approve_training_source", "build_training_corpus", "submit_training_job", "cancel_training_job", "import_lora_adapter", "get_rhymes", "render_lora_take", "promote_lora_checkpoint", "save_track_preset", "delete_track_preset", "set_default_track_preset",
   "complete_lyrics", "fill_lyric_gap", "suggest_next_line", "regenerate_lyric",
   "cancel_lyric_job", "reject_lyric_proposal", "analyze_lyrics", "get_lyric_corpus_stats",
   "agent_memory_write", "agent_memory_delete", "agent_memory_clear",
   "report_issue", "list_issues", "update_issue", "export_issue", "attach_issue_file",
+  "dismiss_audio_stall",   // the stall notice's ack (native logs it undoable:false)
   // MOSHI-LOOP — the loop's preferences and transport verbs. loop_keep / loop_again are
   // deliberately absent: each opens one real transaction over the clip it moves.
   "loop_setup", "loop_navigate", "loop_home", "loop_lead_in",
@@ -894,9 +1015,86 @@ function clearAnalysisIfChanged(sheet: LyricSheet, before: string): void {
   if (mockAnalysisFingerprint(sheet) !== before)
     sheet.lines.forEach((line) => { delete line.analysis; });
 }
+/** transport.startMarker (friends round 2), derived as native's transportToVar: the insert
+ *  marker while playing or recording, the playhead when stopped (play starts there). */
+function stampStartMarker(t: Transport): void {
+  t.startMarker = t.playing || t.recording ? mockInsertMarker : t.position;
+}
 function emit(type: string, payload?: unknown) {
+  if (type === "transport" && payload && typeof payload === "object" && "position" in payload)
+    stampStartMarker(payload as Transport);
   const ls = listeners.get("mosh_event");
   if (ls) for (const fn of ls) fn({ type, payload });
+  // Every way a recording ends publishes the transport: that is where the "rec_wave" rail
+  // says `ended` (the engine's timer does it on the tick after the transport leaves record).
+  if (type === "transport") mockRecWaveStopEdge();
+}
+
+// ── The "rec_wave" rail: the take being recorded, drawn as it grows ──────────
+// The engine reads Tracktion's recording thumbnail and sends 40 ms (min, max) bins, each
+// once (src/moshops/MoshOps.RecWave.cpp). The mock has no audio, so it invents the bins,
+// but keeps the rail's contract exactly: one take per recording lane, a `key` that changes
+// with every new take (Keep and Again restart inside one command, with no `ended` between),
+// the recording `file` that the landed clip then carries as its `sourceFile`, an announcing
+// frame before the first bin, and one `ended` when the transport leaves record.
+const MOCK_REC_SEC_PER_BIN = 0.04;
+interface MockRecTake { key: string; file: string; startSec: number; sent: number }
+const mockRecTakes = new Map<string, MockRecTake>();
+let mockRecSeq = 0;
+let mockRecRolling = false;
+/** The playback tick's last reading of loopCountingIn(), for its falling edge. */
+let mockLoopWasCountingIn = false;
+
+/** The lanes a take is being recorded onto right now: the Takes lane for a loop pass,
+ *  otherwise every armed audio track (the same lanes finalizeMockRecording lands on). */
+function mockRecordingLanes(): Track[] {
+  if (!snapshot.transport.recording) return [];
+  if (mockLoop.current) {
+    const takes = loopTakesTrack();
+    return takes ? [takes] : [];
+  }
+  return snapshot.tracks.filter((track) => track.armed && !track.isInstrument);
+}
+
+function emitRecWave(): void {
+  if (!snapshot.transport.recording) return;
+  mockRecRolling = true;
+  const lanes = mockRecordingLanes();
+  const pos = snapshot.transport.position;
+  for (const id of [...mockRecTakes.keys()])
+    if (!lanes.some((lane) => lane.id === id)) mockRecTakes.delete(id);
+  const takes: Record<string, unknown>[] = [];
+  for (const lane of lanes) {
+    let take = mockRecTakes.get(lane.id);
+    const announce = !take;
+    if (!take) {
+      const n = ++mockRecSeq;
+      take = { key: String(n), file: `/mock/rec-${n}.wav`, startSec: pos, sent: 0 };
+      mockRecTakes.set(lane.id, take);
+    }
+    const complete = Math.max(0, Math.floor((pos - take.startSec) / MOCK_REC_SEC_PER_BIN + 1e-9));
+    if (complete <= take.sent && !announce) continue;
+    const bins: [number, number][] = [];
+    for (let i = take.sent; i < complete; i++) {
+      const t = take.startSec + i * MOCK_REC_SEC_PER_BIN;
+      const a = 0.12 + 0.6 * Math.abs(Math.sin(t * 5.1)) * Math.abs(Math.sin(t * 1.3 + 0.4));
+      bins.push([-a, a * 0.9]);
+    }
+    // A loop pass that was started with a count-in rolls from before its entry: the take's
+    // file starts at the pre-roll, the take itself at the entry (the engine's punchInSec).
+    const punchInSec = mockLoop.current ? Math.max(take.startSec, loopQnToSeconds(mockLoop.current.entryQn)) : take.startSec;
+    takes.push({ trackId: lane.id, key: take.key, file: take.file, startSec: take.startSec,
+      punchInSec, secPerBin: MOCK_REC_SEC_PER_BIN, from: take.sent, bins });
+    take.sent = Math.max(take.sent, complete);
+  }
+  if (takes.length > 0) emit("rec_wave", { takes });
+}
+
+function mockRecWaveStopEdge(): void {
+  if (snapshot.transport.recording || !mockRecRolling) return;
+  mockRecRolling = false;
+  mockRecTakes.clear();
+  emit("rec_wave", { takes: [], ended: true });
 }
 export function mockOnEvent(eventId: string, fn: Listener): () => void {
   let set = listeners.get(eventId);
@@ -915,6 +1113,17 @@ export function __mockEmitForTests(type: string, payload?: unknown): void {
 if (MOCK_ENABLED && typeof window !== "undefined") {
   (window as Window & { __moshMockEmitForTests?: typeof __mockEmitForTests })
     .__moshMockEmitForTests = __mockEmitForTests;
+}
+/** TEST-ONLY: what a click in the native macOS menu bar sends (src/app/MenuModel.h): a
+ * `mosh_menu` event `{ action, file? }`. The browser has no native menu, so e2e specs drive
+ * File / Templates / Help / Settings… through this. */
+export function __mockMenuForTests(action: string, file?: string): void {
+  const ls = listeners.get("mosh_menu");
+  if (ls) for (const fn of ls) fn(file ? { action, file } : { action });
+}
+if (MOCK_ENABLED && typeof window !== "undefined") {
+  (window as Window & { __moshMockMenuForTests?: typeof __mockMenuForTests })
+    .__moshMockMenuForTests = __mockMenuForTests;
 }
 const invalidate = () => { emit("snapshot_invalidated"); emitMuteAutomation(); };
 
@@ -974,6 +1183,15 @@ function startPlayback() {
     snapshot.transport = { ...t, position: pos };
     emit("transport", snapshot.transport);
 
+    // The loop's count-in ends at the downbeat with no command to say so: the engine's timer
+    // says it (a "loop" event and a snapshot refresh, MoshOps::timerCallback), or the
+    // desktop's Keep / Again -- dark during the count-in -- would stay dark for the take.
+    {
+      const counting = loopCountingIn();
+      if (mockLoopWasCountingIn && !counting) { emit("loop", mockLoopState()); invalidate(); }
+      mockLoopWasCountingIn = counting;
+    }
+
     // Fake master spectrum (8 bands, low→high) so Moshi reacts in browser dev where
     // there's no real audio. Animated off the playhead; a sharp ~2Hz flux pulse stands
     // in for onsets, low end tilted louder like real music.
@@ -1018,6 +1236,7 @@ function startPlayback() {
     emitMuteAutomation();
     emitTuner(true);
     emitPluginMeters(trackFrames.map(({ track, gain }) => ({ track, inDb: toDb(gain) })), pos);
+    emitRecWave();
   }, 1000 / 30);
 }
 
@@ -1044,13 +1263,15 @@ const pendingAuditions = new Map<string, Map<number, number>>();     // per samp
 const synthTail = new Map<string, MeterRing>();                     // per 4OSC: the release after its last key
 let idleMeterTimer: ReturnType<typeof setInterval> | null = null;
 const meterKeyOf = (trackId: string, pl: Plugin): string => pl.itemId ?? `${trackId}:${pl.index}`;
+/** Each mock Mosh Gate's open/closed state between meter frames (its 3 dB hysteresis needs it). */
+const mockGateOpen = new Map<string, boolean>();
 function nextMeterSeq(key: string): number {
   const n = (meterSeq.get(key) ?? 0) + 1;
   meterSeq.set(key, n);
   return n;
 }
 function resetMockMeters(): void {
-  meterSeq.clear(); samplerRing.clear(); pendingAuditions.clear(); synthTail.clear();
+  meterSeq.clear(); samplerRing.clear(); pendingAuditions.clear(); synthTail.clear(); mockGateOpen.clear();
   lastMeterPos = null; hadMockMeters = false;
   if (idleMeterTimer) { clearInterval(idleMeterTimer); idleMeterTimer = null; }
 }
@@ -1155,14 +1376,35 @@ function emitPluginMeters(frames: { track: Track; inDb: number }[], pos: number)
       return [{ ...base, seq: seq(), grDb: Math.max(0, driven - outDb), inDb, outDb }];
     }
     if (pl.type === "moshOTT") {
-      // The engine's exact band law (MoshOTTDsp.cpp, mirrored in panels/ott.ts); gainDb is
-      // the dynamic movement only, without the band's static trim (contract).
-      const amount = phys(pl, 0, 0, 1);
+      // The engine's band law (MoshOTTDsp.cpp ottDynamicGainDb, mirrored in panels/ott.ts
+      // and pinned to tests/fixtures/ott/law-points.json); gainDb is the dynamic movement
+      // only, after Depth, without pre gain, makeup or the band gain (contract). The level
+      // is the band detector's, which sits after In Gain and the Depth-blended pre gain.
+      const depth = phys(pl, 0, 0, 1), inGain = phys(pl, 7, -24, 24), up = phys(pl, 8, 0, 2), down = phys(pl, 9, 0, 1);
       const bands = [-4, -2, -9].map((offset, b) => {
-        const levelDb = Math.max(-100, inDb + offset + 3 * Math.sin(pos * (2 + b)));
-        return { levelDb, gainDb: ottGainDb(levelDb, amount) };
+        const levelDb = Math.max(-100, inDb + inGain + ottPreGainDb(depth) + offset + 3 * Math.sin(pos * (2 + b)));
+        // As the engine: at Depth 0 nothing moves the bands, and the meter shows no level.
+        if (depth <= OTT_AMOUNT_EPS) return { levelDb: -100, gainDb: 0 };
+        return { levelDb, gainDb: ottDynamicGainDb(b, levelDb, depth, up, down, phys(pl, 10 + b, -24, 24)) };
       });
-      return [{ ...base, seq: seq(), bands, clipped: false }];
+      // The Clip light: the engine does not clamp its output, it reports a sample past
+      // full scale. Here: the three bands after their gain, makeup and band gain, summed
+      // as powers, through Output (Mix is taken as fully wet).
+      const power = bands.reduce((sum, band, b) => {
+        const level = depth <= OTT_AMOUNT_EPS ? inDb + inGain + [-4, -2, -9][b]! : band.levelDb;
+        return sum + 10 ** ((level + band.gainDb + ottMakeupDb(b, depth) + phys(pl, 2 + b, -12, 12)) / 10);
+      }, 0);
+      const clipped = 10 * Math.log10(Math.max(1e-12, power)) + phys(pl, 6, -18, 6) > 0;
+      return [{ ...base, seq: seq(), bands, clipped }];
+    }
+    if (pl.type === "moshGate") {
+      // The engine's open/close rule (MoshGateDsp.cpp, mirrored in panels/gate.ts) on the
+      // track's level; the gain is where the gate settles, 0 dB open or its Range closed
+      // (the mock has no attack or release ramp).
+      const key = meterKeyOf(track.id, pl);
+      const open = gateNextOpen(mockGateOpen.get(key) ?? false, inDb, phys(pl, 0, -80, 0));
+      mockGateOpen.set(key, open);
+      return [{ ...base, seq: seq(), levelDb: Math.max(-100, inDb), gainDb: open ? 0 : phys(pl, 4, -80, 0), open }];
     }
     if (pl.type === "moshXFeedback") {
       // As the engine's detector reports them: only bins at or above the Sensitivity
@@ -1249,7 +1491,7 @@ function stopPlayback() {
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
   emitTuner(false);
   // Stopping sends all-notes-off: nothing an instrument was sounding rings on.
-  samplerRing.clear(); synthTail.clear(); pendingAuditions.clear(); lastMeterPos = null;
+  samplerRing.clear(); synthTail.clear(); pendingAuditions.clear(); mockGateOpen.clear(); lastMeterPos = null;
   emitPluginMeters([], 0);
   emit("spectrum", { bands: Array(8).fill(0), level: 0, flux: 0 }); // calm on stop
   // Drop the meters to the floor when the transport stops.
@@ -1264,6 +1506,10 @@ function stopPlayback() {
 
 const num = (v: unknown, d = 0): number => (typeof v === "number" && isFinite(v) ? v : d);
 const str = (v: unknown, d = ""): string => (typeof v === "string" ? v : d);
+/** set_key's tonic spellings → pitch class (preview_scale; mirrors src/audio/ScalePreview.h). */
+const MOCK_TONIC_PC: Record<string, number> = {
+  C: 0, "C#": 1, Db: 1, D: 2, "D#": 3, Eb: 3, E: 4, F: 5, "F#": 6, Gb: 6, G: 7, "G#": 8, Ab: 8, A: 9, "A#": 10, Bb: 10, B: 11,
+};
 function mockMemoryLocation(value: unknown): {
   readonly value?: Annotation["memoryLocation"];
   readonly error?: string;
@@ -1356,8 +1602,59 @@ const MOCK_TUNED_PRESET: MockTrackPreset = {
   aliases: ["/mock/presets/track-chain/mosh-tuned-lead-v0.json"],
 };
 const MOCK_TRACK_PRESETS: readonly MockTrackPreset[] = [MOCK_CLEAN_PRESET, MOCK_TUNED_PRESET];
+
+// The user's own track-chain presets (save_track_preset / delete_track_preset). Machine
+// state, like the engine's files under the user preset root: not part of the song, so
+// never in an undo snapshot. `rows` is the saved chain as it stood on the track.
+type MockUserTrackPreset = MockTrackPreset & { rows: Plugin[] };
+const MOCK_USER_PRESET_DIR = "/presets-user/track-chain/";
+let mockUserTrackPresets: MockUserTrackPreset[] = [];
+// This Mac's default track chains (set_default_track_preset; the engine's defaults.json
+// in the user preset root): role -> the preset's FILE STEM, resolved among the user's
+// presets first and the bundled ones second. Machine state, never in an undo snapshot.
+type MockDefaultRole = "lead" | "adlibs";
+const MOCK_DEFAULT_ROLES: readonly MockDefaultRole[] = ["lead", "adlibs"];
+let mockTrackChainDefaults: Partial<Record<MockDefaultRole, string>> = {};
+/** The preset a role's default names, or undefined when none is set or it names nothing
+ *  (the engine's "file is gone" case; the mock holds no file that fails to parse). */
+function mockDefaultTrackChain(role: MockDefaultRole): { preset: MockTrackPreset; source: "user" | "bundled" } | undefined {
+  const stem = mockTrackChainDefaults[role];
+  if (!stem) return undefined;
+  const user = mockUserTrackPresets.find((p) => p.fileName === stem);
+  if (user) return { preset: user, source: "user" };
+  const bundled = MOCK_TRACK_PRESETS.find((p) => p.fileName === stem);
+  return bundled ? { preset: bundled, source: "bundled" } : undefined;
+}
+const mockDefaultForStem = (stem: string): MockDefaultRole[] =>
+  MOCK_DEFAULT_ROLES.filter((role) => mockTrackChainDefaults[role] === stem);
+/** Test-only: what a hand-edited defaults.json would hold, e.g. a stem whose file is gone. */
+export function __mockSetTrackChainDefaultForTests(role: MockDefaultRole, stem: string | null): void {
+  if (stem === null) delete mockTrackChainDefaults[role];
+  else mockTrackChainDefaults[role] = stem;
+}
+const isMockUserPreset = (p: MockTrackPreset): p is MockUserTrackPreset => "rows" in p;
+/** Mosh AutoTune's parameter ids by index (MoshAutoTunePlugin.cpp / TrackPreset.h). */
+const MOCK_AUTOTUNE_DETUNE = 9;
+const MOCK_AUTOTUNE_PARAM_IDS = ["root", "scale", "retune", "amount", "range", "mix", "output", "glide", "lookahead", "detune"];
+/** The effect types a saved (schema-3) preset holds (the engine's kProcessors; "highpass" is the
+ *  low-pass in its other mode): every native effect. */
+const MOCK_PRESET_TYPES = new Set([
+  "lowpass", "highpass", "compressor", "moshAutoTune", "4bandEq", "reverb", "delay",
+  "chorus", "phaser", "pitchShifter", "softclip", "moshXFeedback", "moshGate", "moshOTT",
+]);
+const MOCK_MAX_PRESET_STAGES = 8;
+
 const mockTrackPresetByFile = (file: string): MockTrackPreset | undefined =>
-  MOCK_TRACK_PRESETS.find((p) => p.file === file || p.aliases.includes(file));
+  MOCK_TRACK_PRESETS.find((p) => p.file === file || p.aliases.includes(file))
+  ?? mockUserTrackPresets.find((p) => p.file === file);
+
+/** A saved chain's rows as apply_track_preset inserts them: fresh ids, tagged as the preset's. */
+function mockUserPresetRows(preset: MockUserTrackPreset): Plugin[] {
+  return preset.rows.map((row, i) => ({
+    ...structuredClone(row), index: i, itemId: nextMockItemId(),
+    preset: { id: preset.id, name: preset.name, revision: preset.revision, stage: i },
+  }));
+}
 
 /** The rows apply_track_preset inserts for `preset`, tagged plugin.preset = {id, name,
  *  revision, stage}. Clean = [high-pass, compressor]; tuned = [Mosh AutoTune, high-pass,
@@ -1415,27 +1712,56 @@ const MOCK_BEAT_BARS = 8;
  *  sourceBpm while warp is on. */
 const mockClipTempo = new Map<string, number>();
 
-/** importWaveFileToTrack (MoshOps.Clips.cpp): the named track when it resolves, else the
- *  FIRST audio track, else a new one, all in one undo step; data {clipId, trackId, file}. */
+/** The key each imported clip's audio is really in (what detect_clip_analysis hears), keyed
+ *  by clip id like mockClipTempo. No audio to listen to in the mock, so a key written in the
+ *  file name stands in for it ("drill Gmin 140bpm.wav"); every other file, the fixture beat
+ *  included, is in F minor. Tonics are spelt as the engine spells them: sharps, never flats. */
+export interface MockClipKey { tonic: string; mode: "major" | "minor" }
+export const MOCK_BEAT_KEY: MockClipKey = { tonic: "F", mode: "minor" };
+const mockClipKey = new Map<string, MockClipKey>();
+const MOCK_SHARP_TONICS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const MOCK_NATURAL_PC: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+function mockKeyFromName(name: string): MockClipKey | null {
+  const m = /(?:^|[^A-Za-z0-9#])([A-G])([#b]?)[ _-]?([Mm]inor|[Mm]ajor|[Mm]in|[Mm]aj|m)(?![A-Za-z])/.exec(name);
+  if (!m) return null;
+  const pc = (MOCK_NATURAL_PC[m[1]] + (m[2] === "#" ? 1 : m[2] === "b" ? 11 : 0)) % 12;
+  return { tonic: MOCK_SHARP_TONICS[pc], mode: /^maj/i.test(m[3]) ? "major" : "minor" };
+}
+
+/** importTargetError (MoshOps.Clips.cpp): the strict target check import_clip and
+ *  import_clip_data both run before anything is written. Null when the target is fine. */
+function mockImportTargetError(trackId: string, newTrack: boolean): string | null {
+  if (newTrack && trackId) return "newTrack cannot be combined with trackId";
+  if (trackId && !findTrack(trackId)) return `no track: ${trackId}`;
+  return null;
+}
+
+/** importWaveFileToTrack (MoshOps.Clips.cpp), one undo step. `newTrack` creates an audio
+ *  track named after the clip and lands there. Otherwise the named track (the callers have
+ *  already refused one that does not resolve); with no trackId the FIRST audio track, else
+ *  a new one. data {clipId, trackId, file, createdTrack}. */
 function mockImportWave(command: string, file: string, name: string, trackId: string,
-  startSeconds: number, tempo: number | undefined): CommandResult {
-  let t = trackId ? findTrack(trackId) : null;
-  if (!t) t = snapshot.tracks.find((x) => !x.isGroup && x.type !== "group") ?? null;
+  startSeconds: number, tempo: number | undefined, newTrack = false): CommandResult {
+  const clipName = name.replace(/\.[^.]+$/, "");
+  let t = newTrack ? null : trackId ? findTrack(trackId) : null;
+  if (!t && !newTrack) t = snapshot.tracks.find((x) => !x.isGroup && x.type !== "group") ?? null;
   pushUndo();
+  const createdTrack = !t;
   if (!t) {
     const wasInBatch = inBatch;
     inBatch = true;                 // the auto-created track belongs to THIS undo step
-    const created = dispatch("create_track", { type: "audio" });
+    const created = dispatch("create_track", newTrack ? { type: "audio", name: clipName } : { type: "audio" });
     inBatch = wasInBatch;
     t = findTrack((created.data as { trackId?: string } | undefined)?.trackId ?? "");
     if (!t) return err(command, "no track");
   }
   const length = tempo ? (MOCK_BEAT_BARS * 4 * 60) / tempo : 4;
-  const c = waveClip(name.replace(/\.[^.]+$/, ""), Math.max(0, startSeconds), length);
+  const c = waveClip(clipName, Math.max(0, startSeconds), length);
   if (tempo) mockClipTempo.set(c.id, tempo);
+  mockClipKey.set(c.id, mockKeyFromName(name) ?? MOCK_BEAT_KEY);
   t.clips.push(c);
   invalidate();
-  return ok(command, { clipId: c.id, trackId: t.id, file });
+  return ok(command, { clipId: c.id, trackId: t.id, file, createdTrack });
 }
 
 /** The native file picker, outside the WebView: "Open project" answers a fixture project;
@@ -1839,6 +2165,7 @@ function masterPlugins(): Plugin[] {
   snapshot.master.plugins = snapshot.master.plugins ?? [];
   return snapshot.master.plugins;
 }
+const MASTER_PLUGIN_CAP = 4;   // MoshOps::masterBusFull: the visible budget (the tap's slot is its own)
 const reindexMaster = () => masterPlugins().forEach((p, i) => (p.index = i));
 function findMasterPlugin(index: number): { idx: number } | null {
   const p = masterPlugins();
@@ -1882,6 +2209,9 @@ function finalizeMockRecording(discardRecordings: boolean): MockRecordingStop {
   // Space, a bare stop_recording -- exactly as MoshOps::cmdStopRecording does since
   // 2026-09-23. Otherwise it would land here as an anonymous take the Booth never lists.
   const boothPass = mockLoop.current !== null;
+  // Each lane's recording file, read before the stop clears the rail: the clip that lands
+  // plays that file, which is how the UI hands the live picture to it.
+  const recFiles = new Map([...mockRecTakes].map(([trackId, take]) => [trackId, take.file]));
   if (boothPass && !discardRecordings) {
     const landed = loopFinalizeCapture();
     stopPlayback();
@@ -1928,6 +2258,7 @@ function finalizeMockRecording(discardRecordings: boolean): MockRecordingStop {
       landed.push({ id: existing.id });
     } else {
       const clip = waveClip("take", Math.max(0, snapshot.transport.position - 2), 2);
+      clip.sourceFile = recFiles.get(track.id) ?? clip.sourceFile;
       clip.takes = [{ index: 0, id: nextTakeId(), description: "Take 1", isCurrent: true }];
       clip.numTakes = 1;
       clip.currentTakeIndex = 0;
@@ -1994,6 +2325,24 @@ const loopSecondsToQn = (sec: number): number => (sec * (snapshot.session.tempo 
 const loopQnToBar = (qn: number): number => 1 + qn / loopQnPerBar();
 const loopLeadTrack = (): Track | null => (mockLoop.leadTrackId ? findTrack(mockLoop.leadTrackId) : null);
 const loopTakesTrack = (): Track | null => (mockLoop.takesTrackId ? findTrack(mockLoop.takesTrackId) : null);
+/** The other lane of the vocal loop's pair, or null (MoshOps::loopPairPartner). */
+const loopPairPartner = (track: Track): Track | null => {
+  const lead = loopLeadTrack(), takes = loopTakesTrack();
+  if (!lead || !takes || lead.id === takes.id) return null;
+  return track.id === lead.id ? takes : track.id === takes.id ? lead : null;
+};
+/** AutoTune's Detune on the pair's other lane, unless automated (MoshOps steadyDetuneTuner). */
+const pairDetuneParam = (track: Track): Plugin["params"][number] | undefined => {
+  const q = loopPairPartner(track)?.plugins?.find((x) => x.type === "moshAutoTune")?.params?.find((x) => x.index === MOCK_AUTOTUNE_DETUNE);
+  return q && !q.automated && !q.points?.length ? q : undefined;
+};
+/** A NEW AutoTune on one lane of the pair starts at the other lane's Detune (MoshOps::pairDetune). */
+const seedPairDetune = (track: Track, tuner: Plugin): Plugin => {
+  const from = pairDetuneParam(track);
+  const to = tuner.type === "moshAutoTune" ? tuner.params.find((x) => x.index === MOCK_AUTOTUNE_DETUNE) : undefined;
+  if (from && to) { to.value = from.value; to.display = from.display; }
+  return tuner;
+};
 const loopEngaged = (): boolean => loopLeadTrack() !== null && loopTakesTrack() !== null;
 
 /** Every stamped pass on the Lead and Takes tracks, in CAPTURE order — which is what
@@ -2050,8 +2399,10 @@ function mockLoopState(): LoopState {
       leadQn: mockLoop.leadQn,
     },
     currentId: mockLoop.current?.passId ?? null,
-    lastId: mockLoop.lastId,
-    reviewId: mockLoop.reviewId,
+    // An id naming a pass that is not in the song (Again deleted it) reads as null, and the
+    // same id is live again once an Undo brings the pass back (recording::loopLiveId).
+    lastId: mockLoop.lastId && loopFind(mockLoop.lastId) ? mockLoop.lastId : null,
+    reviewId: mockLoop.reviewId && loopFind(mockLoop.reviewId) ? mockLoop.reviewId : null,
     auditionedId: mockLoop.auditionedId,
     contributions,
     // No phone ever polls the mock, so the presence verdict stays false and the stamp
@@ -2073,7 +2424,7 @@ function mockLoopState(): LoopState {
 const MOCK_AI_TOOLS_OFF = new URLSearchParams(window.location.search).get("mockAiTools") === "off";
 const AI_TOOLS_OFF: AiToolsSnapshot =
   { state: "off", pack: { python: "missing", sketch: "missing", transcribe: "missing" }, sa3: false, pythonSource: "" };
-let MOCK_AI_TOOLS: AiToolsSnapshot = MOCK_AI_TOOLS_OFF
+let MOCK_AI_TOOLS: AiToolsSnapshot | undefined = MOCK_AI_TOOLS_OFF
   ? AI_TOOLS_OFF
   : { state: "on", pack: { python: "ok", sketch: "ok", transcribe: "ok" }, sa3: true, pythonSource: "sa3" };
 
@@ -2146,6 +2497,11 @@ function resetMockAiTools(): void {
     error: "", detail: "", sizeEstimateMb: 850,
   };
 }
+/** TEST-ONLY: a snapshot without the `aiTools` field, as benches and datasets see it: Moshi then has the
+ *  whole catalog, whatever the app leaves out (src/aiTools.ts). */
+export function __mockWholeCatalogForTests(): void {
+  MOCK_AI_TOOLS = undefined;
+}
 /** TEST-ONLY: start from a friend's Mac (no AI tools) regardless of the URL. */
 export function __mockAiToolsOffForTests(): void {
   MOCK_AI_TOOLS = AI_TOOLS_OFF;
@@ -2207,6 +2563,8 @@ function syncLoopSnapshot(): void {
     inputDevice: dead ? "" : mockAudioSel.inputDevice,
     sampleRate: SR,
     bufferSize: snapshot.session?.bufferSize ?? 512,
+    outputRoute: mockOutputRouteFor(dead ? "" : mockAudioSel.outputDevice),
+    ...(mockIntendedOutput ? { intendedOutputDevice: mockIntendedOutput } : {}),
   };
 }
 
@@ -2226,12 +2584,30 @@ function loopResult(
 
 /** Land the in-flight pass on the Takes track and mute every older unkept pass, so the
  *  newest take is the audible one. NOT an undo step — see the posture note above. */
+/** MoshOps::loopFollowSeek: a Mac seek that moved the insert marker moves the loop's
+ *  listening start and entry too (a preference: no undo step). Never while recording, and
+ *  only once a pair exists. */
+function mockLoopFollowSeek(seconds: number): void {
+  if (snapshot.transport.recording || !loopEngaged()) return;
+  const qn = Math.max(0, loopSecondsToQn(Math.max(0, seconds)));
+  if (mockLoop.listeningQn === qn && mockLoop.entryQn === qn) return;
+  mockLoop.listeningQn = qn;
+  mockLoop.entryQn = qn;
+  syncLoopSnapshot();
+  emit("loop", mockLoopState());
+  invalidate();   // native: emitSnapshotInvalidated, so snapshot.loop follows
+}
+
 function loopFinalizeCapture(): MockLoopClip | null {
   const current = mockLoop.current;
   mockLoop.current = null;
   const takes = loopTakesTrack();
   if (!current || !takes) return null;
   const clip = loopClip(waveClip(`pass-${current.order}`, loopQnToSeconds(current.entryQn), loopQnToSeconds(4)));
+  // The pass plays the file it was recorded into; the lane's next take is a new one (a
+  // Keep / Again restart follows in the same command, with no `ended` in between).
+  const rec = mockRecTakes.get(takes.id);
+  if (rec) { clip.sourceFile = rec.file; mockRecTakes.delete(takes.id); }
   clip.moshLoopPassId = current.passId;
   clip.moshLoopOrder = current.order;
   clip.moshLoopEntryQn = current.entryQn;
@@ -2250,18 +2626,119 @@ function loopFinalizeCapture(): MockLoopClip | null {
   return clip;
 }
 
-/** Mint the next pass and roll. Mirrors the engine's loopStartCapture: the transport is
- *  recording AND playing, parked at the listening cursor. */
-function loopStartCapture(startQn: number): void {
+/** What a loop start did (MoshOps.Loop.cpp's LoopClaim plus whether it rolled). */
+interface MockLoopStart {
+  applied: boolean;
+  reason?: string;
+  recordTarget?: { trackId: string; deviceID: string };
+  disarmed?: string[];
+}
+
+/** The result fields a loop start adds: `recordTarget` only while rolling, `disarmed` only
+ *  when the claim took an arm off (the engine's loopStampClaim). */
+const loopStartFields = (start: MockLoopStart): Record<string, unknown> => ({
+  ...(start.applied && start.recordTarget ? { recordTarget: start.recordTarget } : {}),
+  ...(start.disarmed && start.disarmed.length > 0 ? { disarmed: start.disarmed } : {}),
+});
+
+/** The wave input `track` records from when it is armed: its own live choice, else the
+ *  first enabled input (cmdArmTrack's order). Empty when there is none. */
+function mockArmDevice(track: Track): string {
+  const live = MOCK_NO_INPUT ? [] : MOCK_WAVE_INPUTS.filter((input) => input.enabled).map((input) => input.deviceID);
+  const own = track.input?.kind !== "midi" ? track.input?.deviceID : undefined;
+  return own && live.includes(own) ? own : live[0] ?? "";
+}
+
+/** One input feeds one track (the engine's setTarget with move = true): when `deviceID`
+ *  lands on `track`, every other track that chose the same device is no longer fed by it,
+ *  so its `input.applied` goes false -- except the vocal loop's partner lane, whose choice
+ *  is applied THROUGH the lane that records (MoshOps.cpp, the snapshot's `applied`). */
+function mockInputMovedTo(track: Track, deviceID: string): void {
+  if (!deviceID) return;
+  const lead = loopLeadTrack(), takes = loopTakesTrack();
+  const partnerId = lead && takes && lead.id !== takes.id
+    ? (track.id === lead.id ? takes.id : track.id === takes.id ? lead.id : "") : "";
+  for (const other of snapshot.tracks) {
+    if (!other.input || other.input.kind === "midi" || other.input.deviceID !== deviceID) continue;
+    other.input = { ...other.input, applied: other.id === track.id || other.id === partnerId };
+  }
+}
+
+/** The tracks one microphone's monitor mode is shared by: every track that chose the same
+ *  wave input, and the vocal loop's two lanes (one voice, one microphone -- the engine moves
+ *  it between them, so a mode set through either is the mode of both). */
+function mockMonitorGroup(track: Track): Track[] {
+  const group = new Set<Track>([track]);
+  const lead = loopLeadTrack(), takes = loopTakesTrack();
+  if (lead && takes && lead.id !== takes.id && (track.id === lead.id || track.id === takes.id)) { group.add(lead); group.add(takes); }
+  for (const member of [...group]) {
+    const deviceID = member.input?.kind !== "midi" ? member.input?.deviceID : undefined;
+    if (!deviceID) continue;
+    for (const other of snapshot.tracks)
+      if (other.input?.kind !== "midi" && other.input?.deviceID === deviceID) group.add(other);
+  }
+  return [...group];
+}
+
+/** Mirrors MoshOps::loopClaimRecordTarget (planned by src/moshops/LoopRecordTarget.h): the
+ *  Takes lane becomes the SOLE wave record target. Every other armed audio lane is disarmed
+ *  (instrument tracks keep their keyboard), Takes is armed, and the input is the first of:
+ *  Takes' own choice, the Lead's, the first enabled wave input. A stored choice that is not
+ *  a live wave input counts as no choice. Nothing changes when there is no usable input. */
+function loopClaimRecordTarget(): MockLoopStart {
+  const takes = loopTakesTrack();
+  if (!takes) return { applied: false, reason: "Pick a track on the Mac first" };
+  const outcome = mockArmOutcome();
+  if ("error" in outcome) return { applied: false, reason: outcome.error };
+  const live = MOCK_NO_INPUT ? [] : MOCK_WAVE_INPUTS.filter((input) => input.enabled).map((input) => input.deviceID);
+  const present = (deviceID: string | undefined): deviceID is string => !!deviceID && live.includes(deviceID);
+  const deviceID = [takes.input?.deviceID, loopLeadTrack()?.input?.deviceID].find(present) ?? live[0];
+  if (!deviceID)
+    // Named by the lane's own name, as recording::loopNoInputReason (a friends-build song
+    // calls it "Recording"; there is no "Takes lane" for the singer to find).
+    return { applied: false, reason: `"${takes.name}" has no usable input — pick one in the track's In menu` };
+  const disarmed: string[] = [];
+  for (const track of snapshot.tracks) {
+    if (track.id === takes.id || !track.armed || track.isInstrument) continue;
+    track.armed = false;
+    disarmed.push(track.id);
+  }
+  takes.armed = true;
+  mockInputMovedTo(takes, deviceID);
+  return { applied: true, recordTarget: { trackId: takes.id, deviceID }, disarmed };
+}
+
+/** Claim the Takes lane, then mint the next pass and roll. Mirrors the engine's
+ *  loopStartCapture: the transport is recording AND playing, parked at the listening cursor;
+ *  a start that cannot roll mints no pass and says why. */
+function loopStartCapture(startQn: number, bypassCountIn = false): MockLoopStart {
+  const claim = loopClaimRecordTarget();
+  if (!claim.applied) {
+    invalidate();
+    return claim;
+  }
   mockLoop.passCounter += 1;
   mockLoop.current = { passId: `mock-pass-${mockLoop.passCounter}`, entryQn: startQn, order: mockLoop.passCounter };
   mockLoop.entryQn = startQn;
   mockLoop.auditionedId = null;
-  snapshot.transport = { ...snapshot.transport, recording: true, playing: true, position: loopQnToSeconds(startQn) };
+  // The count-in (set_count_in): the transport rolls from that many bars BEFORE the entry,
+  // recording, and the take begins at the entry -- loop_state reads "count_in" until then.
+  // Keep and Again bypass it (the singer never stopped). The mock's timeline starts at 0,
+  // so an entry at the very top has no room for a pre-roll and starts at once.
+  const countInBars = bypassCountIn ? 0 : snapshot.session.countInBars ?? 0;
+  const rollFromQn = Math.max(0, startQn - countInBars * loopQnPerBar());
+  snapshot.transport = { ...snapshot.transport, recording: true, playing: true, position: loopQnToSeconds(rollFromQn) };
   startPlayback();
   emit("transport", snapshot.transport);
+  emitRecWave();   // announce the take at once, as the engine's next tick does
   invalidate();
+  return claim;
 }
+
+/** recording::loopInCountIn — the playhead is still before the pass's entry. */
+const loopCountingIn = (): boolean =>
+  snapshot.transport.recording && mockLoop.current !== null
+  && snapshot.transport.position < loopQnToSeconds(mockLoop.current.entryQn);
 
 function loopStartPlayback(startQn: number): void {
   snapshot.transport = { ...snapshot.transport, recording: false, playing: true, position: loopQnToSeconds(startQn) };
@@ -2389,93 +2866,125 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
   }
   switch (command) {
     case "set_transport": {
-      const action = str(args.action);
-      // Mirrors recording::shouldFinalizeBeforeTransportAction: "continue" (Shift+Space) is a
-      // stop while recording, and a stop that skips the finalize leaves a Booth pass unlisted.
-      // Mirrors recording::shouldFinalizeBeforeLoopToggle too (2026-09-24 finding a): a bare
-      // {loop} toggle with no action field is ALSO a stop while recording, once the requested
-      // value actually differs from the current one -- native's Tracktion listener only fires
-      // stopIfRecording() on a real change, so a redundant {loop:true} while already looping
-      // must not finalize anything.
-      const requestedLooping = "loop" in args ? Boolean(args.loop) : null;
-      const loopToggleMidTake = snapshot.transport.recording && requestedLooping !== null
-        && requestedLooping !== snapshot.transport.looping;
-      const shouldFinalize = snapshot.transport.recording
-        && (action === "stop" || action === "toggle" || action === "continue"
-            || action === "record" || action === "to_start" || loopToggleMidTake);
-      if (shouldFinalize) {
-        const stopped = finalizeMockRecording(false);
-        if (!stopped.applied) return err(command, stopped.reason ?? "could not land recording take");
+      // Friends round 2: {marker} moves ONLY the insert marker (clamped to >= 0), after the
+      // play/stop handling as native does; any marker move (an explicit {position} without
+      // keepMarker, to_start, {marker}) also moves the loop's listening start, so Record
+      // starts where the producer put the playhead (MoshOps::loopFollowSeek).
+      const result = ((): CommandResult => {
+        const action = str(args.action);
+        // Mirrors recording::shouldFinalizeBeforeTransportAction: "continue" (Shift+Space) is a
+        // stop while recording, and a stop that skips the finalize leaves a Booth pass unlisted.
+        // Mirrors recording::shouldFinalizeBeforeLoopToggle too (2026-09-24 finding a): a bare
+        // {loop} toggle with no action field is ALSO a stop while recording, once the requested
+        // value actually differs from the current one -- native's Tracktion listener only fires
+        // stopIfRecording() on a real change, so a redundant {loop:true} while already looping
+        // must not finalize anything.
+        const requestedLooping = "loop" in args ? Boolean(args.loop) : null;
+        const loopToggleMidTake = snapshot.transport.recording && requestedLooping !== null
+          && requestedLooping !== snapshot.transport.looping;
+        const shouldFinalize = snapshot.transport.recording
+          && (action === "stop" || action === "toggle" || action === "continue"
+              || action === "record" || action === "to_start" || loopToggleMidTake);
+        if (shouldFinalize) {
+          const stopped = finalizeMockRecording(false);
+          if (!stopped.applied) return err(command, stopped.reason ?? "could not land recording take");
 
-        const next = { ...snapshot.transport };
-        if (action === "to_start") next.position = 0;
-        if ("position" in args) next.position = Math.max(0, num(args.position));
+          const next = { ...snapshot.transport };
+          // As native's position / to_start blocks: an explicit seek moves the insert marker
+          // here too, so the loop's follow-seek below goes to the NEW place, not the take's
+          // record-start marker.
+          if (action === "to_start") { next.position = 0; mockInsertMarker = 0; }
+          if ("position" in args) {
+            next.position = Math.max(0, num(args.position));
+            if (!args.keepMarker) mockInsertMarker = next.position;
+          }
+          applyMockLoopArgs(next, args);
+          snapshot.transport = next;
+          emit("transport", snapshot.transport);
+          return ok(command, snapshot.transport);
+        }
+
+        const t = snapshot.transport;
+        // Live 12's Space vs ⇧Space: a normal stop RETURNS to the insert marker
+        // (last play-start or explicit seek); a continue-start makes the next stop
+        // LEAVE the playhead. Mirrors MoshOps::cmdSetTransport's marker memory.
+        const posArg = "position" in args ? Math.max(0, num(args.position)) : null;
+        if (action === "play" || action === "record" || (action === "toggle" && !t.playing)
+            || (action === "continue" && !t.playing)) {
+          // REC-NO-INPUT fixture — mirrors the engine's record refusal: with no usable
+          // input the record branch errors with the named reason (a record START only;
+          // toggling an active recording OFF always works).
+          if (action === "record" && MOCK_NO_INPUT && !t.recording)
+            return err(command, "no armed track with a usable input — arm a track and pick an input in Settings > Audio");
+          if (action === "continue") {
+            mockViaContinue = true;
+          } else {
+            mockInsertMarker = posArg ?? t.position;
+            mockViaContinue = false;
+          }
+          if (action === "record") {
+            snapshot.transport = { ...t, recording: !t.recording, playing: true };
+          } else {
+            snapshot.transport = { ...t, playing: true };
+          }
+          startPlayback();
+          if (posArg != null) snapshot.transport = { ...snapshot.transport, position: posArg };
+          emit("transport", snapshot.transport);
+          emitRecWave();
+          return ok(command, snapshot.transport);
+        }
+        if (action === "toggle" || action === "stop" || action === "continue") {
+          stopPlayback();
+          // {action:"stop", position} (the drum grid sends it): the seek moves the marker, as
+          // native's position block does after its stop.
+          if (posArg != null && !args.keepMarker) mockInsertMarker = posArg;
+          const position = posArg ?? (mockViaContinue ? t.position : mockInsertMarker);
+          mockViaContinue = false;
+          snapshot.transport = { ...t, playing: false, recording: false, position };
+          emit("transport", snapshot.transport);
+          return ok(command, snapshot.transport);
+        }
+        if (action === "to_end") {
+          snapshot.transport = { ...t, position: snapshot.session.length ?? 16 };
+          emit("transport", snapshot.transport);
+          return ok(command, snapshot.transport);
+        }
+        if (action === "to_start") {
+          mockInsertMarker = 0;   // an explicit seek moves the insert marker
+          snapshot.transport = { ...t, position: 0 };
+          emit("transport", snapshot.transport);
+          return ok(command, snapshot.transport);
+        }
+        if (action === "record") {
+          snapshot.transport = { ...t, recording: !t.recording, playing: true };
+          startPlayback();
+          emit("transport", snapshot.transport);
+          emitRecWave();
+          return ok(command, snapshot.transport);
+        }
+        // direct field sets: position / loop
+        const next: Transport = { ...t };
+        if ("position" in args) {
+          next.position = Math.max(0, num(args.position));
+          // keepMarker (friends round 2): a playhead drag while playing seeks without moving
+          // the marker, so Stop still returns to where play started (native cmdSetTransport).
+          if (!args.keepMarker) mockInsertMarker = next.position;
+        }
         applyMockLoopArgs(next, args);
         snapshot.transport = next;
         emit("transport", snapshot.transport);
         return ok(command, snapshot.transport);
-      }
-
-      const t = snapshot.transport;
-      // Live 12's Space vs ⇧Space: a normal stop RETURNS to the insert marker
-      // (last play-start or explicit seek); a continue-start makes the next stop
-      // LEAVE the playhead. Mirrors MoshOps::cmdSetTransport's marker memory.
-      const posArg = "position" in args ? Math.max(0, num(args.position)) : null;
-      if (action === "play" || action === "record" || (action === "toggle" && !t.playing)
-          || (action === "continue" && !t.playing)) {
-        // REC-NO-INPUT fixture — mirrors the engine's record refusal: with no usable
-        // input the record branch errors with the named reason (a record START only;
-        // toggling an active recording OFF always works).
-        if (action === "record" && MOCK_NO_INPUT && !t.recording)
-          return err(command, "no armed track with a usable input — arm a track and pick an input in Settings > Audio");
-        if (action === "continue") {
-          mockViaContinue = true;
-        } else {
-          mockInsertMarker = posArg ?? t.position;
-          mockViaContinue = false;
-        }
-        if (action === "record") {
-          snapshot.transport = { ...t, recording: !t.recording, playing: true };
-        } else {
-          snapshot.transport = { ...t, playing: true };
-        }
-        startPlayback();
-        if (posArg != null) snapshot.transport = { ...snapshot.transport, position: posArg };
+      })();
+      if (!result.ok) return result;
+      const markerArg = "marker" in args;
+      if (markerArg) mockInsertMarker = Math.max(0, num(args.marker));
+      const markerMoved = markerArg || str(args.action) === "to_start" || ("position" in args && !args.keepMarker);
+      if (markerMoved) mockLoopFollowSeek(mockInsertMarker);
+      if (markerArg) {
         emit("transport", snapshot.transport);
         return ok(command, snapshot.transport);
       }
-      if (action === "toggle" || action === "stop" || action === "continue") {
-        stopPlayback();
-        const position = posArg ?? (mockViaContinue ? t.position : mockInsertMarker);
-        mockViaContinue = false;
-        snapshot.transport = { ...t, playing: false, recording: false, position };
-        emit("transport", snapshot.transport);
-        return ok(command, snapshot.transport);
-      }
-      if (action === "to_end") {
-        snapshot.transport = { ...t, position: snapshot.session.length ?? 16 };
-        emit("transport", snapshot.transport);
-        return ok(command, snapshot.transport);
-      }
-      if (action === "to_start") {
-        mockInsertMarker = 0;   // an explicit seek moves the insert marker
-        snapshot.transport = { ...t, position: 0 };
-        emit("transport", snapshot.transport);
-        return ok(command, snapshot.transport);
-      }
-      if (action === "record") {
-        snapshot.transport = { ...t, recording: !t.recording, playing: true };
-        startPlayback();
-        emit("transport", snapshot.transport);
-        return ok(command, snapshot.transport);
-      }
-      // direct field sets: position / loop
-      const next: Transport = { ...t };
-      if ("position" in args) { next.position = Math.max(0, num(args.position)); mockInsertMarker = next.position; }
-      applyMockLoopArgs(next, args);
-      snapshot.transport = next;
-      emit("transport", snapshot.transport);
-      return ok(command, snapshot.transport);
+      return result;
     }
 
     case "create_track": {
@@ -2655,6 +3164,10 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "remove_track": {
       const idx = snapshot.tracks.findIndex((t) => t.id === str(args.trackId));
       if (idx < 0) return err(command, "track not found");
+      // Native refuses while the transport records onto this track (an armed lane is the
+      // mock's record target). Nothing cascades to a paired vocal lane.
+      if (snapshot.transport.recording && snapshot.tracks[idx]!.armed)
+        return err(command, "cannot delete a track while recording onto it -- stop recording first");
       pushUndo(); snapshot.tracks.splice(idx, 1);
       snapshot.tracks.forEach((t, i) => (t.index = i));
       invalidate(); return ok(command);
@@ -3219,9 +3732,11 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // trim, so use a fixed placeholder length here rather than an args.length the
       // engine would ignore (matching cmdImportClip, not faking a trimmed clip). The
       // fixture beats under /mock/beats/ have a real duration and tempo (see MOCK_BEATS).
+      const targetError = mockImportTargetError(str(args.trackId), args.newTrack === true);
+      if (targetError) return err(command, targetError);
       const beatBpm = file.startsWith(MOCK_BEAT_DIR) ? MOCK_BEAT_BPM : undefined;
       return mockImportWave(command, file, name, str(args.trackId),
-        num(args.startSeconds, num(args.start, 0)), beatBpm);
+        num(args.startSeconds, num(args.start, 0)), beatBpm, args.newTrack === true);
     }
     // Bytes over the bridge (a drop). Native writes the bytes into the session's imports
     // and runs the SAME importWaveFileToTrack as import_clip. Without bytes it keeps its old
@@ -3231,29 +3746,35 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const data = str(args.dataBase64);
       if (!data) return ok(command);
       if (!name) return err(command, "missing 'name'");
+      const targetError = mockImportTargetError(str(args.trackId), args.newTrack === true);
+      if (targetError) return err(command, targetError);
       // No audio to analyse in the mock: a tempo in the file name stands in for what the
       // engine would hear in a real "88bpm" loop; otherwise detect falls back to its stub.
       const named = /(\d{2,3})\s?bpm/i.exec(name);
       const nameBpm = named && Number(named[1]) >= 40 && Number(named[1]) <= 240 ? Number(named[1]) : undefined;
       return mockImportWave(command, `/mock/imports/${name}`, name, str(args.trackId),
-        num(args.startSeconds, num(args.start, 0)), nameBpm);
+        num(args.startSeconds, num(args.start, 0)), nameBpm, args.newTrack === true);
     }
     case "move_clip": {
       const f = findClip(str(args.clipId)); if (!f) return err(command, "clip not found");
       // CAP-CLP-017 — the cross-track refusal is validated BEFORE any mutation, exactly
       // like the native handler: ripple describes a distance on the track the clip is
       // leaving, so it has no meaning across a move to another one.
-      if (args.ripple && "trackId" in args) {
-        const dest = findTrack(str(args.trackId));
-        if (dest && dest !== f.track)
-          return err(command, "ripple:true cannot be combined with a move to another track");
-      }
+      // Strict trackId, as native: a trackId naming no track is "no track: <id>" before
+      // anything moves (it used to be ignored after the time move had landed). An absent
+      // or empty trackId still means "stay on this track".
+      const hasDest = str(args.trackId) !== "";
+      const dest = hasDest ? findTrack(str(args.trackId)) : undefined;
+      if (hasDest && !dest) return err(command, `no track: ${str(args.trackId)}`);
+      const changesTrack = !!dest && dest !== f.track;
+      if (args.ripple && changesTrack)
+        return err(command, "ripple:true cannot be combined with a move to another track");
       pushUndo();
       const oldStart = f.clip.start, oldEnd = f.clip.start + f.clip.length;
       f.clip.start = Math.max(0, num(args.start, f.clip.start));
-      if ("trackId" in args) { // move across tracks
-        const dest = findTrack(str(args.trackId));
-        if (dest && dest !== f.track) { f.track.clips = f.track.clips.filter((c) => c.id !== f.clip.id); dest.clips.push(f.clip); }
+      if (changesTrack && dest) { // move across tracks, same undo step as the time move
+        f.track.clips = f.track.clips.filter((c) => c.id !== f.clip.id);
+        dest.clips.push(f.clip);
       }
       // CAP-CLP-017 — opt-in ripple (default absent ⇒ path above unchanged): same-track
       // clips at/after this clip's OLD end follow by the move distance. Mirrors
@@ -3826,6 +4347,24 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (mockFault("bpm-half")) return ok(command, { clipId: f.clip.id, bpm: bpm / 2, confidence: 0.2 });
       return ok(command, { clipId: f.clip.id, bpm, confidence: 0.8 });
     }
+    // Read-only tempo AND key of a clip, for the first-beat dialog (cmdDetectClipAnalysis +
+    // MoshOps::clipAnalysisResult). Unlike detect_clip_bpm, "nothing heard" is an answer,
+    // not an error: bpm 0 for no pulse, key null for no pitch. No undo step, no log line,
+    // no event. Not in MOCK_TXN_READS: TransactionSafe.h classes it async, so an open agent
+    // transaction refuses it, here as there.
+    case "detect_clip_analysis": {
+      const f = findClip(str(args.clipId));
+      if (!f || f.clip.type !== "wave") return err(command, "no wave clip: " + str(args.clipId));
+      const heard = mockClipTempo.get(f.clip.id) ?? (num(f.clip.sourceBpm, 120) || 120);
+      const tempo = mockFault("bpm-fail") ? { bpm: 0, bpmConfidence: 0 }
+        : mockFault("bpm-half") ? { bpm: heard / 2, bpmConfidence: 0.2 }
+          : { bpm: heard, bpmConfidence: 0.8 };
+      const inKey = mockClipKey.get(f.clip.id) ?? mockKeyFromName(f.clip.name) ?? MOCK_BEAT_KEY;
+      const key = mockFault("key-fail") ? null
+        : mockFault("key-unsure") ? { tonic: inKey.tonic, mode: inKey.mode, confidence: 0.4, margin: 0.01 }
+          : { tonic: inKey.tonic, mode: inKey.mode, confidence: 0.78, margin: 0.12 };
+      return ok(command, { clipId: f.clip.id, ...tempo, key });
+    }
 
     // ── recording transport + take lanes (comp tree) ─────────────────────────
     // No audio I/O in the browser dev mock, so "recording" is simulated against
@@ -3845,7 +4384,10 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         if (!outcome.applied)
           return ok(command, { trackId: t.id, armed: true, applied: false, reason: outcome.reason });
       }
-      t.armed = Boolean(args.armed); invalidate();
+      t.armed = Boolean(args.armed);
+      // Arming puts the track's input on it, taking it from any other track that had it.
+      if (t.armed && !t.isInstrument) mockInputMovedTo(t, mockArmDevice(t));
+      invalidate();
       return ok(command, { trackId: t.id, armed: t.armed, applied: true });
     }
     case "set_input_monitor": {
@@ -3857,8 +4399,13 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // recording would cut a Booth pass short from underneath BoothView's Hear-myself
       // toggle. Defer instead -- remember it, apply it once the take actually ends
       // (finalizeMockRecording), same as native's pendingMonitorModes_.
+      // Monitoring belongs to the input DEVICE (native: InputDevice::setMonitorMode), so
+      // every track whose chosen wave input is the same device moves with this one, and so
+      // do the vocal loop's two lanes (mockMonitorGroup). Any other track with no chosen
+      // input stands alone here: the mock has no default device model.
+      const sameDevice = mockMonitorGroup(t);
       if (snapshot.transport.recording && resolved !== t.monitor) {
-        mockPendingMonitor.set(t.id, resolved);
+        for (const o of sameDevice) mockPendingMonitor.set(o.id, resolved);
         invalidate();
         return ok(command, {
           trackId: t.id, mode: resolved, applied: false, deferred: true,
@@ -3867,8 +4414,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       }
       // The latest request wins: an immediate apply cancels any change deferred earlier for
       // this track (review of PR #739), same as native's pendingMonitorModes_.remove.
-      mockPendingMonitor.delete(t.id);
-      t.monitor = resolved;
+      for (const o of sameDevice) { mockPendingMonitor.delete(o.id); o.monitor = resolved; }
       invalidate();
       // Mirrors the NATIVE result shape (MoshOps.cpp cmdSetInputMonitor): {trackId, mode,
       // applied, reason?} — not the {monitor} this used to return before anything called
@@ -4043,7 +4589,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     }
     // A preference, NOT undoable (native set_key logs undoable:false and opens no
     // transaction), so no pushUndo here.
-    case "set_key": { snapshot.session.key = { tonic: str(args.tonic, snapshot.session.key?.tonic ?? "A"), mode: str(args.mode, snapshot.session.key?.mode ?? "minor") }; invalidate(); return ok(command); }
+    // `explicit` turns true once a tonic has been stored, and stays true (native: the project
+    // node holds ids::musicalTonic). A set_key that names only a mode stores no tonic.
+    case "set_key": { snapshot.session.key = { tonic: str(args.tonic, snapshot.session.key?.tonic ?? "A"), mode: str(args.mode, snapshot.session.key?.mode ?? "minor"), explicit: "tonic" in args || snapshot.session.key?.explicit === true }; invalidate(); return ok(command); }
     case "set_count_in": {
       const bars = num(args.bars, snapshot.session.countInBars ?? 0);
       if (![0, 1, 2].includes(bars)) return err(command, "bars must be 0 (off), 1 (one bar), or 2 (two bars)");
@@ -4187,7 +4735,11 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const txnId = str(args.transactionId);
       if (!txnId) {
         if (inBatch) return err(command, "a batch is already open");
-        pushUndo(); inBatch = true; return ok(command);
+        // At the 100-step cap pushUndo drops the oldest step for good, and its id with it.
+        const kept = { future: [...future], txnIds: history.length >= 100 ? mockTxnIds.slice(1) : [...mockTxnIds] };
+        pushUndo(); inBatch = true;
+        mockLegacyBatch = { depth: history.length, before: JSON.stringify(snapshot), ...kept };
+        return ok(command);
       }
 
       const name = str(args.name);
@@ -4244,7 +4796,18 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const txnId = str(args.transactionId);
       if (!txnId) {
         if (!inBatch) return err(command, "no batch is open");
-        inBatch = false; invalidate(); return ok(command);
+        inBatch = false;
+        // Nothing changed between begin and end: no undo step, as native (its batch is
+        // lazy), and the redo tail the begin dropped is put back.
+        const opened = mockLegacyBatch;
+        mockLegacyBatch = null;
+        if (opened && history.length === opened.depth && JSON.stringify(snapshot) === opened.before) {
+          history.pop();
+          mockTxnIds = opened.txnIds;
+          future.length = 0;
+          future.push(...opened.future);
+        }
+        invalidate(); return ok(command);
       }
       if (!mockTxn || mockTxn.id !== txnId)
         return err(command, `unknown_transaction: no transaction ${txnId}`);
@@ -4321,11 +4884,16 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         if (!setup.ok) return setup;
       }
       if (snapshot.transport.recording) return err(command, "Already recording — Stop first");
-      loopStartCapture(mockLoop.listeningQn);
+      const start = loopStartCapture(mockLoop.listeningQn);
+      // The engine's contract for a start that did not roll: ok, applied:false, a reason,
+      // and no pass named (MoshOps.Loop.cpp).
+      if (!start.applied)
+        return loopResult(command, args, `Not recording: ${start.reason}`,
+          { currentId: null, entryQn: mockLoop.listeningQn, reason: start.reason, ...loopStartFields(start) }, false);
       // currentId + entryQn: the engine's loop_record data shape (MoshOps.Loop.cpp).
       return loopResult(command, args, `Rolling from bar ${loopQnToBar(mockLoop.listeningQn).toFixed(1)}`,
         { passId: mockLoop.current?.passId ?? null, currentId: mockLoop.current?.passId ?? null,
-          entryQn: mockLoop.listeningQn });
+          entryQn: mockLoop.listeningQn, ...loopStartFields(start) });
     }
     case "loop_keep":
     case "loop_again": {
@@ -4338,6 +4906,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (recording) {
         if (requested && requested !== currentId)
           return err(command, "finish this pass first — only the current recording can be kept while rolling");
+        // Inside the count-in there is no take yet: refused, the transport untouched
+        // (recording::loopCountInRefusal; the phone gates the same moment as `busy`).
+        if (loopCountingIn()) return err(command, "Still counting in — wait for the downbeat");
       } else {
         const resolved = requested || mockLoop.lastId || "";
         if (!resolved || !loopFind(resolved))
@@ -4349,38 +4920,49 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (!found) return loopResult(command, args, "the pass captured nothing", {}, false);
 
       const lead = loopLeadTrack()!;
-      const takes = loopTakesTrack()!;
-      const destination = keeping ? lead : takes;
+      // Read the label BEFORE an Again removes the pass it names.
+      const label = mockLoopState().contributions.find((part) => part.id === targetId)?.label ?? "that part";
       pushUndo();
-      if (found.track.id !== destination.id) {
-        found.track.clips = found.track.clips.filter((c) => c.id !== found.clip.id);
-        destination.clips.push(found.clip);
-      }
-      found.clip.moshLoopKeeper = keeping;
-      found.clip.moshLoopRejected = !keeping;
-      // A keeper is audible by definition; a redo is preserved but muted, never deleted.
-      found.clip.mute = !keeping;
       if (keeping) {
+        if (found.track.id !== lead.id) {
+          found.track.clips = found.track.clips.filter((c) => c.id !== found.clip.id);
+          lead.clips.push(found.clip);
+        }
+        found.clip.moshLoopKeeper = true;
+        found.clip.moshLoopRejected = false;
+        found.clip.mute = false;   // a keeper is audible by definition
         const endQn = loopSecondsToQn(found.clip.start + found.clip.length);
         mockLoop.listeningQn = Math.max(0, Math.max(mockLoop.listeningQn, endQn - mockLoop.leadQn));
+        mockLoop.lastId = targetId;
+        mockLoop.reviewId = targetId;
       } else {
+        // AGAIN DELETES THE PASS (friends round 2; MoshOps.Loop.cpp cmdLoopAgain): one undo
+        // step (the pushUndo above) brings it back, same pass id and clip id; its file is
+        // left alone (Undo needs it). Applies to a kept pass too. The last/review ids are
+        // left naming it: loop state reports them as null while it is gone, and an Undo that
+        // brings it back makes it the target again (never an older pass, often a keeper).
+        found.track.clips = found.track.clips.filter((c) => c.id !== found.clip.id);
         mockLoop.listeningQn = Math.max(0, found.clip.moshLoopEntryQn ?? 0);
+        if (mockLoop.auditionedId === targetId) mockLoop.auditionedId = null;
       }
-      mockLoop.lastId = targetId;
-      mockLoop.reviewId = targetId;
-      // …and roll straight into the next pass. `applied` is the CLIP EDIT, which has
+      mockLoop.entryQn = mockLoop.listeningQn;
+      // …and roll straight into the next pass (no count-in: bypassCountIn). `applied` is the CLIP EDIT, which has
       // already committed by here; whether the loop could roll again is the separate,
-      // secondary `restarted` (MoshOps.Loop.cpp). The mock's transport always rolls.
-      loopStartCapture(mockLoop.listeningQn);
-      const label = mockLoopState().contributions.find((part) => part.id === targetId)?.label ?? "that part";
+      // secondary `restarted` (MoshOps.Loop.cpp), with its reason folded into `detail`.
+      const start = loopStartCapture(mockLoop.listeningQn, true);
+      const restart = { restarted: start.applied, ...(start.applied ? {} : { reason: start.reason }),
+        ...loopStartFields(start) };
       const bar = loopQnToBar(mockLoop.listeningQn).toFixed(1);
-      return loopResult(command, args,
-        keeping ? `Kept ${label}; recording from bar ${bar}` : `Redoing ${label} from bar ${bar}`,
+      const detail = start.applied
+        ? (keeping ? `Kept ${label}; recording from bar ${bar}` : `Deleted ${label}; recording from bar ${bar}`)
+        : `${keeping ? "Kept" : "Deleted"} ${label}; recording did not restart: ${start.reason}`;
+      return loopResult(command, args, detail,
         keeping
           ? { keptId: targetId, clipId: found.clip.id, listeningQn: mockLoop.listeningQn,
-              currentId: mockLoop.current?.passId ?? null, restarted: true }
-          : { rejectedId: targetId, listeningQn: mockLoop.listeningQn,
-              currentId: mockLoop.current?.passId ?? null, restarted: true });
+              currentId: mockLoop.current?.passId ?? null, ...restart }
+          : { deletedId: targetId, rejectedId: targetId, clipId: found.clip.id,
+              file: found.clip.sourceFile ?? "", listeningQn: mockLoop.listeningQn,
+              currentId: mockLoop.current?.passId ?? null, ...restart });
     }
     case "loop_hear": {
       if (!loopEngaged()) return err(command, "the loop is not set up — pick a Lead track first");
@@ -4648,6 +5230,48 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         audible: false, path: "none", held: 0, recordable: false, reason: "no audio device",
       });
     }
+    case "preview_scale": {
+      // "Hear the scale" (MoshOps.ScalePreview.cpp): validates as the engine does and answers
+      // with the schedule it would play. The mock has no device, so audible is always false.
+      const action = str(args.action);
+      if (action === "stop") { setMockScaleAsked(null); return ok(command, { stopped: false }); }
+      if (action !== "start") return err(command, 'action must be "start" or "stop"');
+      const tonic = str(args.tonic);
+      const pc = Object.prototype.hasOwnProperty.call(MOCK_TONIC_PC, tonic) ? MOCK_TONIC_PC[tonic] : undefined;
+      if (pc === undefined) return err(command, "tonic must be one of C, C#, Db, D, D#, Eb, E, F, F#, Gb, G, G#, Ab, A, A#, Bb, B");
+      const mode = str(args.mode);
+      if (mode !== "major" && mode !== "minor") return err(command, 'mode must be "major" or "minor"');
+      let bpm = snapshot.session.tempo || 120;
+      if ("bpm" in args) {
+        const b = num(args.bpm, Number.NaN);
+        if (!(b >= 20 && b <= 999)) return err(command, "bpm must be a number from 20 to 999");
+        bpm = b;
+      }
+      let beatsPerNote = 1;
+      if ("beatsPerNote" in args) {
+        beatsPerNote = Math.trunc(num(args.beatsPerNote, 0));
+        if (beatsPerNote < 1 || beatsPerNote > 8) return err(command, "beatsPerNote must be 1 to 8");
+      }
+      let anchor = 0;
+      let grid = "edit";
+      if ("clipId" in args) {
+        const f = findClip(str(args.clipId));
+        if (!f) return err(command, `no clip: ${str(args.clipId)}`);
+        if (f.clip.type === "wave" && !f.clip.autoTempo) { anchor = f.clip.start; grid = "clip"; }
+      }
+      if (grid === "edit") bpm = snapshot.session.tempo || 120;
+      const beat = 60 / bpm;
+      const bar = beat * (snapshot.session.timeSigNumerator ?? 4);
+      const ahead = snapshot.transport.position + 0.12;
+      const startsAt = anchor + Math.ceil((ahead - anchor) / bar - 1e-9) * bar;
+      const steps = mode === "minor" ? [0, 2, 3, 5, 7, 8, 10, 12] : [0, 2, 4, 5, 7, 9, 11, 12];
+      const tonicMidi = 57 + ((pc - 9 + 12) % 12);
+      const step = beat * beatsPerNote;
+      const notes = steps.map((s, i) => ({ pitch: tonicMidi + s, time: startsAt + i * step, length: step * 0.85 }));
+      const endsAt = notes[7].time + notes[7].length + 0.06;
+      setMockScaleAsked({ tonic, mode, bpm, ...("clipId" in args ? { clipId: str(args.clipId) } : {}) });
+      return ok(command, { tonic, mode, grid, audible: false, reason: "no audio device in the mock", startsAt, endsAt, notes });
+    }
     case "all_notes_off":
       return ok(command, { released: 0, held: 0 });
 
@@ -4782,7 +5406,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // current selection reads empty. set_audio_device clears it (recovery).
       const dead = Boolean(snapshot.session?.audioDeviceError);
       return ok(command, {
-        types: [{ name: "CoreAudio", outputs: ["MacBook Pro Speakers", "External Headphones"], inputs: ["MacBook Pro Microphone", "Scarlett 2i2"] }],
+        types: [{ name: "CoreAudio", outputs: ["MacBook Pro Speakers", "External Headphones"].filter((o) => !mockUnpluggedOutputs.has(o)), inputs: ["MacBook Pro Microphone", "Scarlett 2i2"] }],
         current: { ...mockAudioSel,
                    outputDevice: dead ? "" : mockAudioSel.outputDevice,
                    inputDevice: dead ? "" : mockAudioSel.inputDevice,
@@ -4808,7 +5432,25 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "set_audio_device": {
       // Machine preference (undoable:false on the backend) — reflect into the mock
       // selection so the next list_audio_devices shows the new device.
-      if (typeof args.outputDevice === "string") mockAudioSel.outputDevice = args.outputDevice;
+      const routeBefore = mockRouteNow();
+      // {restoreIntended:true} (a HEAR click over the speakers): native re-opens the chosen
+      // output only by the automatic restore's rules (audio::restoreOnRequestRefusal):
+      // never while a take rolls, never one that is not plugged in.
+      if (args.restoreIntended === true) {
+        const intended = mockIntendedOutput;
+        const asked = typeof args.outputDevice === "string" ? args.outputDevice : "";
+        if (!intended) return err(command, "No output was chosen to switch back to");
+        if (asked && asked !== intended)
+          return err(command, `restoreIntended names ${asked}, but the chosen output is ${intended}`);
+        if (snapshot.transport.recording || mockLoop.current)
+          return err(command, `A take is recording: Mosh switches back to ${intended} when it ends`);
+        if (mockUnpluggedOutputs.has(intended)) return err(command, `${intended} is not plugged in`);
+      }
+      // A device picked by hand is the new INTENDED output (MoshOps::rememberIntendedOutput).
+      if (typeof args.outputDevice === "string") {
+        mockAudioSel.outputDevice = args.outputDevice;
+        mockIntendedOutput = args.outputDevice;
+      }
       if (typeof args.inputDevice === "string") mockAudioSel.inputDevice = args.inputDevice;
       if (typeof args.type === "string") mockAudioSel.type = args.type;
       // DEGRADED-recovery mirror: a successful pick from the failed-open state IS
@@ -4819,7 +5461,10 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         snapshot.session.audioEnabled = true;
         invalidate();
       }
-      return ok(command);
+      publishMockOutputRoute(routeBefore);
+      // As native: the result is the selection now open (currentAudioSelection), route included.
+      return ok(command, { ...mockAudioSel, outputRoute: mockRouteNow().outputRoute,
+                           ...(mockIntendedOutput ? { intendedOutputDevice: mockIntendedOutput } : {}) });
     }
     case "retry_audio_device": {
       // AUD-017 — the mock has no HAL, so a retry always "succeeds": clear the error so
@@ -4829,23 +5474,50 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       return ok(command);
     }
     case "set_track_input": {
-      // RTG-001 — a routing preference (undoable:false). Stamp the track's input
-      // field so the picker reflects the choice. Empty deviceID clears the input.
+      // RTG-001 — a routing preference (undoable:false). Mirrors MoshOps::cmdSetTrackInput:
+      // validated before any write and refused while a take rolls; on the vocal loop's
+      // Lead / Takes pair the choice is written on BOTH lanes and applied to the one that
+      // records (the Lead only when it is the armed lane, else Takes); `applied:false` + a
+      // reason when the device is not a live input. Empty deviceID clears (both lanes).
       const t = snapshot.tracks.find((tr) => tr.id === str(args.trackId));
       if (!t) return err(command, "no track");
+      if (!("deviceID" in args)) return err(command, "missing 'deviceID'");
       const deviceID = str(args.deviceID);
-      if (deviceID) {
-        // The chosen input may be a wave OR a MIDI device (CTL-001 instrument tracks) —
-        // both are the deviceID-keyed "explicitly-chosen input". Resolve its name from
-        // whichever enumeration owns it so the picker reflects a readable label.
-        const dev = MOCK_WAVE_INPUTS.find((w) => w.deviceID === deviceID)
-          ?? MOCK_MIDI_INPUTS.find((m) => m.deviceID === deviceID);
-        t.input = { deviceID, name: dev?.name };
-      } else {
-        delete t.input;
+      if (snapshot.transport.recording) return err(command, "Stop recording before changing the input");
+      // The chosen input may be a wave OR a MIDI device (CTL-001 instrument tracks) —
+      // both are the deviceID-keyed "explicitly-chosen input".
+      const wave = MOCK_WAVE_INPUTS.find((w) => w.deviceID === deviceID);
+      const midi = wave ? undefined : MOCK_MIDI_INPUTS.find((m) => m.deviceID === deviceID);
+      const lead = loopLeadTrack();
+      const takes = loopTakesTrack();
+      // planTrackInputPair (src/moshops/LoopRecordTarget.h): a controller is never mirrored.
+      const paired = !midi && !!lead && !!takes && lead.id !== takes.id && (t.id === lead.id || t.id === takes.id);
+      const partner = paired ? (t.id === lead!.id ? takes! : lead!) : null;
+      const effective = paired ? (lead!.armed && !takes!.armed ? lead! : takes!) : t;
+      const lanes = partner ? [t, partner] : [t];
+      if (!deviceID) {
+        for (const lane of lanes) delete lane.input;
+        invalidate();
+        return ok(command, { trackId: t.id, deviceID: "", cleared: true, ...(partner ? { mirroredTo: partner.id } : {}) });
       }
+      const dev = wave ?? midi;
+      const live = !MOCK_NO_INPUT && !!dev && dev.enabled !== false;
+      const kind = wave ? "wave" as const : midi ? "midi" as const : undefined;
+      for (const lane of lanes)
+        lane.input = { deviceID, ...(dev ? { name: dev.name } : {}), ...(kind ? { kind } : {}), applied: live };
+      if (live && wave) mockInputMovedTo(effective, deviceID);
       invalidate();
-      return ok(command);
+      return ok(command, {
+        trackId: t.id, deviceID, ...(kind ? { kind } : {}),
+        applied: live, appliedTo: effective.id,
+        ...(partner ? { mirroredTo: partner.id } : {}),
+        // The mock's monitor mode is per track, so it never needs carrying; the engine's is
+        // per device and is copied to the new one.
+        ...(live && wave ? { monitor: effective.monitor ?? "automatic" } : {}),
+        ...(live ? {} : {
+          reason: MOCK_NO_INPUT || !dev ? "that input is not connected" : "that input is switched off",
+        }),
+      });
     }
     case "set_project_settings": return ok(command);
     case "save_as": {
@@ -4857,6 +5529,50 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       mockProjects.set(file, clone(snapshot));
       invalidate();
       return ok(command, { file });
+    }
+
+    // Friends round 2 — mirrors native cmdDismissAudioStall: acknowledges the pending stall
+    // (native appends an ack line to audio-stalls.jsonl), no undo step, then invalidates.
+    case "dismiss_audio_stall": {
+      const id = snapshot.session.lastAudioStall?.id ?? "";
+      delete snapshot.session.lastAudioStall;
+      invalidate();
+      return ok(command, { dismissed: id !== "", id });
+    }
+
+    // The V3 song title (2026-12-14) — mirrors native cmdRenameProject: the song saved under
+    // a sibling name with the same extension, the old one gone (native: to the Trash), the
+    // Recent list naming only the new one, the undo history untouched. Refuses an empty
+    // name and a name another song already has.
+    case "rename_project": {
+      const name = str(args.name).trim();
+      if (!name) return err(command, "give the song a name");
+      if (mpActive) return err(command, "leave the shared session before renaming the song");
+      if (snapshot.transport.recording) return err(command, "cannot rename the song while recording -- stop recording first");
+      const legal = name.replace(/[\\/:*?"<>|]/g, "").trim();
+      if (!legal || legal === "." || legal === "..") return err(command, "that name cannot be a file name");
+      const old = snapshot.session.editFile;
+      const slash = old.lastIndexOf("/");
+      const dir = slash >= 0 ? old.slice(0, slash) : "";
+      const base = old.slice(slash + 1);
+      const dot = base.lastIndexOf(".");
+      const ext = dot > 0 ? base.slice(dot) : ".mosh";
+      const target = `${dir}/${legal}${ext}`;
+      if (target === old) return ok(command, { file: old, name: legal });
+      if (mockProjects.has(target) || recentPaths.includes(target))
+        return err(command, `a song called "${legal}" is already there`);
+      mockProjects.delete(old);
+      recentPaths = recentPaths.filter((p) => p !== old);
+      // The file is not session state: native undo never moves it back. The mock's undo
+      // restores whole snapshots, so re-point the ones it holds.
+      for (const h of [...history, ...future]) if (h.session.editFile === old) h.session.editFile = target;
+      snapshot.session.editFile = target;
+      snapshot.session.dirty = false;
+      rememberProject(target);
+      syncRecents();
+      mockProjects.set(target, clone(snapshot));
+      invalidate();
+      return ok(command, { file: target, name: legal });
     }
 
     // Open an existing project — by path, or by index into the live Recent list. The
@@ -4901,30 +5617,50 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       mockLoop = freshLoopModel();   // the loop's pair belongs to the Edit that just left
       // TPL-001 — mirror the native recipe with the mock's own commands (synchronous
       // dispatch, exactly as native composes through execute()) so the UI sees the same
-      // shape: Beat, Lead vocal (Tuned Lead) with its armed Takes lane, and Ad-libs (not armed, Clean Lead),
-      // count-in 1, overdub, a four-bar loop, and no undo history.
+      // shape, top to bottom: Recording (the armed takes lane), Lead vocal (Tuned Lead),
+      // Ad-libs (not armed, Clean Lead), Beat; count-in 1, overdub, a four-bar loop, and no
+      // undo history.
       const template = str(args.template).trim().toLowerCase();
       if (template === "vocal") {
         const idOf = (r: CommandResult) => (r.data as { trackId?: string } | undefined)?.trackId ?? "";
-        const beatId = idOf(dispatch("create_track", { name: "Beat", type: "audio" }));
         const leadId = idOf(dispatch("create_track", { name: "Lead vocal", type: "audio" }));
         const adlibId = idOf(dispatch("create_track", { name: "Ad-libs", type: "audio" }));
-        const chain = (trackId: string, stem: string) => {
-          const file = MOCK_TRACK_PRESETS.find((p) => p.fileName === stem)?.file;
-          return !!trackId && !!file && dispatch("apply_track_preset", { trackId, file }).ok;
+        const beatId = idOf(dispatch("create_track", { name: "Beat", type: "audio" }));
+        // Each role's chain: this Mac's default when one is set (set_default_track_preset),
+        // else the bundled one; a default that names nothing, or is refused, falls back to
+        // the bundled chain and says "bundled-fallback" (native applyRoleChain).
+        const applyFile = (trackId: string, file: string | undefined): string => {
+          if (!trackId || !file) return "";
+          const r = dispatch("apply_track_preset", { trackId, file });
+          return r.ok ? (r.data as { presetId: string }).presetId : "";
         };
-        const leadChain = chain(leadId, "mosh-tuned-lead-v0");
-        const adlibChain = chain(adlibId, "mosh-clean-lead-v0");
+        const roleChain = (trackId: string, role: MockDefaultRole, bundledStem: string) => {
+          const chosen = mockDefaultTrackChain(role);
+          const own = applyFile(trackId, chosen?.preset.file);
+          if (own) return { presetId: own, source: "user-default", file: chosen!.preset.file };
+          const file = MOCK_TRACK_PRESETS.find((p) => p.fileName === bundledStem)?.file;
+          const bundled = applyFile(trackId, file);
+          if (bundled) return { presetId: bundled, source: mockTrackChainDefaults[role] ? "bundled-fallback" : "bundled", file };
+          return { presetId: "", source: "", file: undefined };
+        };
+        const leadChain = roleChain(leadId, "lead", "mosh-tuned-lead-v0");
+        const adlibChain = roleChain(adlibId, "adlibs", "mosh-clean-lead-v0");
         // The Takes lane is part of the song from the start (owner decision 2026-11-20):
         // the same loop_setup the phone uses, then the Lead's chain mirrored onto it.
         let takesId = "";
-        let takesChain = false;
+        let takesChain = "";
         if (leadId) {
           dispatch("arm_track", { trackId: leadId, armed: true });
           const pair = dispatch("loop_setup", { trackId: leadId });
           takesId = (pair.data as { takesTrackId?: string } | undefined)?.takesTrackId ?? "";
-          takesChain = chain(takesId, "mosh-tuned-lead-v0");
+          takesChain = applyFile(takesId, leadChain.file);   // the very file that went on the Lead
           dispatch("set_input_monitor", { trackId: takesId || leadId, mode: "automatic" });
+          if (takesId) {
+            // Owner order and name (2026-12-13): the takes lane is "Recording", at the top.
+            // Pairing is by id (mockLoop.takesTrackId), so the rename changes nothing else.
+            dispatch("rename_track", { trackId: takesId, name: "Recording" });
+            dispatch("move_track", { trackId: takesId, toIndex: 0 });
+          }
         }
         dispatch("set_count_in", { bars: 1 });
         dispatch("set_record_options", { overdub: true });
@@ -4937,8 +5673,9 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
           editFile: snapshot.session.editFile, template: "vocal",
           backingTrackId: beatId, vocalTrackId: leadId,
           beatTrackId: beatId, leadTrackId: leadId, adlibTrackId: adlibId,
-          takesTrackId: takesId, takesPreset: takesChain ? "mosh.tuned-lead" : "",
-          leadPreset: leadChain ? "mosh.tuned-lead" : "", adlibPreset: adlibChain ? "mosh.clean-lead" : "",
+          takesTrackId: takesId, takesPreset: takesChain,
+          leadPreset: leadChain.presetId, adlibPreset: adlibChain.presetId,
+          leadPresetSource: leadChain.source, adlibPresetSource: adlibChain.source,
           loopEnd,
         });
       }
@@ -5055,7 +5792,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const t = findTrack(str(args.trackId)); if (!t) return err(command, "track not found");
       const b = BUILTINS.find((x) => x.type === str(args.type)); if (!b) return err(command, "unknown builtin");
       pushUndo(); t.plugins = t.plugins ?? [];
-      t.plugins.push(mkBuiltinPlugin(b, t.plugins.length));
+      t.plugins.push(seedPairDetune(t, applyNewInsertDefaults(mkBuiltinPlugin(b, t.plugins.length))));
       invalidate(); return ok(command);
     }
     case "load_plugin": {
@@ -5090,8 +5827,15 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "remove_plugin": { const f = findPlugin(str(args.trackId), num(args.index)); if (!f) return err(command, "plugin not found"); pushUndo(); f.track.plugins!.splice(f.idx, 1); reindex(f.track); invalidate(); return ok(command); }
     case "reorder_plugin": {
       const f = findPlugin(str(args.trackId), num(args.index)); if (!f) return err(command, "plugin not found");
-      const to = num(args.toIndex); if (to < 0 || to >= f.track.plugins!.length) return ok(command);
-      pushUndo(); const [p] = f.track.plugins!.splice(f.idx, 1); f.track.plugins!.splice(to, 0, p); reindex(f.track); invalidate(); return ok(command);
+      // As the engine (cmdReorderPlugin): toIndex is required and clamped to the rack (the
+      // mock keeps no hidden mixer elements in `plugins`, so the rack is the whole list);
+      // a move that changes nothing is ok {moved:false} with no undo step.
+      if (typeof args.toIndex !== "number" || Number.isNaN(args.toIndex)) return err(command, "missing 'toIndex'");
+      const others = f.track.plugins!.length - 1;
+      const to = others === 0 ? f.idx : Math.trunc(Math.min(others, Math.max(0, args.toIndex)));
+      if (to === f.idx) { mockOpenedNoTxn = true; return ok(command, { moved: false, toIndex: f.track.plugins![f.idx].index }); }
+      pushUndo(); const [p] = f.track.plugins!.splice(f.idx, 1); f.track.plugins!.splice(to, 0, p); reindex(f.track); invalidate();
+      return ok(command, { moved: true, toIndex: p.index });
     }
     case "set_plugin_param": {
       const badGesture = gestureArgError(args); if (badGesture) return err(command, badGesture);
@@ -5100,6 +5844,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const p = pl.params?.find((x) => x.index === num(args.paramIndex)); if (!p) return err(command, "bad paramIndex");
       // One undo step per call, or per drag when the calls share a `gesture` id (as MoshOps).
       gestureUndoStep(str(args.gesture));
+      const onACurve = !!p.automated || !!p.points?.length || f.track.automationMode === "write";
       p.value = num(args.value);
       // 4OSC as the engine stores it: the normalised value clamped, mapped through the
       // parameter's (skewed) range in floats, read back from the raw value (no step snap:
@@ -5108,6 +5853,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       // A stepped parameter lands on its nearest state, and the read-out follows the
       // value, as in the engine (only where the mock knows the engine's wording).
       if (p.choices?.length) p.value = Math.round(Math.min(1, Math.max(0, p.value)) * (p.choices.length - 1)) / (p.choices.length - 1);
+      p.value = builtinParamSnap(pl.type, p.index, p.value);
       if (pl.type !== "4osc") { const shown = builtinParamDisplay(pl.type, p.index, p.value); if (shown !== undefined) p.display = shown; }
       // G10 — mirrors the native cmdSetPluginParam: when the owning track is armed
       // "write", capture a point at the current transport position in the SAME mutation
@@ -5116,6 +5862,17 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         p.points = p.points ?? [];
         p.points.push({ t: Math.max(0, num(snapshot.transport.position)), v: Math.min(1, Math.max(0, num(args.value))) });
         p.automated = p.points.length > 0;
+      }
+      // AutoTune's Detune is one setting for the vocal loop's Lead / Takes pair (MoshOps::
+      // linkedDetuneTuner): the other lane's tuner takes the same value in the same step.
+      // Not on a frozen lane, not when either lane's Detune is automated, and not in a
+      // multiplayer session.
+      const linked = pl.type === "moshAutoTune" && p.index === MOCK_AUTOTUNE_DETUNE && !onACurve && !mpActive ? loopPairPartner(f.track) : null;
+      const linkedParam = linked && !linked.frozen ? pairDetuneParam(f.track) : undefined;
+      if (linked && linkedParam) {
+        linkedParam.value = p.value;
+        linkedParam.display = p.display;
+        invalidate(); return ok(command, { linkedTrackId: linked.id });
       }
       invalidate(); return ok(command);
     }
@@ -5152,18 +5909,30 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       invalidate(); return ok(command, { key, value });
     }
     case "open_plugin_editor": return ok(command);
+    // Out-of-process hosting: the mock hosts nothing out of process, so there is never a
+    // sandboxed instance to restart (the native refusal, word for word).
+    case "restart_plugin": return err(command, "this plugin is not sandboxed");
+    case "restart_master_plugin": return err(command, "this plugin is not sandboxed");
+    case "set_plugin_hosting": {
+      const mode = str(args.mode);
+      if (mode !== "inProcess" && mode !== "sandboxEffects") return err(command, "mode must be inProcess or sandboxEffects");
+      return ok(command, { mode, available: true, appliesTo: "newly loaded plugins" });
+    }
 
     // Master-bus plugins — mirrors load_builtin/load_plugin/bypass_plugin/remove_plugin/
     // reorder_plugin/set_plugin_param/open_plugin_editor above one level up, on
     // snapshot.master.plugins (no owning track).
     case "load_master_builtin": {
       const b = BUILTINS.find((x) => x.type === str(args.type)); if (!b) return err(command, "unknown builtin");
+      // As the engine (masterBusFull): four visible plugins, refused before any undo step.
+      if (masterPlugins().length >= MASTER_PLUGIN_CAP) return err(command, "master bus is full");
       pushUndo(); const list = masterPlugins();
-      list.push(mkBuiltinPlugin(b, list.length));
+      list.push(applyNewInsertDefaults(mkBuiltinPlugin(b, list.length)));
       invalidate(); return ok(command, { index: list.length - 1 });
     }
     case "load_master_plugin": {
       const v = VST3S.find((x) => x.id === str(args.pluginId)); if (!v) return err(command, "unknown plugin");
+      if (masterPlugins().length >= MASTER_PLUGIN_CAP) return err(command, "master bus is full");
       pushUndo(); const list = masterPlugins();
       list.push({ index: list.length, name: v.name, type: v.format, enabled: true, external: true, isInstrument: v.isInstrument, params: mkParams(6) });
       invalidate(); return ok(command, { index: list.length - 1 });
@@ -5179,13 +5948,27 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
     case "reorder_master_plugin": {
       const f = findMasterPlugin(num(args.index)); if (!f) return err(command, "plugin not found");
       const list = masterPlugins();
-      const to = num(args.toIndex); if (to < 0 || to >= list.length) return ok(command);
-      pushUndo(); const [p] = list.splice(f.idx, 1); list.splice(to, 0, p); reindexMaster(); invalidate(); return ok(command);
+      // As the engine (cmdReorderMasterPlugin): toIndex is clamped to the chain in
+      // post-removal indices (absent or negative is the front); the position it already
+      // has is ok {moved:false} with no undo step.
+      const asked = typeof args.toIndex === "number" && !Number.isNaN(args.toIndex) ? args.toIndex : -1;
+      const to = Math.trunc(Math.min(list.length - 1, Math.max(0, asked)));
+      if (to === f.idx) { mockOpenedNoTxn = true; return ok(command, { toIndex: to, moved: false }); }
+      pushUndo(); const [p] = list.splice(f.idx, 1); list.splice(to, 0, p); reindexMaster(); invalidate();
+      return ok(command, { toIndex: to, moved: true });
     }
     case "set_master_plugin_param": {
+      const badGesture = gestureArgError(args); if (badGesture) return err(command, badGesture);
       const f = findMasterPlugin(num(args.index)); if (!f) return err(command, "plugin not found");
-      const p = masterPlugins()[f.idx].params?.find((x) => x.index === num(args.paramIndex)); if (!p) return err(command, "bad paramIndex");
-      pushUndo(); p.value = num(args.value);   // one undo step per call (MoshOps: beginTxn, no gesture)
+      const pl = masterPlugins()[f.idx];
+      const p = pl.params?.find((x) => x.index === num(args.paramIndex)); if (!p) return err(command, "bad paramIndex");
+      // One undo step per call, or per drag when the calls share a `gesture` id (as MoshOps).
+      gestureUndoStep(str(args.gesture));
+      p.value = Math.min(1, Math.max(0, num(args.value)));
+      // The read-out follows the value, as on a track (only where the mock knows the wording).
+      if (p.choices?.length) p.value = Math.round(p.value * (p.choices.length - 1)) / (p.choices.length - 1);
+      p.value = builtinParamSnap(pl.type, p.index, p.value);
+      const shown = builtinParamDisplay(pl.type, p.index, p.value); if (shown !== undefined) p.display = shown;
       invalidate(); return ok(command);
     }
     case "open_master_plugin_editor": return ok(command);
@@ -5887,10 +6670,27 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
         { plugin: "vital", name: "user-patch", file: "/presets/vital/user-patch.vital", source: "user" },
         // the bundled track-chain presets (resources/presets/track-chain/*.json) — applied
         // with apply_track_preset, never load_preset
-        ...MOCK_TRACK_PRESETS.map((p) => ({ plugin: "track-chain", name: p.fileName, file: p.file, source: "bundled" })),
+        // A track-chain entry also carries the preset's id and title, whether it parses
+        // (valid; error when not) and the roles it is this Mac's default for.
+        ...MOCK_TRACK_PRESETS.map((p) => ({
+          plugin: "track-chain", name: p.fileName, file: p.file, source: "bundled",
+          valid: true, id: p.id, title: p.name, defaultFor: mockDefaultForStem(p.fileName) as string[],
+        })),
+        // …and the ones saved on this Mac (save_track_preset)
+        ...mockUserTrackPresets.map((p) => ({
+          plugin: "track-chain", name: p.fileName, file: p.file, source: "user",
+          valid: true, id: p.id, title: p.name, defaultFor: mockDefaultForStem(p.fileName) as string[],
+        })),
+      ];
+      // Mirrors native: bundled first, then user, and a user file drops the bundled entry
+      // of the same plugin and file stem.
+      const userKeys = new Set(lib.filter((p) => p.source === "user").map((p) => `${p.plugin}/${p.name}`));
+      const deduped = [
+        ...lib.filter((p) => p.source === "bundled" && !userKeys.has(`${p.plugin}/${p.name}`)),
+        ...lib.filter((p) => p.source === "user"),
       ];
       const filter = str(args.plugin, "").toLowerCase();
-      return ok(command, { presets: filter ? lib.filter((p) => p.plugin === filter) : lib });
+      return ok(command, { presets: filter ? deduped.filter((p) => p.plugin === filter) : deduped });
     }
     // W2.2 (produce lane) — mirrors native cmdListPalette's CONTRACT: a fixed 12-item
     // fixture standing in for a measured palette-v2 manifest scan. Only the two bass
@@ -5932,42 +6732,244 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       const preset = mockTrackPresetByFile(file);
       if (!preset) return err(command, "preset file not found: " + file);
 
-      // Native ownership rule (MoshOps.Plugins.cpp): re-applying the SAME preset id
-      // replaces that preset's own group on the track (never stacks); a different id is
-      // added alongside (the caller removes the other group first, as the Start page does).
+      // Native ownership rule (MoshOps.Plugins.cpp): a track carries at most ONE preset.
+      //   - its tagged rows are exactly this preset, untouched: a no-op, no undo step;
+      //   - any other tagged rows (this preset edited, or another preset's): every tagged
+      //     row goes and this preset lands where the first of them was, one undo step;
+      //   - the rack already IS this preset, row for row, whatever tags it carries (none,
+      //     or a bundled chain plus an effect of the producer's own, saved under a new
+      //     name): ADOPTED, the rows are tagged in place (one undo step, adopted:true),
+      //     nothing is inserted. Checked ahead of the replace rule (2026-12-03);
+      //   - the rack is this preset's effects in order and nothing else, at least one row
+      //     tagged, values moved ("this preset, edited"): the WHOLE rack is replaced;
+      //   - otherwise the user's own rows stay and the preset goes after them.
       const rack = t.plugins ?? [];
+      const tagged = rack.filter((p) => !!p.preset);
       const owned = rack.filter((p) => p.preset?.id === preset.id);
-      const fresh = mockTrackPresetRows(preset);
+      const fresh = isMockUserPreset(preset) ? mockUserPresetRows(preset) : mockTrackPresetRows(preset);
       // ?mockFault=lost-autotune — a pre-#794 relaunch dropped the tuned chain's AutoTune.
       const lostTuner = preset.id === MOCK_TUNED_PRESET.id && mockFault("lost-autotune");
       if (lostTuner) {
         const at = fresh.findIndex((p) => p.type === "moshAutoTune");
         if (at >= 0) fresh.splice(at, 1);
       }
-      const sameAsPreset = !lostTuner && owned.length === fresh.length && owned.every((p, i) =>
-        p.preset?.stage === i && p.type === fresh[i]!.type && p.enabled
-        && p.params.length === fresh[i]!.params.length
-        && p.params.every((q, k) => Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9)
-        // …and its settings: a high-pass flipped to low-pass, or moved off 12 dB/oct, is
-        // not the preset any more (re-applying restores the slope, contract §1a).
-        && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value)
+      // An AutoTune keeps its tuning (native, 2026-12-14). When the preset has an AutoTune and
+      // the rack already has one, that tuner is KEPT: its Key (param 0), Scale (param 1) and
+      // Detune (param 9, 2026-12-15) are never written, the preset's other AutoTune values land on it in place (an
+      // automated parameter is skipped and named), and no second tuner is inserted. Which
+      // one: the first preset-tagged tuner, else the first of the user's own.
+      const tunerStage = fresh.findIndex((p) => p.type === "moshAutoTune");
+      const keptTuner = tunerStage < 0 ? undefined
+        : rack.find((p) => p.type === "moshAutoTune" && !!p.preset) ?? rack.find((p) => p.type === "moshAutoTune");
+      const isTuningParam = (type: string, k: number) => type === "moshAutoTune" && (k === 0 || k === 1 || k === 9);
+      // Does `p` hold what the preset's stage `i` says (native stageMismatch)? Type,
+      // enabled, every parameter, and its settings: a high-pass flipped to low-pass, or
+      // moved off the preset's slope, is not the preset any more. The AutoTune stage does
+      // not compare its tuning, nor an automated parameter (TunerKey::ignore).
+      const holdsStage = (p: Plugin, i: number) => {
+        const lenient = i === tunerStage;
+        return p.type === fresh[i]!.type && p.enabled === fresh[i]!.enabled
+          && p.params.length === fresh[i]!.params.length
+          && p.params.every((q, k) => (lenient && (isTuningParam(p.type, k) || (q.points?.length ?? 0) > 0))
+            || (Math.abs(q.value - fresh[i]!.params[k]!.value) < 1e-9 && (q.points?.length ?? 0) === 0))
+          && Object.entries(fresh[i]!.state ?? {}).every(([key, v]) => (p.state?.[key]?.value ?? v.value) === v.value);
+      };
+      const sameAsPreset = !lostTuner && tagged.length === owned.length && owned.length === fresh.length && owned.every((p, i) =>
+        p.preset?.stage === i && (p.preset?.revision ?? 0) === preset.revision && holdsStage(p, i)
         && (i === 0 || p.index === owned[i - 1]!.index + 1));
-      const result = (changed: boolean, replaced: boolean) => ok(command, {
+      const keyOf = (p: Plugin | undefined) => p ? {
+        root: Math.round((p.params.find((q) => q.index === 0)?.value ?? 0) * 11),
+        scale: Math.round((p.params.find((q) => q.index === 1)?.value ?? 0) * 2),
+        detune: Math.round((p.params.find((q) => q.index === 9)?.value ?? 0.5) * 200 - 100),
+      } : undefined;
+      const result = (changed: boolean, replaced: boolean, adopted: boolean, tuner?: Plugin, skipped: string[] = []) => ok(command, {
         trackId, presetId: preset.id, revision: preset.revision,
-        name: preset.name, changed, replaced,
+        name: preset.name, changed, replaced, adopted,
         stages: (t.plugins ?? []).filter((p) => p.preset?.id === preset.id)
           .map((p) => ({ index: p.index, processor: p.type === "highpass" ? "lowpass" : p.type, enabled: p.enabled })),
+        tunerKept: !!tuner,
+        ...(tuner ? { keyKept: keyOf(tuner) } : {}),
+        ...(tuner && skipped.length ? { skipped, skippedReason: "automated on the AutoTune that was kept, so left as it is" } : {}),
       });
-      if (sameAsPreset) return result(false, false);   // native opens no transaction here either
+      if (sameAsPreset) return result(false, false, false, tunerStage >= 0 ? owned[tunerStage] : undefined);   // native opens no transaction here either
+
+      if (!lostTuner && rack.length === fresh.length && rack.every((p, i) => holdsStage(p, i))) {
+        // Same guard as native: tags that are already exactly this preset's are a no-op.
+        const tagsDiffer = rack.some((p, i) => p.preset?.id !== preset.id || (p.preset?.revision ?? 0) !== preset.revision
+          || p.preset?.stage !== i || p.preset?.name !== preset.name);
+        const adoptedTuner = tunerStage >= 0 ? rack[tunerStage] : undefined;
+        if (!tagsDiffer) return result(false, false, false, adoptedTuner);
+        pushUndo();
+        rack.forEach((p, i) => { p.preset = { id: preset.id, name: preset.name, revision: preset.revision, stage: i }; });
+        invalidate();
+        return result(true, false, true, adoptedTuner);
+      }
+
+      // "This preset, edited" (native, 2026-12-03): the rack is the preset's effects in
+      // the preset's order and nothing else, at least one row preset-tagged, values moved.
+      // The WHOLE rack is replaced, untagged rows included, so an effect the producer
+      // added before saving is not doubled. An untagged rack is never taken. The kept
+      // tuner is never one of the rows taken away.
+      const processorOf = (type: string) => (type === "highpass" ? "lowpass" : type);
+      const edited = !lostTuner && tagged.length > 0 && rack.length === fresh.length
+        && rack.every((p, i) => processorOf(p.type) === processorOf(fresh[i]!.type));
+      const going = (edited ? rack : tagged).filter((p) => p !== keptTuner);
+
+      // A NEWLY inserted AutoTune takes the vocal pair's Detune and the song's explicit key
+      // (major or minor).
+      if (!keptTuner && tunerStage >= 0) seedPairDetune(t, fresh[tunerStage]!);
+      const songKey = snapshot.session.key;
+      if (!keptTuner && tunerStage >= 0 && songKey?.explicit && (songKey.mode === "major" || songKey.mode === "minor")
+        && NOTE_PC[songKey.tonic] !== undefined) {
+        const row = fresh[tunerStage]!;
+        const setChoice = (k: number, v: number) => {
+          const q = row.params.find((x) => x.index === k);
+          if (q) { q.value = v; q.display = builtinParamDisplay("moshAutoTune", k, v) ?? q.display; }
+        };
+        setChoice(0, NOTE_PC[songKey.tonic]! / 11);
+        setChoice(1, (songKey.mode === "major" ? 1 : 2) / 2);
+      }
+
+      // What the kept tuner needs: its non-tuning, non-automated values that differ, its
+      // bypass, its tag.
+      const skipped: string[] = [];
+      const keptWrites: { q: Plugin["params"][number]; value: number; display: string | undefined }[] = [];
+      let keptFlips = false, keptRetags = false;
+      if (keptTuner) {
+        const row = fresh[tunerStage]!;
+        for (const q of keptTuner.params) {
+          if (isTuningParam(keptTuner.type, q.index)) continue;
+          const want = row.params.find((x) => x.index === q.index);
+          if (!want) continue;
+          if ((q.points?.length ?? 0) > 0) { skipped.push(MOCK_AUTOTUNE_PARAM_IDS[q.index] ?? q.name); continue; }
+          if (Math.abs(q.value - want.value) >= 1e-9) keptWrites.push({ q, value: want.value, display: want.display ?? q.display ?? "" });
+        }
+        keptFlips = keptTuner.enabled !== row.enabled;
+        keptRetags = keptTuner.preset?.id !== preset.id || (keptTuner.preset?.revision ?? 0) !== preset.revision
+          || keptTuner.preset?.stage !== tunerStage || keptTuner.preset?.name !== preset.name;
+      }
+      const freshRows = keptTuner ? fresh.filter((_, i) => i !== tunerStage) : fresh;
+      if (going.length === 0 && freshRows.length === 0 && keptWrites.length === 0 && !keptFlips && !keptRetags)
+        return result(false, false, false, keptTuner, skipped);
 
       pushUndo();
-      const at = owned.length > 0 ? rack.indexOf(owned[0]!) : rack.length;
-      const kept = rack.filter((p) => p.preset?.id !== preset.id);
-      const insertAt = Math.min(at, kept.length);
-      t.plugins = [...kept.slice(0, insertAt), ...fresh, ...kept.slice(insertAt)];
+      const remaining = rack.filter((p) => !going.includes(p));
+      if (keptTuner) {
+        for (const w of keptWrites) { w.q.value = w.value; w.q.display = w.display; }
+        keptTuner.enabled = fresh[tunerStage]!.enabled;
+        keptTuner.preset = { id: preset.id, name: preset.name, revision: preset.revision, stage: tunerStage };
+        const at = remaining.indexOf(keptTuner);
+        t.plugins = [...remaining.slice(0, at), ...fresh.slice(0, tunerStage), keptTuner,
+          ...fresh.slice(tunerStage + 1), ...remaining.slice(at + 1)];
+      } else {
+        const at = going.length > 0 ? rack.indexOf(going[0]!) : rack.length;
+        const insertAt = Math.min(at, remaining.length);
+        t.plugins = [...remaining.slice(0, insertAt), ...fresh, ...remaining.slice(insertAt)];
+      }
       t.plugins.forEach((p, i) => { p.index = i; });
       invalidate();
-      return result(true, owned.length > 0);
+      return result(true, going.length > 0, false, keptTuner, skipped);
+    }
+    // The user's own track-chain presets. Mirrors native cmdSaveTrackPreset's CONTRACT:
+    // the same refusals in the same order, nothing in the song changes (no undo step, no
+    // retagging), and a taken name is refused with data {exists, existingTitle} so the
+    // menu can offer Replace. The mock keeps the saved rows instead of a file.
+    case "save_track_preset": {
+      const trackId = str(args.trackId);
+      if (!trackId) return err(command, "trackId is required -- a preset is saved from one named track");
+      const t = findTrack(trackId);
+      if (!t) return err(command, "no track: " + trackId);
+      if (t.type === "drum") return err(command, "a preset is saved from an audio track; this is a drum track");
+      if (t.isInstrument || (t.plugins ?? []).some((p) => p.isInstrument))
+        return err(command, "this track hosts an instrument; a preset is saved from an audio track");
+      if (t.isReturn) return err(command, "this is a return track; save the preset from the vocal track that feeds it");
+      const name = typeof args.name === "string" ? args.name.trim() : "";
+      if (!name) return err(command, "give the preset a name");
+      if ([...name].length > 64) return err(command, "a preset name is at most 64 characters");
+      const id = "user." + trackPresetSlug(name);
+
+      const chain = t.plugins ?? [];
+      const cant = (why: string) => err(command, "Can't save: " + why);
+      if (chain.length === 0) return cant("this track has no effects yet.");
+      if (chain.length > MOCK_MAX_PRESET_STAGES)
+        return cant(`this track has ${chain.length} effects and a preset holds at most ${MOCK_MAX_PRESET_STAGES}.`);
+      for (const p of chain) {
+        if (p.external)
+          return cant(`${p.name} is a third-party plugin. Presets hold Mosh's built-in effects only.`);
+        if (p.rave || !MOCK_PRESET_TYPES.has(p.type))
+          return cant(`${p.name} can't be saved in a preset. Presets hold Mosh's built-in effects only.`);
+        const automated = p.params.find((q) => (q.points?.length ?? 0) > 0);
+        if (automated) return cant(`${automated.name} on ${p.name} is automated`);
+        // The compressor's ratio is stored as a slope; 0 is "infinity to 1".
+        if (p.type === "compressor" && (p.params.find((q) => q.index === 1)?.value ?? 1) <= 0)
+          return cant(`the ${p.name}'s ratio is at its maximum (infinity to 1), which a preset can't hold. Turn the ratio down a little and save again.`);
+      }
+
+      const file = `${MOCK_USER_PRESET_DIR}${id}.json`;
+      const existing = mockUserTrackPresets.find((p) => p.file === file);
+      if (existing && args.overwrite !== true)
+        return { ok: false, command, error: "preset exists: " + existing.name,
+          data: { exists: true, existingTitle: existing.name, id, file } };
+      const revision = existing ? existing.revision + 1 : 0;
+      const rows = chain.map((p) => {
+        const row = structuredClone(p);
+        delete row.preset;
+        return row;
+      });
+      const saved: MockUserTrackPreset = { id, name, revision, fileName: id, file, aliases: [], rows };
+      mockUserTrackPresets = [...mockUserTrackPresets.filter((p) => p.file !== file), saved];
+      return ok(command, {
+        id, name, file, revision, overwritten: !!existing,
+        stages: rows.map((p) => ({ processor: p.type === "highpass" ? "lowpass" : p.type, bypassed: !p.enabled })),
+      });
+    }
+    case "delete_track_preset": {
+      const file = typeof args.file === "string" ? args.file : "";
+      if (!file.startsWith("/")) return err(command, "file is required -- the preset's path from list_presets");
+      if (file.startsWith("/presets/") || file.startsWith("/mock/presets/"))
+        return err(command, "Built-in presets can't be deleted.");
+      const leaf = file.startsWith(MOCK_USER_PRESET_DIR) ? file.slice(MOCK_USER_PRESET_DIR.length) : "";
+      if (!leaf || leaf.includes("/") || !leaf.toLowerCase().endsWith(".json"))
+        return err(command, "not a preset in your library: " + file);
+      const gone = mockUserTrackPresets.find((p) => p.file === file);
+      if (!gone) return err(command, "preset file not found: " + file);
+      mockUserTrackPresets = mockUserTrackPresets.filter((p) => p !== gone);
+      // Any role whose default names the deleted file is cleared (native
+      // clearTrackChainDefaultsNaming).
+      const clearedDefaults = mockDefaultForStem(gone.fileName);
+      for (const role of clearedDefaults) delete mockTrackChainDefaults[role];
+      return ok(command, { file, name: gone.name, clearedDefaults: clearedDefaults as string[] });
+    }
+    // This Mac's default chain for a new recording song's Lead vocal or Ad-libs. Mirrors
+    // native cmdSetDefaultTrackPreset: a machine preference, so no undo step; `file` is a
+    // listed track-chain preset (the user's or a bundled one), or null to clear the role.
+    case "set_default_track_preset": {
+      const role = args.role;
+      if (role !== "lead" && role !== "adlibs") return err(command, 'role must be "lead" or "adlibs"');
+      const fileArg = args.file;
+      const clearing = fileArg === null || fileArg === undefined;
+      const notAPath = "file must be a preset's path from list_presets, or null to go back to the Mosh default";
+      if (!clearing && typeof fileArg !== "string") return err(command, notAPath);
+      let changed = false;
+      if (clearing) {
+        changed = role in mockTrackChainDefaults;
+        delete mockTrackChainDefaults[role];
+      } else {
+        const file = fileArg as string;
+        if (!file.startsWith("/")) return err(command, notAPath);
+        const inLibrary = (dir: string) => file.startsWith(dir) && !file.slice(dir.length).includes("/");
+        if (!(inLibrary(MOCK_USER_PRESET_DIR) || inLibrary("/presets/track-chain/")) || !file.toLowerCase().endsWith(".json"))
+          return err(command, "not a track preset in the library: " + file);
+        const preset = MOCK_TRACK_PRESETS.find((p) => p.file === file) ?? mockUserTrackPresets.find((p) => p.file === file);
+        if (!preset) return err(command, "preset file not found: " + file);
+        changed = mockTrackChainDefaults[role] !== preset.fileName;
+        mockTrackChainDefaults[role] = preset.fileName;
+      }
+      const entry = (r: MockDefaultRole) => {
+        const chosen = mockDefaultTrackChain(r);
+        return chosen ? { name: chosen.preset.fileName, title: chosen.preset.name, file: chosen.preset.file, source: chosen.source, valid: true } : null;
+      };
+      return ok(command, { role, changed, defaults: { lead: entry("lead"), adlibs: entry("adlibs") } });
     }
     case "load_preset": {
       const t = findTrack(str(args.trackId));
@@ -5976,7 +6978,7 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       if (!file) return err(command, "preset file not found: ");
       // Mirrors native: a track-chain preset is refused by name on the instrument seam.
       if (file.includes("/track-chain/"))
-        return err(command, "this is a track preset, not an instrument patch -- apply it from the track's Vocal preset menu");
+        return err(command, "this is a track preset, not an instrument patch -- apply it from the track's Preset menu");
       const isVital = file.endsWith(".vital");
       if (!isVital) {
         // The .json branch, as cmdLoadPreset runs it on the built-in 4OSC: the file must
@@ -6414,10 +7416,12 @@ function dispatch(command: string, args: Record<string, unknown>): CommandResult
       });
       if (locked) emit("peer_selection", { peerId: "bo", trackId: locked.id, clipId: locked.clips[0]?.id ?? null });
       emit("peer_presence", { peerId: "bo", position: 5.25, playing: true, recording: false });
+      mpActive = true;
       invalidate();   // surface the freshly-stamped logicalIds to the UI snapshot
       return ok(command, { code });
     }
     case "mp_leave_session": {
+      mpActive = false;
       emit("mp_state", { active: false, peers: {}, locks: {} });
       return ok(command);
     }
@@ -6501,8 +7505,16 @@ function mockTxnPreDispatch(
   return null;   // admitted
 }
 
+/** ?mockFault=analysis-slow: how late detect_clip_analysis answers. */
+export const MOCK_ANALYSIS_SLOW_MS = 1500;
+
 export function mockExecute<T = unknown>(command: unknown): Promise<T> {
-  return Promise.resolve(mockExecuteSync(command) as unknown as T);
+  const result = mockExecuteSync(command);
+  // The clip is resolved (and a refusal answered) at once; only the listening is late.
+  if (result.ok && (command as { command?: unknown } | null)?.command === "detect_clip_analysis" && mockFault("analysis-slow")) {
+    return new Promise((resolve) => { setTimeout(() => resolve(result as unknown as T), MOCK_ANALYSIS_SLOW_MS); });
+  }
+  return Promise.resolve(result as unknown as T);
 }
 
 function mockExecuteSync(command: unknown): CommandResult {
@@ -6522,9 +7534,9 @@ function mockExecuteSync(command: unknown): CommandResult {
     : -1;
 
   // A panel drag's undo window ends at the next command that is not a read (MoshOps::
-  // execute ends it, and closes its step, before any command but the two gesture
+  // execute ends it, and closes its step, before any command but the three gesture
   // commands and txnsafe's reads): the drag's next call then opens a new step.
-  if (c.command !== "set_plugin_param" && c.command !== "set_plugin_state"
+  if (c.command !== "set_plugin_param" && c.command !== "set_plugin_state" && c.command !== "set_master_plugin_param"
       && !MOCK_TXN_READS.has(c.command) && c.command !== "get_snapshot")
     mockGesture = null;
 
@@ -6570,6 +7582,8 @@ function mockExecuteSync(command: unknown): CommandResult {
     w.__moshCmdTrace.push({ command: c.command, args: c.args ?? {}, ok: res.ok, resultIds });
   }
   if (res.ok && PROJECT_REPLACEMENTS.has(c.command)) {
+    // A new Edit has no "where play started" (native emitProjectReplaced resets it too).
+    mockInsertMarker = 0; mockViaContinue = false;
     emit("snapshot_invalidated", {
       projectReplaced: true,
       reason: c.command,
@@ -6590,6 +7604,7 @@ export function mockSnapshot<T = unknown>(): Promise<T> {
   // MOSHI-LOOP — snapshot.loop is DERIVED, never stored: rebuilt from the model on every
   // read, exactly as the native snapshot() embeds loopStateVar().
   syncLoopSnapshot();
+  stampStartMarker(snapshot.transport);
   return Promise.resolve(clone(snapshot) as unknown as T);
 }
 
@@ -6598,6 +7613,7 @@ export function mockSnapshot<T = unknown>(): Promise<T> {
 // This module is dev-mock only — a production `vite build` strips it entirely.
 export function __resetMockForTests(): void {
   stopPlayback();
+  setMockScaleAsked(null);
   resetMockAiTools();
   resetMockMeters();
   resetImportedPaths();
@@ -6607,12 +7623,15 @@ export function __resetMockForTests(): void {
   // seq climbs across resets and cross-call id matching silently breaks.
   clipSeq = 100;
   trackSeq = 10;
+  mpActive = false;
   snapshot = seedSnapshot();
   mockProjects.clear();
   recentPaths = seedRecentPaths();
   syncRecents();
   landedLayers.clear();
   mockCorpusLines = 0;
+  mockUserTrackPresets = [];
+  mockTrackChainDefaults = {};
   mockPluginBlocklist = [];
   mockAgentMemoryGlobal = { preference: [], drum_pattern: [], lyric_framework: [] };
   mockAgentMemoryProject = [];
@@ -6624,6 +7643,7 @@ export function __resetMockForTests(): void {
   mockTxnIds = [];            // CAP-PRJ-005 — the mirror follows the stacks it mirrors
   mockNextTxnId = 1;
   inBatch = false;
+  mockLegacyBatch = null;
   mockGesture = null;
   mockOpenedNoTxn = false;
   mockTxn = null;          // FS-B2a — a leaked transaction would refuse the next test's mutations
@@ -6632,10 +7652,16 @@ export function __resetMockForTests(): void {
   cmdLog.length = 0;
   mockLoop = freshLoopModel();
   mockLoopActionSeq = 0;
+  mockRecTakes.clear(); mockRecSeq = 0; mockRecRolling = false;
   mockPendingMonitor.clear();   // 2026-09-24 finding c — stale against a session now gone
   mockRemoteReset();
   mockClipTempo.clear();
+  mockClipKey.clear();
   mockMicPermission = seedMicPermission();
+  Object.assign(mockAudioSel, seedAudioSel());
+  mockIntendedOutput = "";
+  mockUnpluggedOutputs.clear();
+  mockInsertMarker = 0; mockViaContinue = false;
 }
 
 // Test-only: inject a synthetic "mosh_event" of the given type/payload straight

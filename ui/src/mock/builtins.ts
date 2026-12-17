@@ -27,11 +27,12 @@ export const BUILTINS = [
   { type: "moshXFeedback", name: "Mosh X-FDBK", category: "Mosh FX", isInstrument: false, builtin: true as const },
   { type: "highpass", name: "High-Pass", category: "Effects", isInstrument: false, builtin: true as const },
   { type: "softclip", name: "Mosh Soft Clipper", category: "Effects", isInstrument: false, builtin: true as const },
+  { type: "moshGate", name: "Mosh Gate", category: "Dynamics", isInstrument: false, builtin: true as const },
 ];
 
 // Mosh AutoTune's controls as the engine describes them (MoshAutoTunePlugin.cpp): the key
 // and the scale are named choices, the rest are ranges that read back in their own units.
-type AutoTuneSpec = { name: string; choices?: readonly string[]; min?: number; max?: number; scale?: number; decimals?: number; unit?: string };
+type AutoTuneSpec = { name: string; choices?: readonly string[]; min?: number; max?: number; scale?: number; decimals?: number; unit?: string; signed?: boolean };
 const AUTOTUNE_PARAMS: readonly AutoTuneSpec[] = [
   { name: "Key", choices: ["C", "C#/Db", "D", "D#/Eb", "E", "F", "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"] },
   { name: "Scale", choices: ["Chromatic", "Major", "Minor"] },
@@ -42,9 +43,16 @@ const AUTOTUNE_PARAMS: readonly AutoTuneSpec[] = [
   { name: "Output", min: -18, max: 6, decimals: 1, unit: "dB" },
   { name: "Glide", min: 0, max: 1, scale: 100, decimals: 0, unit: "%" },
   { name: "Look-ahead", min: 0, max: 12, decimals: 1, unit: "ms" },
+  { name: "Detune", min: -100, max: 100, decimals: 0, unit: "cents", signed: true },
 ];
-// C, chromatic, 80 ms, 100 %, 100 cents, 100 %, 0 dB, 100 %, 0 ms: a new plugin's values.
-const AUTOTUNE_DEFAULTS = [0, 0, 75 / 245, 1, 1 / 3, 1, 0.75, 1, 0];
+// C, chromatic, 80 ms, 100 %, 100 cents, 100 %, 0 dB, 100 %, 0 ms, 0 cents: a new plugin's values.
+const AUTOTUNE_DEFAULTS = [0, 0, 75 / 245, 1, 1 / 3, 1, 0.75, 1, 0, 0.5];
+/** AutoTune's Detune snaps to whole cents in the engine, whatever value arrives: the 0-1
+ *  value it then holds. Every other parameter is returned as given. */
+export function builtinParamSnap(type: string, index: number, value: number): number {
+  if (type !== "moshAutoTune" || !AUTOTUNE_PARAMS[index]?.signed) return value;
+  return (Math.round(Math.min(1, Math.max(0, value)) * 200 - 100) + 100) / 200;
+}
 
 /** What a built-in's parameter reads back as at a 0-1 `value`, where the mock knows the
  *  engine's own wording (Mosh AutoTune). Undefined elsewhere: the row shows the number. */
@@ -58,6 +66,7 @@ export function builtinParamDisplay(type: string, index: number, value: number):
   const v = Math.min(1, Math.max(0, value));
   if (spec.choices) return spec.choices[Math.round(v * (spec.choices.length - 1))];
   const physical = (spec.min ?? 0) + v * ((spec.max ?? 1) - (spec.min ?? 0));
+  if (spec.signed) { const n = Math.round(physical) || 0; return `${n > 0 ? "+" : ""}${n} ${spec.unit ?? ""}`; }
   return `${(physical * (spec.scale ?? 1)).toFixed(spec.decimals ?? 0)} ${spec.unit ?? ""}`.trim();
 }
 
@@ -116,14 +125,31 @@ const NATIVE: Record<string, NativeParam[]> = {
     { name: "Drive", min: 0, max: 24, def: 6, fmt: num3, minmax: true },
     { name: "Ceiling", min: -12, max: 0, def: -0.5, fmt: num3, minmax: true },
   ],
+  // MoshGatePlugin.cpp: threshold, attack, hold, release, range, in that order.
+  moshGate: [
+    { name: "Threshold", min: -80, max: 0, def: -45, fmt: num3, minmax: true },
+    { name: "Attack", min: 0.1, max: 100, def: 1, fmt: num3, minmax: true },
+    { name: "Hold", min: 0, max: 1000, def: 80, fmt: num3, minmax: true },
+    { name: "Release", min: 5, max: 2000, def: 150, fmt: num3, minmax: true },
+    { name: "Range", min: -80, max: 0, def: -80, fmt: num3, minmax: true },
+  ],
+  // MoshOTTPlugin.cpp, in index order. 0-6 are the original seven; 7-12 arrived with the
+  // measured DSP. def is the plugin's state-less default: a NEW insert's Depth is set to
+  // OTT_NEW_INSERT_DEPTH by load_builtin (see mkBuiltinPlugin's callers in bridge.mock.ts).
   moshOTT: [
-    { name: "Amount", min: 0, max: 1, def: 0.12, fmt: num3, minmax: true },
+    { name: "Depth", min: 0, max: 1, def: 0.12, fmt: num3, minmax: true },
     { name: "Time", min: 5, max: 500, def: 120, fmt: num3, minmax: true },
     { name: "Low Gain", min: -12, max: 12, def: 0, fmt: num3, minmax: true },
     { name: "Mid Gain", min: -12, max: 12, def: 0, fmt: num3, minmax: true },
     { name: "High Gain", min: -12, max: 12, def: 0, fmt: num3, minmax: true },
     { name: "Mix", min: 0, max: 1, def: 1, fmt: num3, minmax: true },
     { name: "Output", min: -18, max: 6, def: -1, fmt: num3, minmax: true },
+    { name: "In Gain", min: -24, max: 24, def: 0, fmt: num3, minmax: true },
+    { name: "Upward", min: 0, max: 2, def: 1, fmt: num3, minmax: true },
+    { name: "Downward", min: 0, max: 1, def: 1, fmt: num3, minmax: true },
+    { name: "Low Threshold", min: -24, max: 24, def: 0, fmt: num3, minmax: true },
+    { name: "Mid Threshold", min: -24, max: 24, def: 0, fmt: num3, minmax: true },
+    { name: "High Threshold", min: -24, max: 24, def: 0, fmt: num3, minmax: true },
   ],
   moshXFeedback: [
     { name: "Sensitivity", min: 0, max: 1, def: 0.65, fmt: num3, minmax: true },
@@ -204,6 +230,20 @@ export function setPhysical(plugin: Plugin, index: number, phys: number): void {
   p.display = q.fmt(q.min + p.value * (q.max - q.min));
 }
 
+/** Depth for a newly inserted Mosh OTT (MoshFxDsp.h kOttNewInsertDepth): the measured
+ *  plugin's own default. The state-less default stays 0.12, which stored projects keep. */
+export const OTT_NEW_INSERT_DEPTH = 1;
+
+/** What the engine's load_builtin / load_master_builtin do to a NEW insert beyond its
+ *  state-less defaults (MoshOps.Plugins.cpp applyNewInsertDefaults): a Mosh OTT starts at
+ *  Depth 100 %. */
+export function applyNewInsertDefaults(plugin: Plugin): Plugin {
+  if (plugin.type !== "moshOTT") return plugin;
+  setPhysical(plugin, 0, OTT_NEW_INSERT_DEPTH);
+  if (plugin.moshFx) plugin.moshFx = { ...plugin.moshFx, amount: OTT_NEW_INSERT_DEPTH, depth: OTT_NEW_INSERT_DEPTH };
+  return plugin;
+}
+
 export function mkParams(n: number): PluginParam[] {
   return Array.from({ length: n }, (_, i) => ({ index: i, name: ["Drive", "Tone", "Mix", "Decay", "Size", "Rate", "Depth", "Gain"][i] ?? `P${i}`, value: 0.5 }));
 }
@@ -224,8 +264,9 @@ export function mkBuiltinParams(type: string, isInstrument: boolean): PluginPara
 }
 export function mkMoshFx(type: string): MoshFxReadout | undefined {
   if (type === "moshAutoTune") return { kind: "autotune", inputHz: 449.0, targetHz: 440.0, correctionCents: -34.4, confidence: 0.91 };
-  if (type === "moshOTT") return { kind: "ott", amount: 0.12, timeMs: 120.0 };
+  if (type === "moshOTT") return { kind: "ott", amount: 0.12, timeMs: 120.0, depth: 0.12, timePct: 100, upward: 1, downward: 1 };
   if (type === "softclip") return { kind: "softclip" };
+  if (type === "moshGate") return { kind: "gate", thresholdDb: -45, rangeDb: -80 };
   if (type !== "moshXFeedback") return undefined;
   return {
     kind: "feedback",

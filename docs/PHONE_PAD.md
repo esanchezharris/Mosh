@@ -10,9 +10,24 @@ Mac. It opens `/pad#token=<hex>` in Safari — the token rides in the URL **frag
 so it never reaches an access log, and the page keeps it only in memory (no
 localStorage, cookies, or telemetry). Reloading the page requires scanning a fresh QR.
 
-The pad reuses the DAWN companion visual design (dark, high-contrast, thumb-sized
-targets) but is a distinct bundle from the `/web` DAWN Bridge / legacy Mosh-mode
-companion — see [IPHONE_COMPANION.md](IPHONE_COMPANION.md).
+Since 2026-12-03 the pad wears the V3 look: the desktop shell's dark surfaces, lime
+primary and record red, with thumb-sized targets (`ui/src/phonepad/DESIGN.md`). The
+colours are copies of `ui/src/v3/tokens.css`, pinned by
+`ui/src/phonepad/tests/v3Parity.test.ts`; the pad is dark only and lime only, whatever
+colorway the desktop uses. It is a distinct bundle from the `/web` DAWN Bridge / legacy
+Mosh-mode companion, which keeps its own paper look — see
+[IPHONE_COMPANION.md](IPHONE_COMPANION.md).
+
+| Banner | The tiles |
+|---|---|
+| PAIR PHONE, SETUP NEEDED, DISCONNECTED, PAUSED | All five disabled: unfilled, muted labels, still visible as tiles |
+| READY, REVIEWING and other stopped states | Keep lime and Again amber outline when they have a recording to act on (otherwise disabled, as above); Play All and Stop neutral; Put Me In dark red |
+| RECORDING | Banner and state in record red; Put Me In is disabled and filled record red as a status light; Stop stays live, and so do Keep and Again when they have a recording to act on |
+| Playing | Banner border and state in lime |
+
+What is live in each state is the policy's (`ui/src/phonepad/src/policy.ts`), not the
+stylesheet's: any tile the policy disables takes the disabled look, whatever the banner
+says. While a command is in flight or the host is busy, every tile but Stop is disabled.
 
 ## Where the pieces live
 
@@ -46,8 +61,9 @@ after 60 s without a phone explains same Wi-Fi, VPNs and the local-network promp
 
 - **LEAD** holds whole, playable contributions: the current keeper plus older ones
   still marked as kept and audible.
-- **Takes** holds the collapsed history — rejected passes and older unkept passes,
-  muted so they never sound in a normal playback, but never deleted.
+- **Takes** holds the collapsed history — older unkept passes, muted so they never sound
+  in a normal playback. Since 2026-12-14 Again deletes the pass it redoes (below), so a
+  rejected pass is found only in songs recorded before then.
 - The **listening start** (`listening.qn` / `listening.bar`) is where the next
   `Play All` or count-in begins; **entry** (`listening.entryQn`) is where the most
   recent pass's own recording began; **lead-in** (`listening.leadQn`) is how many
@@ -57,9 +73,18 @@ after 60 s without a phone explains same Wi-Fi, VPNs and the local-network promp
 
 Keeping a pass moves it to LEAD, advances the listening start to
 `max(previous listening start, that pass's end − lead-in)`, and restarts capture with
-no count-in. Rejecting a pass ("Again") mutes it, moves it to Takes, and rewinds to
-that pass's own entry point before restarting. Both are one undoable Tracktion
-transaction; navigation and lead-in are non-undoable preferences (Tracktion's
+no count-in. "Again" DELETES the pass from the song (friends round 2, 2026-12-14; a kept
+pass too: the owner's rule is "the take just recorded"), rewinds to that pass's own entry
+point and restarts. Its recording file stays in `<song> Recordings/` (Undo needs it), and
+the result names it (`deletedId`, `clipId`, `file`; `rejectedId` kept for older clients).
+The phone has no Undo: on the Mac the delete is one undo step that brings the same clip
+back (Keep is one too). Again pressed while recording first lands the pass, as its own
+step BELOW the delete, so a ⌘Z right after Again still brings the clip back at once. But
+Again restarts capture, and the Stop that ends the restarted pass lands it as a step on
+top: after that Stop the first ⌘Z removes the restarted pass and the second brings the
+deleted clip back (same pass id, same clip id). Pressing Again mid-take adds no extra ⌘Z
+before the clip returns. A Mac seek (ruler or lane click) also moves the listening start, so the
+next Record starts at the playhead. Navigation and lead-in are non-undoable preferences (Tracktion's
 `UndoManager` never sees them, matching the `set_count_in` posture elsewhere in
 MoshOps).
 
@@ -84,7 +109,7 @@ the backend it runs against and is not a claim about the engine.
 | `loop_setup {trackId?}` | one undoable txn for the track insert; the arm/disarm calls each log their own non-undoable line | Resolves or creates the LEAD/Takes pair, arms Takes, disarms LEAD, and — since the review-round fix — disarms a previously-paired Takes track it is re-pointing away from, so two lanes never capture the same input twice. |
 | `loop_record` | lifecycle, no txn | Auto-runs `loop_setup` if needed, then starts capture from the listening start. |
 | `loop_keep {targetId}` | one undoable txn (skipped on RESUME) | Promotes a pass to LEAD, marks it keeper, advances the listening start, restarts capture with no count-in. |
-| `loop_again {targetId}` | one undoable txn (skipped when idempotent) | Marks a pass rejected, mutes it, moves it to Takes, rewinds to its entry point, restarts capture with no count-in. |
+| `loop_again {targetId}` | one undoable txn (the removal); while recording the landing is its own step first | Deletes the pass's clip from the song (its WAV stays on disk), rewinds to its entry point, leaves `lastId` / `reviewId` naming the deleted pass (loop_state reports them as null while it is gone, and an Undo that brings it back makes it the target again), restarts capture with no count-in. Result: `deletedId`, `rejectedId` (same id, for older clients), `clipId`, `file`. A part still marked `rejected` comes from a song recorded before 2026-12-14 and shows as "preserved redo". |
 | `loop_hear {targetId}` | lifecycle, no txn | Finalizes an in-flight capture if needed, then plays from the target pass's entry point ("Review"). |
 | `loop_play_all` | lifecycle, no txn | Finalizes if needed, then plays from the listening start — backing, keepers, and the latest stopped unkept pass. |
 | `loop_stop` | lifecycle, stop-subset authority, never errors | Ends whatever is recording, preserving it: a pass the loop started is finalized as a pass; any other take (TopBar Record) lands the way a TopBar stop lands it, unstamped. Otherwise stops playback in place. `data.landed` says whether a take came out of it. |
@@ -157,6 +182,48 @@ Hear-myself toggle mid-take (deferred, not finalized, and applied once the take 
 Booth start that cannot roll after the export, and the Stop pad on a TopBar take, all on a
 loopback.
 
+**Every start claims the Takes lane, and the start is checked (2026-12-02).** The owner,
+on the phone, 2026-11: "hitting keep just stops the recording, it doesn't move the vocal and
+keep recording, same with again". The Lead had been armed by hand; Tracktion's
+`setTarget (…, move = true)` gives an input to ONE track and takes it from the others, so
+the Takes lane was left with no input, the pass rolled onto the Lead, and Keep and Again
+found nothing on Takes. Now `loop_record` and the restarts inside `loop_keep` / `loop_again`
+all go through one claim (`loopClaimRecordTarget`, planned by the pure `planLoopClaim` in
+`src/moshops/LoopRecordTarget.h`):
+
+- The Takes lane becomes the only WAVE record target: every other armed audio track is
+  disarmed, and Takes is targeted and armed on the planned device directly. Device
+  precedence: the Takes lane's stored input, the Lead's, the device live on Takes, the device
+  live on the Lead, the first wave input. A stored input whose device is absent counts as
+  none. The monitor mode ("Hear myself") is carried across a retarget. MIDI and instrument
+  arms are left alone.
+- The result carries `data.recordTarget {trackId, deviceID}` and, when the claim disarmed
+  anything, `data.disarmed [trackId…]`. When Takes is already the sole wave target on the
+  right device the claim does nothing and logs nothing.
+- After `startRecord()` the start is verified: the transport records and the Takes
+  instance records. If not, the transport is stopped, the count-in is put back, **no
+  current pass is minted**, and the answer is `ok:true, applied:false` with a `reason`
+  (`Recording did not start on "<lane>"`, or `"<lane>" has no usable input — pick one in
+  the track's In menu`, where `<lane>` is the recording lane's own track name: "Recording"
+  in a friends-build song since 2026-12-14, "<Lead> · Takes" in an older one). `set_transport` record keeps its `data.recording`
+  field and is not turned into an error.
+- **Keep and Again during the count-in are refused** with the transport untouched:
+  `Still counting in — wait for the downbeat`. Before, the engine stopped the transport and
+  answered "Nothing was captured". The phone already greyed them (`busy` in
+  `ui/src/phonepad/src/policy.ts`); the desktop policy (`ui/src/v3/loopPolicy.ts`,
+  `phase === "count_in"`) now has the same gate, and the parity test covers it. Stop stays
+  live.
+- If a take ever lands anywhere but Takes, the error says where:
+  `The take landed on "<track>", not "<lane>"`. Nothing is adopted from the Lead.
+- An external stop (the transport left record with no command executing) drops the stale
+  capture on the next timer tick and emits `loop`, so the pad does not sit in `recording`.
+
+The pad itself needed no change: it sends the same six actions and shows the receipt's
+`detail`. The desktop's quick record strip (`ui/src/v3/QuickRecord.tsx`) drives the same
+commands through the same policy without opening the Booth. Proven live only by
+`Mosh --v3-booth-smoke` on a loopback, which the gate does not run; the phone in a hand is
+`VERIFICATION.md` START-phone.
+
 `loop_keep` / `loop_again` report `applied:true` once the clip edit itself has
 committed, with a separate `data.restarted` bool and a `detail` that says plainly
 when the clip landed but the transport could not roll into the next take (headless,
@@ -212,14 +279,20 @@ confirm the staged file is newer than its source and actually contains the pad:
 ```sh
 find Contents/Resources/companion/pad.html -newer ui/src/phonepad/src/view.ts
 grep -c 'MOSHI · LOCAL' Contents/Resources/companion/pad.html   # expect 1
+grep -ci '#161a1a' Contents/Resources/companion/pad.html        # expect 1: the V3 look is in
 ```
+
+The last line looks for a colour that exists only in the stylesheet (`--surface`), and
+ignores case because the minifier may rewrite hex. `#0B0C0C` would prove nothing: it is
+also the `theme-color` in the HTML head.
 
 ## Tests and their boundaries
 
 - **`npm test`** (`vitest run`, from `ui/`) — the pad's pure logic lives in
   `ui/src/phonepad/tests/policy.test.ts` and is picked up automatically by the root
   `vitest.config.ts`'s `include: ["src/**/*.test.ts"]`; no separate invocation is
-  needed to include it in a normal `npm test` run.
+  needed to include it in a normal `npm test` run. `v3Parity.test.ts` beside it compares
+  the V3 colours copied into the pad's stylesheet with `ui/src/v3/tokens.css`.
 - **`npm run test:e2e`** (`playwright test`, from `ui/`) runs every configured
   project, including two the pad owns specifically: `chromium` (the React WebView
   app, unaffected by this work) and `phonepad` — a `375×812` viewport project that
@@ -268,6 +341,11 @@ remain owner acceptance:
   and take placement by ear are owner acceptance.** No gate, screenshot, or headless
   test can close these — see `docs/VERIFICATION.md` rows `PHONE-pair`, `PHONE-loop`,
   and `PHONE-recover`.
+- **How the pad looks on a phone is owner acceptance** (`PHONE-look`). The look is
+  asserted as computed styles in desktop Chrome at 375×812 and 375×635; safe areas, the
+  status-bar colour, focus zoom, which of the two layouts Safari picks, and legibility
+  in a hand are not something a browser fixture can show. The installed app serves the
+  pad it was built with, so the new look appears only after a rebuild and reinstall.
 - **Phone presence is now the engine's verdict** (fix wave, landed). `loopStateVar()`
   emits `phoneConnected`, and `ui/src/v3/phoneStatus.ts` reads it rather than comparing
   `phoneSeenMs` to `Date.now()` — a comparison that could never be true, because

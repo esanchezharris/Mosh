@@ -2,7 +2,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsModal } from "./SettingsModal";
-import { FileMenu } from "./FileMenu";
+import { runShellMenuAction } from "./nativeMenu";
 import { useV3 } from "./shellState";
 import { useSettings } from "../settings/store";
 import { pushEscapeHandler, escapeStackDepth } from "../hooks/escapeStack";
@@ -35,7 +35,7 @@ describe("V3 Settings overlay keyboard boundaries", () => {
   beforeEach(() => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
     useSettings.setState({ values: { uiShell: "v3" } });
-    useV3.setState({ settingsOpen: false, fileOpen: false, historyOpen: false });
+    useV3.setState({ settingsOpen: false, historyOpen: false });
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -50,7 +50,7 @@ describe("V3 Settings overlay keyboard boundaries", () => {
     host.remove();
     trigger.remove();
     useSettings.setState({ values: {} });
-    useV3.setState({ settingsOpen: false, fileOpen: false, historyOpen: false });
+    useV3.setState({ settingsOpen: false, historyOpen: false });
     expect(escapeStackDepth()).toBe(0);
   });
 
@@ -103,19 +103,15 @@ describe("V3 Settings overlay keyboard boundaries", () => {
     }
   });
 
-  it("returns focus to the File trigger when Settings was opened from its menu", () => {
-    act(() => {
-      root.render(React.createElement(React.Fragment, null,
-        React.createElement(FileMenu, { title: "song" }),
-        React.createElement(SettingsModal, { snapshot })));
-      useV3.getState().setFileOpen(true);
-    });
-    const settings = control(host, '[data-testid="v3-open-settings"]');
-    settings.focus();
-    act(() => settings.click());
+  it("Settings… from the native menu (open_settings) opens it once, stays open on a repeat, and Escape returns focus", () => {
+    act(() => { runShellMenuAction("open_settings"); });
+    expect(useV3.getState().settingsOpen).toBe(true);
+    act(() => { runShellMenuAction("open_settings"); });   // ⌘, again: idempotent, not a toggle
+    expect(useV3.getState().settingsOpen).toBe(true);
 
     act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
 
-    expect(document.activeElement).toBe(control(host, '[data-testid="v3-file-trigger"]'));
+    expect(useV3.getState().settingsOpen).toBe(false);
+    expect(document.activeElement).toBe(trigger);
   });
 });

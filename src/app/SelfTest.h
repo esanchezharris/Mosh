@@ -92,9 +92,14 @@ int runV3VocalSmoke (MoshEngine&, MoshOps&);
     SNAPSHOT's loop block (what the Booth renders) and asserts the pass registered as a Part:
     one more contribution, idle, no capture in flight, lastId naming it, the older unkept pass
     muted. Then Keep acts on it. Then a take ended by a stop that bypasses the finalize (an
-    export mid-take) must leave nothing in flight: neither a Booth start that cannot roll
-    (Takes disarmed) nor the next ordinary take may name or inherit the old pass. Last, the
-    Stop pad must end a take the TopBar started (loop_stop is the panic button).
+    export mid-take) must leave nothing in flight, and a Booth start with NOTHING armed
+    (Takes disarmed) arms the Takes lane itself and rolls a new pass. Then REC-KEEP-OWNER,
+    the owner's 2026-11 sequence: the Lead armed by hand and given an input, then
+    loop_record with no message pump in between -- the Takes input must be the one
+    recording, Keep must move the take to the Lead and keep recording, Again must reject it
+    and keep recording -- and Keep / Again inside the count-in are refused with the
+    transport untouched. Last, the Stop pad must end a take the TopBar started (loop_stop
+    is the panic button). The native gate does not run this smoke.
     Prints one "V3-BOOTH-SMOKE: {json}" line for scripts/v3-acceptance/run.py. */
 int runV3BoothSmoke (MoshEngine&, MoshOps&);
 

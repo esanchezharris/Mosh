@@ -89,6 +89,18 @@ export async function commandTrace(page: Page): Promise<TracedCommand[]> {
 
 /** A real click path proves a control is reachable; this pins WHICH command it sent.
  *  Passes once the trace holds a successful `command` whose args include `args`. */
+/** A click in the native macOS menu bar (src/app/MenuModel.h): the browser has no native
+ *  menu, so this delivers the `mosh_menu` event `{ action, file? }` the real one sends.
+ *  Actions: new_project, new_vocal_song, open_project, save, save_as, export_audio,
+ *  template_studio, open_checklist, open_settings, undo, redo, … */
+export async function nativeMenu(page: Page, action: string, file?: string): Promise<void> {
+  await page.evaluate(([a, f]) => {
+    const hook = (window as unknown as { __moshMockMenuForTests?: (a: string, f?: string) => void }).__moshMockMenuForTests;
+    if (!hook) throw new Error("the mock's native-menu hook is missing");
+    hook(a as string, (f as string | undefined) || undefined);
+  }, [action, file ?? ""] as const);
+}
+
 export async function expectDispatched(page: Page, command: string, args: Record<string, unknown> = {}): Promise<void> {
   await expect
     .poll(() => commandTrace(page), { message: `the UI dispatches ${command}` })
@@ -125,4 +137,25 @@ export async function trimClipRightBy(page: Page, clip: Locator, dxPx: number): 
 /** Number → from a clip's data-clip-start / -length attribute. */
 export async function clipNum(clip: Locator, attr: "data-clip-start" | "data-clip-length"): Promise<number> {
   return Number(await clip.getAttribute(attr));
+}
+
+// ── Track presets ────────────────────────────────────────────────────────────
+/** The inspector's Preset menu (TrackPresetMenu.tsx), opened: the menu locator. */
+export async function openPresetMenu(inspector: Locator): Promise<Locator> {
+  const menu = inspector.getByTestId("v3-track-preset-menu");
+  if (await menu.count() === 0) await inspector.getByTestId("v3-track-preset").click();
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** A preset's row in the open menu, by the exact name it is listed under. */
+export function presetRow(menu: Locator, title: string): Locator {
+  return menu.getByTestId("v3-track-preset-row").filter({ has: menu.page().locator(".nm").getByText(title, { exact: true }) });
+}
+
+/** Apply a preset to the inspector's track from its Preset menu. The menu closes itself. */
+export async function applyTrackPreset(inspector: Locator, title: string): Promise<void> {
+  const menu = await openPresetMenu(inspector);
+  await presetRow(menu, title).getByTestId("v3-track-preset-apply").click();
+  await expect(menu).toHaveCount(0);
 }

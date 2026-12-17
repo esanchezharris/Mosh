@@ -3,9 +3,10 @@ import type { CommandResult } from "../types";
 // The Start page's Beat step, React-free: getting a beat onto the Backing track at bar 1,
 // proposing its tempo, and confirming it.
 //
-// Owner decision (2026-10-30): DETECT, THEN CONFIRM. detect_clip_bpm proposes; the singer
-// confirms ("Use 88 BPM") or nudges (÷2 / ×2) or types; confirming sets the project tempo
-// and the loop to the clip. Imports never warp (LOOPINFO is pre-seeded on import since
+// Owner decision (2026-10-30): DETECT, THEN CONFIRM. detect_clip_analysis proposes (tempo
+// and key; beatSuggest.ts); the singer confirms ("Use 88 BPM, F minor") or nudges (÷2 / ×2)
+// or types; confirming sets the project tempo and key (acceptSuggestion) and the loop to
+// the clip (loopBeat). Imports never warp (LOOPINFO is pre-seeded on import since
 // 89d6090a), so the tempo moves the GRID under the beat, never the beat itself.
 
 export type Exec = (command: string, args?: Record<string, unknown>) => Promise<CommandResult | null>;
@@ -22,9 +23,12 @@ export const DROP_CAP_BYTES = 64 * 1024 * 1024;
 export const AUDIO_EXTENSIONS = [".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg"] as const;
 export const AUDIO_FILTERS = AUDIO_EXTENSIONS.map((e) => `*${e}`).join(";");
 
+/** To 0.01 BPM: a detected tempo that did not snap to a whole number (139.87) keeps its
+ *  precision, because 0.1 BPM still drifts about a tenth of a beat over a 4-minute beat.
+ *  set_tempo stores the double as given. */
 export function clampBpm(bpm: number): number {
   if (!Number.isFinite(bpm)) return 120;
-  return Math.min(MAX_BPM, Math.max(MIN_BPM, Math.round(bpm * 10) / 10));
+  return Math.min(MAX_BPM, Math.max(MIN_BPM, Math.round(bpm * 100) / 100));
 }
 
 /** "late night 88bpm.wav" → 88. Only plausible tempos count. */
@@ -63,8 +67,9 @@ export function proposeTempo(detected: Detected | null, fileName: string, sessio
 
 export const halveBpm = (bpm: number) => clampBpm(bpm / 2);
 export const doubleBpm = (bpm: number) => clampBpm(bpm * 2);
-/** What the card shows: whole numbers stay whole, otherwise one decimal. */
-export const formatBpm = (bpm: number) => (Number.isInteger(bpm) ? String(bpm) : bpm.toFixed(1));
+/** What the card shows: whole numbers stay whole, otherwise up to two decimals (139.5,
+ *  139.87), so the text the form parses back is the tempo that was detected. */
+export const formatBpm = (bpm: number) => (Number.isInteger(bpm) ? String(bpm) : String(Math.round(bpm * 100) / 100));
 
 export function looksLikeAudioName(name: string): boolean {
   const n = name.toLowerCase();
@@ -74,6 +79,8 @@ export function looksLikeAudioName(name: string): boolean {
 export type BeatSource =
   | { kind: "path"; file: string }
   | { kind: "data"; name: string; dataBase64: string };
+
+const BACKING_MISSING = "The Backing track went missing, so the beat wasn't added. Start the song again.";
 
 export interface ImportedBeat {
   ok: boolean;
@@ -87,22 +94,25 @@ export interface ImportedBeat {
  *  beat removed. A corrupt or unsupported file (refused by the engine after the extension
  *  check passed) therefore leaves the singer's old beat exactly where it was.
  *
- *  The engine falls back to the first audio track when a trackId does not resolve, with no
- *  error (MoshOps.Clips.cpp importWaveFileToTrack). The result names the track it used, so
- *  a beat that landed anywhere but Backing is undone and reported, never left on the
- *  vocal. */
+ *  The engine refuses a trackId that does not resolve ("no track: <id>", strict since
+ *  2026-12-01), which is reported in the singer's words. The result also names the track
+ *  it used, so a beat that somehow landed anywhere but Backing is undone and reported,
+ *  never left on the vocal. */
 export async function importBeat(exec: Exec, source: BeatSource, backingTrackId: string,
   previousClipId: string | null): Promise<ImportedBeat> {
   const result = source.kind === "path"
     ? await exec("import_clip", { file: source.file, trackId: backingTrackId, startSeconds: 0 })
     : await exec("import_clip_data", { name: source.name, dataBase64: source.dataBase64, trackId: backingTrackId, start: 0 });
-  if (!result?.ok) return { ok: false, clipId: null, error: result?.error ?? "The beat couldn't be added" };
+  if (!result?.ok) {
+    if ((result?.error ?? "").startsWith("no track")) return { ok: false, clipId: null, error: BACKING_MISSING };
+    return { ok: false, clipId: null, error: result?.error ?? "The beat couldn't be added" };
+  }
   const data = result.data as { clipId?: unknown; trackId?: unknown } | undefined;
   const clipId = typeof data?.clipId === "string" ? data.clipId : null;
   const landedOn = typeof data?.trackId === "string" ? data.trackId : null;
   if (landedOn !== null && landedOn !== backingTrackId) {
     await exec("undo", {});
-    return { ok: false, clipId: null, error: "The Backing track went missing, so the beat wasn't added. Start the song again." };
+    return { ok: false, clipId: null, error: BACKING_MISSING };
   }
   if (!clipId) return { ok: false, clipId: null, error: "The engine didn't name the new clip" };
   if (previousClipId && previousClipId !== clipId) {
@@ -114,24 +124,8 @@ export async function importBeat(exec: Exec, source: BeatSource, backingTrackId:
   return { ok: true, clipId, error: null };
 }
 
-/** detect_clip_bpm, read-only. Null when the engine can't hear a pulse. */
-export async function detectBpm(exec: Exec, clipId: string): Promise<Detected | null> {
-  try {
-    const r = await exec("detect_clip_bpm", { clipId });
-    const d = r?.ok ? r.data as { bpm?: unknown; confidence?: unknown } | undefined : undefined;
-    const bpm = typeof d?.bpm === "number" ? d.bpm : 0;
-    if (!(bpm > 0)) return null;
-    return { bpm, confidence: typeof d?.confidence === "number" ? d.confidence : 0 };
-  } catch {
-    return null;
-  }
-}
-
-/** "Use N BPM": the tempo (one undo step), then the loop to the clip (machine state). */
-export async function confirmTempo(exec: Exec, bpm: number, clip: { start: number; length: number }): Promise<string | null> {
-  const tempo = await exec("set_tempo", { bpm: clampBpm(bpm) });
-  if (!tempo?.ok) return tempo?.error ?? "Couldn't set the tempo";
+/** Loop the beat end to end (machine state: not an undo step). Null, or the engine's words. */
+export async function loopBeat(exec: Exec, clip: { start: number; length: number }): Promise<string | null> {
   const loop = await exec("set_transport", { loop: true, loopStart: clip.start, loopEnd: clip.start + clip.length });
-  if (!loop?.ok) return loop?.error ?? "Couldn't loop the beat";
-  return null;
+  return loop?.ok ? null : loop?.error ?? "Couldn't loop the beat";
 }

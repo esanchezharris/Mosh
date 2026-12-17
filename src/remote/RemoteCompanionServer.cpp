@@ -527,20 +527,34 @@ juce::var RemoteCompanionServer::handleRequest (const Request& request)
         if (! finished.ok)
             return err (finished.error);
 
-        auto* args = new juce::DynamicObject();
-        args->setProperty ("file", finished.file.getFullPathName());
-        args->setProperty ("name", finished.name);
-        if (finished.trackId.isNotEmpty())
-            args->setProperty ("trackId", finished.trackId);
-        args->setProperty ("startSeconds", body.getProperty ("startSeconds", 0.0));
+        // The take lands on the track the phone named when it started. import_clip is
+        // strict about trackId (an id that no longer resolves is "no track: <id>", not a
+        // silent landing elsewhere), and a take must never be lost because its track was
+        // deleted mid-recording: on exactly that error, land it on a new track instead.
+        auto importTake = [this, &finished, &body] (bool onNewTrack) {
+            auto* args = new juce::DynamicObject();
+            args->setProperty ("file", finished.file.getFullPathName());
+            args->setProperty ("name", finished.name);
+            if (onNewTrack)
+                args->setProperty ("newTrack", true);
+            else if (finished.trackId.isNotEmpty())
+                args->setProperty ("trackId", finished.trackId);
+            args->setProperty ("startSeconds", body.getProperty ("startSeconds", 0.0));
 
-        auto* command = new juce::DynamicObject();
-        command->setProperty ("command", "import_clip");
-        command->setProperty ("args", juce::var (args));
+            auto* command = new juce::DynamicObject();
+            command->setProperty ("command", "import_clip");
+            command->setProperty ("args", juce::var (args));
 
-        auto imported = callOnMessageThread ([this, commandVar = juce::var (command)] {
-            return commandHandler ? commandHandler (commandVar) : juce::var();
-        });
+            return callOnMessageThread ([this, commandVar = juce::var (command)] {
+                return commandHandler ? commandHandler (commandVar) : juce::var();
+            });
+        };
+
+        auto imported = importTake (false);
+        if (finished.trackId.isNotEmpty()
+            && ! (bool) imported.getProperty ("ok", false)
+            && imported.getProperty ("error", {}).toString().startsWith ("no track"))
+            imported = importTake (true);
 
         auto* data = new juce::DynamicObject();
         data->setProperty ("takeId", finished.takeId);

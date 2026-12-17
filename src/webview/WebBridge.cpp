@@ -1,4 +1,5 @@
 #include "WebBridge.h"
+#include "ClipAnalysisHop.h"
 #include "UiResourcePathGuard.h"
 #include "WebViewCursor.h"
 #include "../agent/CertifiedSkillLoader.h"
@@ -316,6 +317,27 @@ juce::WebBrowserComponent::Options WebBridge::buildOptions()
                         });
                         return;
                     }
+
+                    // detect_clip_analysis listens to a beat for about 0.2 s: too long for
+                    // the message thread. The lookup goes through the ordinary seam here
+                    // (args.__resolveOnly), the listening runs on a worker, and the answer
+                    // comes back on the message thread: webview/ClipAnalysisHop.h, which
+                    // MoshTests drives with fakes. Main.cpp sets the worker; without one
+                    // the command would run inline, which is a wiring fault, so say so.
+                    if (safeName == "detect_clip_analysis")
+                    {
+                        if (clipAnalysisWorker != nullptr)
+                        {
+                            mosh::bridge::runClipAnalysis (
+                                args[0], commandHandler, clipAnalysisWorker,
+                                [] (mosh::bridge::Job job) { juce::Thread::launch (std::move (job)); },
+                                [] (mosh::bridge::Job job) { juce::MessageManager::callAsync (std::move (job)); },
+                                completion);
+                            return;
+                        }
+                        jassertfalse;
+                        juce::Logger::writeToLog ("WebBridge: detect_clip_analysis has no worker; listening on the message thread");
+                    }
                     completion (commandHandler (args[0]));
                 }
                 else
@@ -325,6 +347,13 @@ juce::WebBrowserComponent::Options WebBridge::buildOptions()
                     err->setProperty ("error", "no command handler bound (Stage 1+)");
                     completion (juce::var (err));
                 }
+            })
+        .withNativeFunction (
+            juce::Identifier ("reveal_audio_stall_report"),
+            [this] (const juce::Array<juce::var>&,
+                    juce::WebBrowserComponent::NativeFunctionCompletion completion)
+            {
+                completion (revealAudioStallReportHandler ? revealAudioStallReportHandler() : juce::var());
             })
         .withNativeFunction (
             juce::Identifier ("get_snapshot"),

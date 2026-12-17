@@ -26,6 +26,12 @@ const rejected = (r: unknown): boolean => !(r as { ok?: boolean } | null)?.ok;
 // stays a pure function (its unit tests call it with no store at all), and it is OMITTED
 // entirely when off — the native default is false, and not sending the key keeps a
 // ripple-off drag byte-identical to the command this shipped with.
+//
+// Cross-track move (2026-12-01): `toTrackId` names the row the clip was dropped on when
+// that is not its own. It rides on the same move_clip as the time move, so the two are one
+// undo step. Ripple is left out of that command: the engine refuses ripple across a track
+// change, and the caller does not offer another row while ripple is on. A drag that only
+// went up or down has no preview, and sends `start: origStart`.
 export function commitClipDrag(
   kind: "move" | "trim-l" | "trim-r" | "stretch",
   preview: DragPos | null,
@@ -34,6 +40,7 @@ export function commitClipDrag(
   exec: Exec,
   setPreview: (p: DragPos | null) => void,
   ripple = false,
+  toTrackId?: string,
 ): void {
   const rippleArg = ripple ? { ripple: true } : {};
   if (kind === "stretch") {
@@ -45,6 +52,12 @@ export function commitClipDrag(
     } else {
       setPreview(null);
     }
+    return;
+  }
+  if (kind === "move" && toTrackId) {
+    void exec("move_clip", { clipId, start: preview ? preview.start : origStart, trackId: toTrackId }).then((r) => {
+      if (rejected(r)) setPreview(null); // refused → the clip is back where it was
+    });
     return;
   }
   if (kind === "move") {
@@ -70,4 +83,21 @@ export function commitClipDrag(
       if (rejected(r)) setPreview(null); // command rejected → revert the trim preview
     });
   }
+}
+
+/** One track row's vertical extent on screen (client px), top to bottom. */
+export interface RowRect {
+  id: string;
+  top: number;
+  bottom: number;
+}
+
+/** The row under a pointer's `clientY`, or null when it is over none (the gap between two
+ *  rows, above the first, below the last, or a row with no height). Pure: the caller
+ *  measures the rows. A row owns its top edge and not its bottom one, so two rows that
+ *  touch never both claim a pointer. */
+export function rowAt(clientY: number, rows: readonly RowRect[]): string | null {
+  if (!Number.isFinite(clientY)) return null;
+  for (const r of rows) if (r.bottom > r.top && clientY >= r.top && clientY < r.bottom) return r.id;
+  return null;
 }

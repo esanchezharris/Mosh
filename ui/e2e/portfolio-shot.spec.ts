@@ -73,13 +73,13 @@ test.describe("portfolio screenshot", () => {
     await expect(page.getByTestId("v3-arrangement")).toHaveAttribute("data-px-per-sec", "40");
     await expect(page.getByTestId("v3-ruler")).toHaveAttribute("data-beat-labels", "0");
 
-    // Select the Lead track through its hook clip — the inspector shows its chain and sends.
+    // Select the Lead track through its hook clip — the inspector shows its chain and the sends it already had.
     const lead = page.locator('[data-testid="v3-track"]').filter({ hasText: "Lead" });
     await lead.getByTestId("v3-clip").filter({ hasText: /^hook$/ }).first().click();
     await expect(lead).toHaveClass(/\bsel\b/);
     await expect(page.getByTestId("v3-inspector")).toHaveAttribute("data-track-id", "pf-lead");
     await expect(page.getByTestId("v3-plugin")).toHaveCount(3);
-    await expect(page.getByTestId("v3-send")).toHaveCount(2);
+    await expect(page.getByTestId("v3-old-send")).toHaveCount(2);
     // Every slider in the inspector follows the colorway (the Sends rows used to render the
     // browser's default blue): accent-color resolves to a colour, never "auto".
     const accents = await page.locator('[data-testid="v3-inspector"] input[type="range"]').evaluateAll((els) => els.map((el) => getComputedStyle(el).accentColor));
@@ -94,7 +94,7 @@ test.describe("portfolio screenshot", () => {
     await field.press("Enter");
     const reply = page.locator('.v3-shell .prompt [role="status"]');
     await expect(reply).toContainText("Reverb send", { timeout: 10_000 });
-    await expect(page.getByTestId("v3-send").first()).toHaveAttribute("data-send-db", "-9");
+    await expect(page.getByTestId("v3-old-send").first()).toHaveAttribute("data-send-db", "-9");
     console.log(`moshi: ${(await reply.innerText()).replace(/\s+/g, " ").trim()}`);
     await expect(field).toBeEnabled();
     await field.blur();

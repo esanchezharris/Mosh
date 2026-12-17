@@ -150,7 +150,7 @@ inline Class classify (const juce::String& command, juce::String& reason)
         "reset_render_layer", "bypass_layer", "freeze_layer", "unfreeze_layer",
         "bounce_layer_to_clip", "remove_render_layer",
         "render_ahead_arm", "render_ahead_tick",
-        "detect_clip_bpm", "transcribe_clip", "sketch_beatbox", "generate_beat_recipe",
+        "detect_clip_bpm", "detect_clip_analysis", "transcribe_clip", "sketch_beatbox", "generate_beat_recipe",
         "analyze_lyrics", "complete_lyrics", "fill_lyric_gap", "suggest_next_line",
         "regenerate_lyric", "cancel_lyric_job", "accept_lyric_proposal",
         "reject_lyric_proposal", "assert_lyric_line", "get_rhymes",
@@ -166,8 +166,11 @@ inline Class classify (const juce::String& command, juce::String& reason)
     }
 
     static const std::set<juce::String> lifecycle {
-        "new_project", "open_project", "open_recent", "save", "save_as", "reload",
+        "new_project", "open_project", "open_recent", "save", "save_as", "rename_project", "reload",
         "recover_session", "discard_recovery", "export_audio", "export_stems",
+        // Friends round 2 — acknowledging the audio-stall notice: a line in the local logs
+        // that has to work whatever an agent transaction is doing.
+        "dismiss_audio_stall",
         "set_transport", "stop_recording", "undo", "redo",
         // CAP-PRJ-005 — jump_to_history walks the UndoManager across transaction
         // boundaries, so by construction it cannot live INSIDE one. It also refuses
@@ -235,6 +238,8 @@ inline const std::set<juce::String>& readOnlyDuringTransaction()
         // transaction open; without it every such keypress would fail
         // TRANSACTION_IN_PROGRESS.
         "audition_note", "all_notes_off",
+        // "Hear the scale" — the same: a sound over the beat, no Edit state, no beginTxn.
+        "preview_scale",
         // LoRA Lab audition — same reasoning as audition_note: it renders a candidate
         // adapter to a file and mutates no Edit state, so a producer must still be able
         // to listen to takes while an agent skill holds a transaction open.
@@ -244,6 +249,10 @@ inline const std::set<juce::String>& readOnlyDuringTransaction()
         // to tell that apart from a dead Mac. It opens no transaction; the only thing it
         // writes is pass IDENTITY, with a null UndoManager.
         "loop_state",
+        // Friends round 2 — dismissing the audio-stall notice writes one acknowledgement
+        // line to this Mac's logs: no Edit state and no beginTxn. A producer whose audio
+        // just stopped must be able to clear the notice whatever a skill is doing.
+        "dismiss_audio_stall",
     };
     return reads;
 }

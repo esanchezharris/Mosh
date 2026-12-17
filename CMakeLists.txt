@@ -107,6 +107,8 @@ option(MOSH_ENABLE_DEMO_COMPACT_MELODY "Demo-only: bypass the agent loop for in-
 option(MOSH_BUILD_TESTS "Build the Catch2 + command-surface test target" ON)
 option(MOSH_BUILD_PLUGIN_FIXTURES "Build deterministic in-repo VST3 fixtures for plugin-host smoke tests" OFF)
 option(MOSH_BUILD_RETUNE_CLI "Build MoshRetuneCli, the offline AutoTune renderer for listening tests" OFF)
+option(MOSH_BUILD_OTT_MEASURE "Build MoshOttMeasure, the developer tool that measures an installed Xfer OTT (never in the gate, CI or the package)" OFF)
+option(MOSH_BUILD_PLUGIN_SANDBOX_BENCH "Build MoshPluginSandboxBench, the developer tool that measures out-of-process plug-in hosting (never in the gate, CI or the package)" OFF)
 option(MOSH_BUILD_REIMAGINE_PLUGIN "Build the owner-local Mosh Re-Imagine VST3" ${APPLE})
 # Linux audio backend: ALSA is JUCE's Linux default and is always on. JACK is opt-in
 # (needs libjack-dev); it is additive — the ALSA path is unchanged when this is OFF.
@@ -281,11 +283,18 @@ if (MOSH_BUILD_APP)
         src/app/WebViewShell.cpp
         src/app/SelfTest.cpp
         src/app/LiveInstrumentSmoke.cpp
+        src/app/MasterPluginRemoveSmoke.cpp
         src/app/selftest/MultiplayerAudioRefSelfTest.cpp
         src/app/selftest/VocalPresetSelfTest.cpp
         src/app/selftest/TunedLeadPresetSelfTest.cpp
         src/app/selftest/StartFlowSelfTest.cpp
+        src/app/selftest/UserPresetSelfTest.cpp
+        src/app/selftest/MoshGateSelfTest.cpp
+        src/app/selftest/MoshOttSelfTest.cpp
+        src/app/selftest/AudioStallSelfTest.cpp
+        src/app/selftest/RecordingTargetSelfTest.cpp
         src/app/selftest/PluginPanelsSelfTest.cpp
+        src/app/selftest/PluginSandboxSelfTest.cpp
         src/multiplayer/AudioRefValidation.cpp
         src/webview/WebBridge.cpp
         # AL-012 — UI resource-provider path-traversal guard (see WebBridge.cpp's
@@ -307,6 +316,12 @@ if (MOSH_BUILD_APP)
         # aggregate instead of through JUCE's two-device FIFO (see CombinedAudioDevice.h).
         src/audio/CombinedAudioDevice.cpp
         src/audio/MacCoreAudioAggregateType.cpp
+        # Speakers or headphones (OutputRoute.h is the pure classifier); the CoreAudio
+        # listeners behind the audio_route event. A stub off macOS.
+        src/audio/MacOutputRouteWatcher.cpp
+        # The audio-stall watchdog: heartbeat, detectors, stack capture, one report per
+        # stall (AudioStallDetector.h is the pure, unit-tested half).
+        src/audio/AudioStallWatchdog.cpp
         # Opt-in, privacy-respecting crash reporting + telemetry (self-contained
         # module; see docs/telemetry/PRIVACY.md). Installed from ONE line at the
         # top of Main.cpp's initialise().
@@ -327,8 +342,12 @@ if (MOSH_BUILD_APP)
         src/moshops/MoshOps.Lyrics.cpp
         src/moshops/MoshOps.Notes.cpp
         src/moshops/MoshOps.Live.cpp
+        src/moshops/MoshOps.ScalePreview.cpp
         src/moshops/MoshOps.Record.cpp
         src/moshops/MoshOps.Loop.cpp
+        src/moshops/MoshOps.RecWave.cpp
+        src/moshops/MoshOps.AudioRoute.cpp
+        src/moshops/MoshOps.AudioStall.cpp
         src/moshops/MoshOps.Clips.cpp
         src/moshops/MoshOps.Tracks.cpp
         src/moshops/MoshOps.TempoProject.cpp
@@ -350,6 +369,10 @@ if (MOSH_BUILD_APP)
         # Stage 3 — VST3 hosting (04 PART 1)
         src/plugins/hosting/PluginHost.cpp
         src/plugins/hosting/Vst3ScanWorker.cpp
+        # Out-of-process hosting, slice S1 (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md)
+        src/plugins/hosting/sandbox/Sandbox.cpp
+        src/plugins/hosting/sandbox/SandboxHelper.cpp
+        src/plugins/hosting/sandbox/SandboxProtocol.cpp
         # Moshi reactivity — master-output spectral tap (pure measure)
         src/plugins/spectral/MasterSpectralTapPlugin.cpp
         # CAP-AUT-006 — the per-track mute gate (hidden mixer element, one automatable param)
@@ -369,6 +392,9 @@ if (MOSH_BUILD_APP)
         src/plugins/moshfx/MoshSamplerPlugin.cpp
         src/plugins/moshfx/MoshOTTDsp.cpp
         src/plugins/moshfx/MoshOTTPlugin.cpp
+        # Mosh Gate: a zero-latency noise gate (GateCore is the pure DSP, shared with MoshTests).
+        src/plugins/moshfx/MoshGateDsp.cpp
+        src/plugins/moshfx/MoshGatePlugin.cpp
         # R3.3 — plain tanh soft clip built-in (no separate DSP TU; it's stateless math).
         src/plugins/moshfx/MoshSoftClipPlugin.cpp
         src/plugins/moshfx/MoshXFeedbackDsp.cpp
@@ -786,6 +812,14 @@ endif()
 
 if (MOSH_BUILD_RETUNE_CLI)
     add_subdirectory(tools/retune-cli)
+endif()
+
+if (MOSH_BUILD_OTT_MEASURE)
+    add_subdirectory(tools/ott-measure)
+endif()
+
+if (MOSH_BUILD_PLUGIN_SANDBOX_BENCH)
+    add_subdirectory(tools/plugin-sandbox-bench)
 endif()
 
 if (MOSH_BUILD_PLUGIN_FIXTURES)

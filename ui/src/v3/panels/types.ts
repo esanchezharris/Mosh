@@ -94,4 +94,9 @@ export type PanelDef = {
   /** The panel draws the instrument's preset menu itself (in its own top row), so the row
    *  does not render its PresetPicker above it. */
   ownsPresets?: boolean;
+  /** The panel needs what only a plugin on a TRACK has: a set_plugin_state setting, the
+   *  live meter or tuner rail (keyed by track), or the sampler's track commands. On the
+   *  master bus, where none of those exist, the row draws the plain controls
+   *  (GenericParams, every parameter) in its place. */
+  needsTrack?: boolean;
 };

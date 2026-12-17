@@ -37,13 +37,13 @@ const TEMPO_PHRASE = /\bspeed (?:it |this |them |things )?up\b|\bslow (?:it |thi
 //   1. a LEADING edit verb, optionally behind a polite prefix ("can you", "could
 //      you", "please", "hey moshi");
 //   2. any "N dB" token anywhere ("the vocal is 3 dB too loud, fix it");
-//   3. "more/less <reverb|delay|echo|space|room|air>" — a send/space move;
+//   3. "more/less <reverb|verb|rev|delay|echo|space|room|air>" — a send/space move;
 //   4. a comparative taste word ("darker", "louder", …) — a direction, not vague taste.
 const ASK_PREFIX = "(?:(?:can|could)\\s+you\\s+|please\\s+|hey\\s+moshi[, ]+)*";
 const EDIT_VERBS = "turn|bring|push|pull|lower|raise|drop|boost|cut|dip|nudge|sustain|shorten|lengthen|tighten|loosen|darken|brighten|halve|double|widen|narrow";
 const IMPERATIVE_EDIT = new RegExp(`^${ASK_PREFIX}(?:${EDIT_VERBS})\\b`);
 const DB_TOKEN = /\b\d+(?:\.\d+)?\s*db\b/;
-const MORE_LESS_SPACE = /\b(?:more|less)\s+(?:reverb|delay|echo|space|room|air)\b/;
+const MORE_LESS_SPACE = /\b(?:more|less)\s+(?:reverb|verb|rev|delay|echo|space|room|air)\b/;
 const COMPARATIVE_TASTE = /\b(?:darker|brighter|louder|quieter|softer|longer|shorter|tighter|drier|wetter)\b/;
 // "add a counter phrase" (the fifth GUI-probe ask): composing a new PART is multi-step
 // by nature — a clip, notes and the key — the same reason "write a bassline" routes

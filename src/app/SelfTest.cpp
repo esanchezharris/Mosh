@@ -1,6 +1,13 @@
 #include "SelfTest.h"
 #include "selftest/MultiplayerAudioRefSelfTest.h"
+#include "selftest/RecordingTargetSelfTest.h"
 #include "selftest/StartFlowSelfTest.h"
+#include "selftest/PluginSandboxSelfTest.h"
+#include "selftest/UserPresetSelfTest.h"
+#include "selftest/MoshGateSelfTest.h"
+#include "selftest/MoshOttSelfTest.h"
+#include "plugins/moshfx/MoshFxDsp.h"
+#include "selftest/AudioStallSelfTest.h"
 #include "selftest/TunedLeadPresetSelfTest.h"
 #include "selftest/VocalPresetSelfTest.h"
 #include "plugins/hosting/SidechainBuses.h"
@@ -8,6 +15,8 @@
 #include "selftest/PluginPanelsSelfTest.h"
 #include "engine/MoshEngine.h"
 #include "engine/SessionPaths.h"
+#include "engine/RecordingResidue.h"
+#include "engine/SongRecordings.h"
 #include "moshops/MoshOps.h"
 #include "../moshops/RecordingLanding.h"   // V3-vocal landing rule (pure)
 #include "moshops/AgentMemoryStore.h"
@@ -1245,6 +1254,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     // supposed to leave alone shows through and fails the comparison.
                     sess->removeProperty ("click");
                 }
+                // The loop block carries its own copy of the transport (playing, recording,
+                // positionSec): the same machine state masked above, under a second name.
+                // set_transport stop returns the playhead to the start marker, so without
+                // this the jump is compared on where the playhead happens to be.
+                auto loopVar = o->getProperty ("loop");
+                if (auto* loop = loopVar.getDynamicObject())
+                    loop->removeProperty ("transport");
             }
             return juce::JSON::toString (s, true);
         };
@@ -1354,8 +1370,28 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "jump_to_history landed on the point that was asked for, reported back verbatim");
 
         // ── THE PROOF: the snapshot equals the one captured at that point. ──
-        check (editState() == markState,
-               "the snapshot after the jump EQUALS the snapshot captured at the marked point");
+        {
+            const auto jumpedState = editState();
+            juce::String differing;   // name what differs, so a failure is diagnosable
+            if (jumpedState != markState)
+            {
+                const auto a = juce::JSON::parse (markState), b = juce::JSON::parse (jumpedState);
+                if (auto* ao = a.getDynamicObject())
+                    for (auto& p : ao->getProperties())
+                        if (juce::JSON::toString (p.value, true) != juce::JSON::toString (b.getProperty (p.name, var()), true))
+                        {
+                            differing << " " << p.name.toString();
+                            if (auto* inner = p.value.getDynamicObject())   // one level down
+                                for (auto& q : inner->getProperties())
+                                    if (juce::JSON::toString (q.value, true)
+                                        != juce::JSON::toString (b.getProperty (p.name, var()).getProperty (q.name, var()), true))
+                                        differing << "." << q.name.toString();
+                        }
+            }
+            check (jumpedState == markState,
+                   "the snapshot after the jump EQUALS the snapshot captured at the marked point"
+                       + (differing.isEmpty() ? juce::String() : " (differs in:" + differing + ")"));
+        }
         // Stated again in pieces, so a failure is diagnosable rather than a wall of JSON —
         // and so the specific overshoot a line-counting implementation produces is named.
         check (trackNamed ("HJ-B"),
@@ -2032,6 +2068,330 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "import_clip_data rejects missing dataBase64");
     }
 
+    // ─── DROP-TARGET: an import lands where it was told, or not at all ───
+    // The V3 drop router names the lane under the pointer (trackId) or asks for a fresh
+    // audio track (newTrack). A trackId that does not resolve used to land the clip on the
+    // first audio track without a word; it is now an error raised before any file is
+    // written and before a transaction opens. Omitting both keeps the legacy rule.
+    section ("DROP-TARGET: import lands where told (trackId / newTrack)");
+    {
+        File wav (firstTrack (ops)["clips"][0].getProperty ("sourceFile", var()).toString());
+        check (wav.existsAsFile(), "DROP-TARGET: have a real source WAV");
+        MemoryBlock raw;
+        wav.loadFileAsData (raw);
+        const auto wavB64 = juce::Base64::toBase64 (raw.getData(), raw.getSize());
+
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth   = [&] { return um.getUndoDescriptions().size(); };
+        auto audioTracks = [&] { return (int) te::getAudioTracks (eng.edit()).size(); };
+        auto clipsOn = [&] (const String& id) {
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == id) return (int) t->getClips().size();
+            return -1;
+        };
+        const auto importsDir = eng.sessionDir().getChildFile ("imports");
+        auto importFiles = [&] { return importsDir.getNumberOfChildFiles (File::findFiles); };
+        auto journalTail = [&] () -> var {
+            const auto lines = juce::StringArray::fromLines (
+                eng.sessionDir().getChildFile ("recovery-journal.jsonl").loadFileAsString());
+            for (int i = lines.size(); --i >= 0;)
+                if (lines[i].trim().isNotEmpty()) return JSON::parse (lines[i]);
+            return {};
+        };
+
+        // A second audio track, so "the first audio track" and "the track I named" differ.
+        const auto made = cmd (ops, "create_track", args1 ("name", "Drop Lane"));
+        const auto lane = made["data"].getProperty ("trackId", var()).toString();
+        check (ok (made) && lane.isNotEmpty() && lane != tid, "DROP-TARGET: a second audio track exists");
+
+        // (1) trackId: the clip lands on that track, at the start asked for.
+        {
+            const int firstBefore = clipsOn (tid), laneBefore = clipsOn (lane);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "onlane.wav" }, { "dataBase64", wavB64 },
+                                                                 { "trackId", lane }, { "start", 2.0 } }));
+            check (ok (r), "DROP-TARGET: import_clip_data {trackId} ok");
+            check (r["data"].getProperty ("trackId", var()).toString() == lane && clipsOn (lane) == laneBefore + 1
+                       && clipsOn (tid) == firstBefore,
+                   "DROP-TARGET: the clip is on the named track and not on the first audio track");
+            check (! (bool) r["data"].getProperty ("createdTrack", true), "DROP-TARGET: createdTrack is false for an existing track");
+            double start = -1.0;
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == lane)
+                    for (auto* c : t->getClips())
+                        if (c->itemID.toString() == r["data"].getProperty ("clipId", var()).toString())
+                            start = c->getPosition().getStart().inSeconds();
+            check (std::abs (start - 2.0) < 1.0e-6, "DROP-TARGET: the clip starts where the drop said (2.0 s, got " + String (start) + ")");
+
+            // The drop is journaled as the import_clip it amounts to: the file on disk, never the bytes.
+            const auto tail = journalTail();
+            const auto ja = tail.getProperty ("a", var());
+            check (tail.getProperty ("c", var()).toString() == "import_clip"
+                       && ja.getProperty ("file", var()).toString() == r["data"].getProperty ("file", var()).toString()
+                       && ja.getProperty ("trackId", var()).toString() == lane
+                       && std::abs ((double) ja.getProperty ("startSeconds", -1.0) - 2.0) < 1.0e-6
+                       && ! ja.hasProperty ("dataBase64"),
+                   "DROP-TARGET: the data drop is journaled as a replayable import_clip of the written file (same track and start, no bytes)");
+            // ...and that journaled command does replay onto the same lane.
+            const auto replay = cmd (ops, "import_clip", ja);
+            check (ok (replay) && replay["data"].getProperty ("trackId", var()).toString() == lane && clipsOn (lane) == laneBefore + 2
+                       && replay["data"].getProperty ("file", var()).toString() == ja.getProperty ("file", var()).toString(),
+                   "DROP-TARGET: replaying the journaled entry lands the same file on the same track");
+            cmd (ops, "undo");
+            cmd (ops, "undo");
+            check (clipsOn (lane) == laneBefore, "DROP-TARGET: both imports undone");
+        }
+
+        // (2) newTrack: one transaction creates the track and the clip; one undo removes both.
+        {
+            const int tracksBefore = audioTracks(), depthBefore = undoDepth(), firstBefore = clipsOn (tid);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "fresh loop.wav" }, { "dataBase64", wavB64 },
+                                                                 { "newTrack", true }, { "start", 1.0 } }));
+            check (ok (r), "DROP-TARGET: import_clip_data {newTrack} ok");
+            const auto fresh = r["data"].getProperty ("trackId", var()).toString();
+            check ((bool) r["data"].getProperty ("createdTrack", false) && audioTracks() == tracksBefore + 1
+                       && fresh != tid && fresh != lane && clipsOn (fresh) == 1 && clipsOn (tid) == firstBefore,
+                   "DROP-TARGET: newTrack made one new audio track holding the clip (createdTrack true)");
+            String freshName;
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                if (t->itemID.toString() == fresh) freshName = t->getName();
+            check (freshName == "fresh loop", "DROP-TARGET: the new track is named after the file without its extension (" + freshName + ")");
+            check (undoDepth() == depthBefore + 1, "DROP-TARGET: newTrack import is ONE undo step ("
+                       + String (undoDepth() - depthBefore) + ")");
+            check ((bool) journalTail().getProperty ("a", var()).getProperty ("newTrack", false),
+                   "DROP-TARGET: the journaled entry keeps newTrack");
+            check (ok (cmd (ops, "undo")) && audioTracks() == tracksBefore && clipsOn (fresh) == -1,
+                   "DROP-TARGET: ONE undo removes the clip and the track");
+            check (ok (cmd (ops, "redo")) && audioTracks() == tracksBefore + 1, "DROP-TARGET: redo brings both back");
+            cmd (ops, "undo");
+            check (audioTracks() == tracksBefore, "DROP-TARGET: left as it was");
+
+            // The path-based command takes the same flag.
+            const auto p = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "newTrack", true } }));
+            check (ok (p) && (bool) p["data"].getProperty ("createdTrack", false) && audioTracks() == tracksBefore + 1,
+                   "DROP-TARGET: import_clip {newTrack} creates a track too");
+            check (ok (cmd (ops, "undo")) && audioTracks() == tracksBefore, "DROP-TARGET: ...and one undo removes it");
+        }
+
+        // (3) An unresolved trackId is an error: no clip anywhere, no file written, no transaction.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const int filesBefore = importFiles(), firstBefore = clipsOn (tid), tracksBefore = audioTracks();
+            const auto d = cmd (ops, "import_clip_data", objN ({ { "name", "stray.wav" }, { "dataBase64", wavB64 },
+                                                                 { "trackId", "no-such-track" } }));
+            check (! ok (d) && d.getProperty ("error", var()).toString() == "no track: no-such-track",
+                   "DROP-TARGET: import_clip_data with an unresolved trackId is 'no track: <id>' (" + d.getProperty ("error", var()).toString() + ")");
+            const auto f = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", "no-such-track" } }));
+            check (! ok (f) && f.getProperty ("error", var()).toString() == "no track: no-such-track",
+                   "DROP-TARGET: import_clip with an unresolved trackId is 'no track: <id>'");
+            check (clipsOn (tid) == firstBefore && audioTracks() == tracksBefore,
+                   "DROP-TARGET: the refused imports landed nothing (no silent first-track fallback)");
+            check (importFiles() == filesBefore, "DROP-TARGET: the refused imports wrote no file into imports/");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "DROP-TARGET: the refused imports opened no transaction (undo depth unchanged)");
+
+            const auto both = cmd (ops, "import_clip_data", objN ({ { "name", "both.wav" }, { "dataBase64", wavB64 },
+                                                                    { "trackId", lane }, { "newTrack", true } }));
+            check (! ok (both) && both.getProperty ("error", var()).toString() == "newTrack cannot be combined with trackId"
+                       && undoDepth() == depthBefore && importFiles() == filesBefore && audioTracks() == tracksBefore,
+                   "DROP-TARGET: newTrack with a trackId is refused before anything is written");
+        }
+
+        // (4) No trackId and no newTrack: the legacy rule stands (first audio track).
+        {
+            const int firstBefore = clipsOn (tid);
+            const auto r = cmd (ops, "import_clip_data", objN ({ { "name", "legacy.wav" }, { "dataBase64", wavB64 } }));
+            check (ok (r) && r["data"].getProperty ("trackId", var()).toString() == tid && clipsOn (tid) == firstBefore + 1
+                       && ! (bool) r["data"].getProperty ("createdTrack", true),
+                   "DROP-TARGET: with no trackId and no newTrack the clip lands on the first audio track (legacy)");
+            cmd (ops, "undo");
+            check (clipsOn (tid) == firstBefore, "DROP-TARGET: legacy import undone");
+        }
+
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", lane))), "DROP-TARGET: tidy (second track removed)");
+    }
+
+    // ─── CLIP-XTRACK: move_clip to another track, strict trackId ───
+    // Dragging a clip onto another row sends ONE move_clip {clipId, start, trackId}: the
+    // track change and the time move are one transaction, so one undo puts both back. A
+    // trackId that names no track used to be ignored AFTER the time move had landed (ok,
+    // but only half done); it is now refused before a transaction opens.
+    section ("CLIP-XTRACK: move_clip to another track, strict trackId");
+    {
+        File wav (firstTrack (ops)["clips"][0].getProperty ("sourceFile", var()).toString());
+        check (wav.existsAsFile(), "CLIP-XTRACK: have a real source WAV");
+
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        // Where a clip is right now, read from the edit itself: "<trackId>@<start>".
+        auto whereIs = [&] (const String& clipId) -> String {
+            for (auto* t : te::getAudioTracks (eng.edit()))
+                for (auto* c : t->getClips())
+                    if (c->itemID.toString() == clipId)
+                        return t->itemID.toString() + "@" + String (c->getPosition().getStart().inSeconds(), 3);
+            return "nowhere";
+        };
+        auto at = [] (const String& trackId, double start) { return trackId + "@" + String (start, 3); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+
+        const auto madeFrom = cmd (ops, "create_track", args1 ("name", "Xtrack From"));
+        const auto madeTo   = cmd (ops, "create_track", args1 ("name", "Xtrack To"));
+        const auto from = madeFrom["data"].getProperty ("trackId", var()).toString();
+        const auto to   = madeTo["data"].getProperty ("trackId", var()).toString();
+        check (ok (madeFrom) && ok (madeTo) && from.isNotEmpty() && to.isNotEmpty() && from != to,
+               "CLIP-XTRACK: two audio tracks exist");
+
+        const auto imported = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", from }, { "startSeconds", 1.0 } }));
+        const auto clipId = imported["data"].getProperty ("clipId", var()).toString();
+        check (ok (imported) && clipId.isNotEmpty() && whereIs (clipId) == at (from, 1.0),
+               "CLIP-XTRACK: a clip sits on the first track at 1.0 s (" + whereIs (clipId) + ")");
+
+        // (1) Track and time together: one transaction, one undo, one redo.
+        {
+            const int depthBefore = undoDepth();
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 3.0 }, { "trackId", to } }))),
+                   "CLIP-XTRACK: move_clip {start, trackId} ok");
+            check (whereIs (clipId) == at (to, 3.0), "CLIP-XTRACK: the clip is on the other track at 3.0 s (" + whereIs (clipId) + ")");
+            check (undoDepth() == depthBefore + 1, "CLIP-XTRACK: track + time is ONE undo step ("
+                                                   + String (undoDepth() - depthBefore) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: ONE undo puts the clip back on its track at 1.0 s (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "redo")) && whereIs (clipId) == at (to, 3.0),
+                   "CLIP-XTRACK: redo moves both again (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: left as it was");
+        }
+
+        // (2) A straight up/down drag: trackId with the clip's own start keeps the time.
+        {
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 }, { "trackId", to } })))
+                   && whereIs (clipId) == at (to, 1.0),
+                   "CLIP-XTRACK: a track-only move keeps the start (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: ...and one undo returns it");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "trackId", to } })))
+                   && whereIs (clipId) == at (to, 1.0),
+                   "CLIP-XTRACK: trackId with no start also keeps the start (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "CLIP-XTRACK: ...and undoes");
+        }
+
+        // (3) A trackId that names no track: refused, nothing moved, no transaction.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 5.0 }, { "trackId", "999999" } }));
+            check (! ok (r) && errorOf (r) == "no track: 999999",
+                   "CLIP-XTRACK: an unresolved trackId is 'no track: <id>' (" + errorOf (r) + ")");
+            check (whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: the refused move did not move the clip in time either (" + whereIs (clipId) + ")");
+            check (undoDepth() == depthBefore, "CLIP-XTRACK: the refused move opened no transaction (undo depth unchanged)");
+
+            const auto rippled = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 5.0 }, { "trackId", "999999" }, { "ripple", true } }));
+            check (! ok (rippled) && errorOf (rippled) == "no track: 999999" && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: with ripple, an unresolved trackId is still 'no track'");
+        }
+
+        // (4) The rules that were already there still hold.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 4.0 }, { "trackId", to }, { "ripple", true } }));
+            check (! ok (r) && errorOf (r) == "ripple:true cannot be combined with a move to another track"
+                   && whereIs (clipId) == at (from, 1.0) && undoDepth() == depthBefore,
+                   "CLIP-XTRACK: ripple across a track change is still refused, nothing moved (" + errorOf (r) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 2.0 }, { "trackId", from } })))
+                   && whereIs (clipId) == at (from, 2.0),
+                   "CLIP-XTRACK: naming the clip's own track is a plain move in time (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.5 }, { "trackId", "" } })))
+                   && whereIs (clipId) == at (from, 1.5),
+                   "CLIP-XTRACK: an empty trackId reads as none, like the imports (" + whereIs (clipId) + ")");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 } })))
+                   && whereIs (clipId) == at (from, 1.0),
+                   "CLIP-XTRACK: with no trackId the clip stays on its track (" + whereIs (clipId) + ")");
+        }
+
+        // (5) Multiplayer locks (MP-LOCK-DROP). A drop that creates a track is structural:
+        // the peer's session lock refuses it, as it refuses create_track. A move onto
+        // another track answers to THAT track's lock as well as the clip's own.
+        {
+            auto logicalIdOf = [&] (const String& trackId) -> String {
+                auto snap = ops.snapshot();
+                if (auto* arr = snap["tracks"].getArray())
+                    for (auto& tr : *arr)
+                        if (tr.getProperty ("id", var()).toString() == trackId) return tr.getProperty ("logicalId", var()).toString();
+                return {};
+            };
+            auto syncLocks = [&] (const String& key) {
+                auto* locks = new DynamicObject();
+                if (key.isNotEmpty()) locks->setProperty (juce::Identifier (key), "peer-b");
+                return cmd (ops, "mp_sync_locks", objN ({ { "active", true }, { "selfPeer", "peer-a" }, { "locks", var (locks) } }));
+            };
+            auto trackCount = [&] { return te::getAudioTracks (eng.edit()).size(); };
+            const auto toKey = logicalIdOf (to);
+            check (toKey.isNotEmpty(), "MP-LOCK-DROP: the destination track has a logicalId");
+
+            // The peer holds the session lock.
+            check (ok (syncLocks (mosh::LockManager::sessionKey())), "MP-LOCK-DROP: session locked by the peer");
+            {
+                const int depthBefore = undoDepth(), tracksBefore = trackCount();
+                const auto made = cmd (ops, "create_track", args1 ("name", "Locked Out"));
+                check (! ok (made) && errorOf (made).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: create_track is blocked (" + errorOf (made) + ")");
+                const auto dropped = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "newTrack", true } }));
+                check (! ok (dropped) && errorOf (dropped).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip {newTrack} is blocked the same way (" + errorOf (dropped) + ")");
+                MemoryBlock bytes; wav.loadFileAsData (bytes);
+                const auto data = cmd (ops, "import_clip_data", objN ({ { "name", "locked.wav" }, { "newTrack", true },
+                                                                         { "dataBase64", juce::Base64::toBase64 (bytes.getData(), bytes.getSize()) } }));
+                check (! ok (data) && errorOf (data).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip_data {newTrack} is blocked the same way (" + errorOf (data) + ")");
+                check (trackCount() == tracksBefore && undoDepth() == depthBefore,
+                       "MP-LOCK-DROP: nothing was created and no transaction opened");
+                // The session lock does not own a track: an import onto an existing, free track still lands.
+                const auto onTrack = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", to }, { "startSeconds", 6.0 } }));
+                check (ok (onTrack), "MP-LOCK-DROP: an import onto a free track is still allowed");
+                check (ok (cmd (ops, "undo")), "MP-LOCK-DROP: ...and undone");
+            }
+
+            // The peer holds the DESTINATION track only.
+            check (ok (syncLocks (toKey)), "MP-LOCK-DROP: destination track locked by the peer");
+            {
+                const int depthBefore = undoDepth();
+                const auto moved = cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 3.0 }, { "trackId", to } }));
+                check (! ok (moved) && errorOf (moved).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: move_clip onto the peer's track is blocked (" + errorOf (moved) + ")");
+                check (whereIs (clipId) == at (from, 1.0) && undoDepth() == depthBefore,
+                       "MP-LOCK-DROP: the clip did not move and no transaction opened (" + whereIs (clipId) + ")");
+                check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 2.0 } }))) && whereIs (clipId) == at (from, 2.0),
+                       "MP-LOCK-DROP: a move in time on its own free track is still allowed");
+                check (ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0), "MP-LOCK-DROP: ...and undone");
+            }
+
+            // An import that names NO track lands on the first audio track, so it answers
+            // to that track's lock.
+            {
+                String firstId;
+                if (auto* first = te::getAudioTracks (eng.edit()).getFirst()) firstId = first->itemID.toString();
+                const auto firstKey = logicalIdOf (firstId);
+                check (firstKey.isNotEmpty(), "MP-LOCK-DROP: the first audio track has a logicalId");
+                check (ok (syncLocks (firstKey)), "MP-LOCK-DROP: first audio track locked by the peer");
+                const int depthBefore = undoDepth();
+                const auto unnamed = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() } }));
+                check (! ok (unnamed) && errorOf (unnamed).startsWith ("blocked: locked by"),
+                       "MP-LOCK-DROP: import_clip with no trackId is blocked by the first audio track's lock (" + errorOf (unnamed) + ")");
+                check (undoDepth() == depthBefore, "MP-LOCK-DROP: ...and opened no transaction");
+                const String freeId = firstId == to ? from : to;
+                const auto named = cmd (ops, "import_clip", objN ({ { "file", wav.getFullPathName() }, { "trackId", freeId }, { "startSeconds", 7.0 } }));
+                check (ok (named), "MP-LOCK-DROP: an import onto a named free track still lands");
+                check (ok (cmd (ops, "undo")), "MP-LOCK-DROP: ...and undone");
+            }
+
+            const auto off = cmd (ops, "mp_sync_locks", objN ({ { "active", false } }));
+            check (ok (off) && ! ops.lockManager().isActive(), "MP-LOCK-DROP: session left, guard off");
+            check (ok (cmd (ops, "move_clip", objN ({ { "clipId", clipId }, { "start", 1.0 }, { "trackId", to } }))) && whereIs (clipId) == at (to, 1.0)
+                       && ok (cmd (ops, "undo")) && whereIs (clipId) == at (from, 1.0),
+                   "MP-LOCK-DROP: with no session the same move lands (and undoes)");
+        }
+
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", from))) && ok (cmd (ops, "remove_track", args1 ("trackId", to))),
+               "CLIP-XTRACK: tidy (both tracks removed)");
+    }
+
     // ─── Stage 3: VST3 hosting + MIDI ───
     section ("Stage 3: VST3 hosting + MIDI");
     auto trackById = [&] (const String& id) -> var {
@@ -2406,6 +2766,11 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         // Tempo control.
         check (ok (cmd (ops, "set_tempo", args1 ("bpm", 140.0))), "set_tempo ok");
         check (std::abs ((double) sess().getProperty ("tempo", 0.0) - 140.0) < 0.5, "snapshot tempo reflects set_tempo");
+        // A detected tempo that did not snap (139.87) is stored as it is, not rounded: the
+        // first-beat card sends 0.01 BPM precision (ui/src/v3/beatImport.ts clampBpm).
+        check (ok (cmd (ops, "set_tempo", args1 ("bpm", 139.87))), "set_tempo 139.87 ok");
+        check (std::abs ((double) sess().getProperty ("tempo", 0.0) - 139.87) < 1.0e-6,
+               "set_tempo keeps a fractional BPM exactly (" + juce::String ((double) sess().getProperty ("tempo", 0.0), 4) + ")");
         cmd (ops, "set_tempo", args1 ("bpm", 99999.0));
         check ((double) sess().getProperty ("tempo", 0.0) <= 999.0, "set_tempo clamps absurd BPM to <= 999");
 
@@ -2455,6 +2820,46 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 9
         cmd (ops, "set_transport", args1 ("action", "toggle"));    // stop via toggle
         check (std::abs (pos() - 9.0) < 0.01, "toggle-stop returns to the marker too");
+
+        // WS-start-marker (friends round 2): {position, keepMarker} seeks WITHOUT moving the
+        // marker (a playhead drag while playing); {marker} moves ONLY the marker (a start-
+        // marker drag while playing), clamped to >= 0; transport.startMarker is in the snapshot.
+        // Headless play never rolls (audioReady is false), so the stop outcomes are the witness.
+        {
+            auto& markerUm = eng.edit().getUndoManager();
+            const int depthBefore = markerUm.getUndoDescriptions().size();
+            setPos (2.0);
+            cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 2
+            cmd (ops, "set_transport", objN ({{ "position", 6.0 }, { "keepMarker", true }}));
+            check (std::abs (pos() - 6.0) < 0.01, "start marker: a keepMarker seek moves the playhead");
+            cmd (ops, "set_transport", args1 ("action", "stop"));
+            check (std::abs (pos() - 2.0) < 0.01, "start marker: after a keepMarker seek, Stop still returns to where play started");
+
+            setPos (2.0);
+            cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 2
+            auto moved = cmd (ops, "set_transport", args1 ("marker", 5.0));
+            check (ok (moved) && std::abs ((double) moved["data"].getProperty ("position", -1.0) - 2.0) < 0.01,
+                   "start marker: {marker} does not move the playhead");
+            cmd (ops, "set_transport", args1 ("action", "stop"));
+            check (std::abs (pos() - 5.0) < 0.01, "start marker: Stop returns to a marker moved by {marker}");
+
+            cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 5 (the playhead)
+            cmd (ops, "set_transport", args1 ("marker", -3.0));
+            cmd (ops, "set_transport", args1 ("action", "stop"));
+            check (std::abs (pos()) < 0.01, "start marker: a negative {marker} clamps to 0");
+
+            setPos (3.5);
+            const auto tr = ops.snapshot()["transport"];
+            check (tr.hasProperty ("startMarker") && std::abs ((double) tr.getProperty ("startMarker", -1.0) - 3.5) < 0.01,
+                   "start marker: snapshot.transport.startMarker is a number and equals the playhead while stopped");
+            check (markerUm.getUndoDescriptions().size() == depthBefore, "start marker: marker moves and seeks add nothing to undo");
+            const auto tlog = eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString();
+            bool markerLogged = false;
+            for (auto& ln : juce::StringArray::fromLines (tlog))
+                if (ln.contains ("\"command\": \"set_transport\"") && ln.contains ("\"marker\"") && ln.contains ("\"undoable\": false"))
+                    markerLogged = true;
+            check (markerLogged, "start marker: set_transport {marker} is logged undoable:false");
+        }
         cmd (ops, "set_transport", args1 ("action", "to_start"));
 
         // Leave a clean musical default for later stages.
@@ -3399,8 +3804,8 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         auto lb = cmd (ops, "list_builtins");
         check (ok (lb), "list_builtins ok");
         const int nB = lb["data"].getProperty ("plugins", var()).size();
-        check (nB >= 15, "built-in palette has the full catalog plus Mosh FX");
-        bool sawComp = false, sawSynth = false, sawAutoTune = false, sawOTT = false, sawXFeedback = false;
+        check (nB >= 16, "built-in palette has the full catalog plus Mosh FX and the Gate (" + String (nB) + ")");
+        bool sawComp = false, sawSynth = false, sawAutoTune = false, sawOTT = false, sawXFeedback = false, sawGate = false;
         if (auto* arr = lb["data"].getProperty ("plugins", var()).getArray())
             for (auto& p : *arr)
             {
@@ -3410,12 +3815,15 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 if (p.getProperty ("type", var()).toString() == "moshAutoTune") sawAutoTune = true;
                 if (p.getProperty ("type", var()).toString() == "moshOTT") sawOTT = true;
                 if (p.getProperty ("type", var()).toString() == "moshXFeedback") sawXFeedback = true;
+                if (p.getProperty ("type", var()).toString() == "moshGate"
+                    && p.getProperty ("name", var()).toString() == "Mosh Gate") sawGate = true;
             }
         check (sawComp, "catalog includes compressor (effect)");
         check (sawSynth, "catalog includes 4osc (instrument)");
         check (sawAutoTune, "catalog includes Mosh AutoTune");
         check (sawOTT, "catalog includes Mosh OTT");
         check (sawXFeedback, "catalog includes Mosh X-FDBK");
+        check (sawGate, "catalog includes Mosh Gate");
 
         auto bt = cmd (ops, "create_track", args1 ("name", "Built-ins"))["data"].getProperty ("trackId", var()).toString();
 
@@ -3544,8 +3952,22 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             check (ok (cmd (ops, "undo")), "undo Mosh AutoTune bypass ok");
         }
 
-        // Persistence + validation.
+        // Persistence + validation. AutoTune's Detune is saved with the song.
+        auto detuneShown = [&] (const String& trackId) -> String
+        {
+            auto trk = trackById (trackId);
+            if (auto* arr = trk.getProperty ("plugins", var()).getArray())
+                for (auto& p : *arr)
+                    if (p.getProperty ("type", var()).toString() == "moshAutoTune")
+                        if (auto* params = p.getProperty ("params", var()).getArray(); params != nullptr && params->size() > 9)
+                            return params->getReference (9).getProperty ("display", var()).toString();
+            return "(no AutoTune)";
+        };
+        check (ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", bt }, { "index", autoIdx }, { "paramIndex", 9 }, { "value", 0.4 }})))
+                   && detuneShown (bt) == "-20 cents",
+               "Mosh AutoTune detuned to -20 cents (reads \"" + detuneShown (bt) + "\")");
         cmd (ops, "save"); cmd (ops, "reload");
+        check (detuneShown (bt) == "-20 cents", "Mosh AutoTune's detune persists across save/reload (\"" + detuneShown (bt) + "\")");
         check (builtinIndex (trackById (bt), "compressor") >= 0, "built-in plugin persists across save/reload");
         check (builtinIndex (trackById (bt), "moshAutoTune") >= 0, "Mosh AutoTune persists across save/reload");
         check (builtinIndex (trackById (bt), "moshOTT") >= 0, "Mosh OTT persists across save/reload");
@@ -3607,6 +4029,28 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         };
 
         struct Stem { std::vector<float> samples; double rate = 0.0; };
+        auto readStem = [] (const File& file) -> Stem
+        {
+            Stem stem;
+            AudioFormatManager fm; fm.registerBasicFormats();
+            std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (file));
+            if (reader != nullptr && reader->lengthInSamples > 0)
+            {
+                const int count = (int) reader->lengthInSamples;
+                AudioBuffer<float> buf ((int) reader->numChannels, count);
+                reader->read (&buf, 0, count, 0, true, true);
+                stem.rate = reader->sampleRate;
+                stem.samples.resize ((size_t) count);
+                for (int i = 0; i < count; ++i)
+                {
+                    float sum = 0.0f;
+                    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                        sum += buf.getSample (ch, i);
+                    stem.samples[(size_t) i] = sum / (float) buf.getNumChannels();
+                }
+            }
+            return stem;
+        };
         auto renderStem = [&] (const String& trackId, const String& leaf) -> Stem
         {
             Stem stem;
@@ -3616,25 +4060,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             if (auto* arr = exp["data"].getProperty ("stems", var()).getArray())
                 for (auto& st : *arr)
                     if (st.getProperty ("trackId", var()).toString() == trackId)
-                    {
-                        AudioFormatManager fm; fm.registerBasicFormats();
-                        std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (File (st.getProperty ("file", var()).toString())));
-                        if (reader != nullptr && reader->lengthInSamples > 0)
-                        {
-                            const int count = (int) reader->lengthInSamples;
-                            AudioBuffer<float> buf ((int) reader->numChannels, count);
-                            reader->read (&buf, 0, count, 0, true, true);
-                            stem.rate = reader->sampleRate;
-                            stem.samples.resize ((size_t) count);
-                            for (int i = 0; i < count; ++i)
-                            {
-                                float sum = 0.0f;
-                                for (int ch = 0; ch < buf.getNumChannels(); ++ch)
-                                    sum += buf.getSample (ch, i);
-                                stem.samples[(size_t) i] = sum / (float) buf.getNumChannels();
-                            }
-                        }
-                    }
+                        stem = readStem (File (st.getProperty ("file", var()).toString()));
             dir.deleteRecursively();
             return stem;
         };
@@ -3688,7 +4114,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         const int atIdx = (int) atLoad["data"].getProperty ("index", -1);
         check (ok (atLoad) && atIdx >= 0, "AutoTune loaded on the fixture track");
 
-        bool hasGlide = false, hasLookahead = false; int paramCount = 0;
+        bool hasGlide = false, hasLookahead = false, hasDetune = false; int paramCount = 0;
         { auto trk = trackById (at);
           if (auto* arr = trk.getProperty ("plugins", var()).getArray())
             for (auto& p : *arr) if ((int) p.getProperty ("index", -1) == atIdx)
@@ -3697,9 +4123,10 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     paramCount = params->size();
                     if (paramCount > 7) hasGlide = params->getReference (7).getProperty ("name", var()).toString() == "Glide";
                     if (paramCount > 8) hasLookahead = params->getReference (8).getProperty ("name", var()).toString() == "Look-ahead";
+                    if (paramCount > 9) hasDetune = params->getReference (9).getProperty ("name", var()).toString() == "Detune";
                 } }
-        check (paramCount == 9, "AutoTune exposes nine params (seven original + Glide + Look-ahead)");
-        check (hasGlide && hasLookahead, "AutoTune's new params are appended as Glide then Look-ahead");
+        check (paramCount == 10, "AutoTune exposes ten params (seven original + Glide + Look-ahead + Detune)");
+        check (hasGlide && hasLookahead && hasDetune, "AutoTune's new params are appended as Glide, Look-ahead, then Detune");
 
         // Key and scale are menus, not sliders: stepped, with every choice named, and the
         // other controls read back in their own units instead of a bare 0-1 number.
@@ -3749,6 +4176,20 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             check (ok (cmd (ops, "undo")) && shown (1) == "Chromatic", "undo puts the scale back to Chromatic");
             check (ok (cmd (ops, "undo")) && shown (0) == "G", "undo puts the key back to G");
             check (ok (cmd (ops, "undo")) && shown (0) == "C", "undo puts the key back to C");
+
+            // Detune: whole cents either side of 0, with its sign, on a slider (not a menu).
+            auto setDetune = [&] (double value) { return ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", at }, { "index", atIdx }, { "paramIndex", 9 }, { "value", value }}))); };
+            check (shown (9) == "0 cents" && std::abs ((double) atParam (9).getProperty ("value", -1.0) - 0.5) < 1.0e-9,
+                   "a new AutoTune is not detuned, and 0 is the exact middle (\"" + shown (9) + "\")");
+            check (! (bool) atParam (9).getProperty ("discrete", false) && ! atParam (9).hasProperty ("choices"), "Detune is an amount, not a menu");
+            check (setDetune (0.4) && shown (9) == "-20 cents", "Detune reads \"-20 cents\" (\"" + shown (9) + "\")");
+            check (setDetune (0.6037) && shown (9) == "+21 cents"
+                       && std::abs ((double) atParam (9).getProperty ("value", -1.0) - 0.605) < 1.0e-6,
+                   "a position between two cents lands on the nearest whole one (\"" + shown (9) + "\")");
+            check (setDetune (0.0) && shown (9) == "-100 cents" && setDetune (1.0) && shown (9) == "+100 cents", "its ends are -100 and +100 cents");
+            check (ok (cmd (ops, "undo")) && ok (cmd (ops, "undo")) && shown (9) == "+21 cents" && ok (cmd (ops, "undo"))
+                       && shown (9) == "-20 cents" && ok (cmd (ops, "undo")) && shown (9) == "0 cents",
+                   "undo walks Detune back to 0, one step a change");
         }
 
         // The live note display's feed (the 30 Hz "tuner" rail reads this). A headless run
@@ -3852,6 +4293,41 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             keepsHarmonics = before > 0.0 && after > 0.0 && std::abs (20.0 * std::log10 (after / before)) < 3.0;
         }
         check (keepsHarmonics, "AutoTune output keeps harmonics 2-5 within 3 dB (it shifts the voice, it does not replace it)");
+
+        // Detune -20 cents on the same hard tune: the voice lands 20 cents under A3, the note
+        // it is pulled to is still A3, and nothing moved in time.
+        check (ok (cmd (ops, "bypass_plugin", objN ({{ "trackId", at }, { "index", atIdx }, { "bypassed", false }})))
+                   && ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", at }, { "index", atIdx }, { "paramIndex", 9 }, { "value", 0.4 }}))),
+               "AutoTune back on, detuned to -20 cents");
+        const auto flat = renderStem (at, "autotune-detuned");
+        const double flatHz = toneHz (flat);
+        check (std::abs (cents (flatHz, wetHz) + 20.0) < 3.0,
+               "Detune -20 puts the tuned voice 20 cents under where it was (" + String (cents (flatHz, wetHz), 2) + " cents, " + String (flatHz, 2) + " Hz)");
+        check (std::abs (clickSeconds (flat) - clickSeconds (wet)) < 0.0005, "Detune adds no delay: the click is where it was");
+        check (singThroughTuner (detunedHz, 0.5), "the voice goes through the detuned tuner");
+        {
+            const auto live = liveTuners();
+            const double pulledToHz = live.size() > 0 ? (double) live[0].getProperty ("targetHz", 0.0) : 0.0;
+            check (std::abs (cents (pulledToHz, 220.0)) < 0.5, "the live display still names A3, not the detuned pitch (" + String (pulledToHz, 2) + " Hz)");
+        }
+        // Freeze prints the detuned voice, and unfreezing hands the same setting back.
+        {
+            const auto frozen = cmd (ops, "freeze_track", args1 ("trackId", at));
+            const auto print = readStem (File (frozen["data"].getProperty ("file", var()).toString()));
+            const double frozenHz = print.samples.empty() ? 1.0 : toneHz (print);
+            check (ok (frozen) && std::abs (cents (frozenHz, flatHz)) < 1.0,
+                   "a frozen track prints the detuned voice (" + String (frozenHz, 2) + " Hz)");
+            const bool undone = ok (cmd (ops, "undo"));
+            const auto thawed = trackById (at);
+            String detune = "(no AutoTune)";
+            if (auto* plugins = thawed.getProperty ("plugins", var()).getArray())
+                for (auto& p : *plugins)
+                    if ((int) p.getProperty ("index", -1) == atIdx)   // not its place in this array
+                        if (auto* params = p.getProperty ("params", var()).getArray(); params != nullptr && params->size() > 9)
+                            detune = params->getReference (9).getProperty ("display", var()).toString();
+            check (undone && ! (bool) thawed.getProperty ("frozen", false) && detune == "-20 cents",
+                   "undoing the freeze leaves the AutoTune at -20 cents (\"" + detune + "\")");
+        }
 
         // Leave no latency behind for the sections that follow.
         check (ok (cmd (ops, "remove_track", args1 ("trackId", at))), "AutoTune fixture track removed");
@@ -4190,6 +4666,197 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                "reorder_plugin with a bad from-index errors");
     }
 
+    // ─── PLG-REORDER-GUARD: reorder_plugin decides everything before a transaction ───
+    // The track's fader, metering tap and mute gate sit in the same Tracktion list as the
+    // rack plugins but are hidden from `plugins`. Before this guard a missing or too-large
+    // toIndex appended the plugin after the fader (post-fader, silently), `index` could
+    // address a hidden element, and a move to its own slot recorded a dead undo step.
+    section ("PLG-REORDER-GUARD: toIndex clamp, hidden mixer elements, no-op");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        // The rack as the snapshot shows it: type names in chain order.
+        auto rack = [&] (const String& tid) -> String {
+            StringArray order; auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty ("plugins", var()).getArray())
+                for (auto& p : *arr) order.add (p.getProperty ("type", var()).toString());
+            return order.joinIntoString (",");
+        };
+        auto idxOf = [&] (const String& tid, const String& list, const String& type) -> int {
+            auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty (juce::Identifier (list), var()).getArray())
+                for (auto& p : *arr) if (p.getProperty ("type", var()).toString() == type) return (int) p.getProperty ("index", -1);
+            return -1;
+        };
+        // Raw indices of the rack plugins, lowest and highest.
+        auto rackSpan = [&] (const String& tid) -> std::pair<int, int> {
+            int lo = 1 << 30, hi = -1; auto trk = trackById (tid);
+            if (auto* arr = trk.getProperty ("plugins", var()).getArray())
+                for (auto& p : *arr)
+                { const int i = (int) p.getProperty ("index", -1); lo = juce::jmin (lo, i); hi = juce::jmax (hi, i); }
+            return { lo, hi };
+        };
+        auto reorder = [&] (const String& tid, int index, const var& toIndex) {
+            auto* o = new DynamicObject();
+            o->setProperty ("trackId", tid); o->setProperty ("index", index);
+            if (! toIndex.isVoid()) o->setProperty ("toIndex", toIndex);
+            return cmd (ops, "reorder_plugin", var (o));
+        };
+        auto movedOf = [] (const var& r) { return r["data"].getProperty ("moved", var()); };
+
+        const auto gt = cmd (ops, "create_track", args1 ("name", "Reorder Guard"))["data"].getProperty ("trackId", var()).toString();
+        check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "compressor" }})))
+                   && ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "reverb" }})))
+                   && ok (cmd (ops, "load_builtin", objN ({{ "trackId", gt }, { "type", "delay" }}))),
+               "PLG-REORDER-GUARD: three effects loaded");
+        // The first fader touch materialises the hidden fader at the raw end of the list.
+        check (ok (cmd (ops, "set_track_volume", objN ({{ "trackId", gt }, { "db", -3.0 }}))), "PLG-REORDER-GUARD: fader touched");
+        const int faderIdx = idxOf (gt, "mixerPlugins", "volume");
+        const auto span0 = rackSpan (gt);
+        check (rack (gt) == "compressor,reverb,delay", "PLG-REORDER-GUARD: rack is C,R,D (" + rack (gt) + ")");
+        check (faderIdx > span0.second, "PLG-REORDER-GUARD: the hidden fader sits after the rack (fader "
+                   + String (faderIdx) + ", rack " + String (span0.first) + ".." + String (span0.second) + ")");
+
+        // Too-large toIndex: the end of the RACK, never past the fader.
+        {
+            const int depthBefore = undoDepth();
+            const auto r = reorder (gt, idxOf (gt, "plugins", "compressor"), 99);
+            check (ok (r) && (bool) movedOf (r), "PLG-REORDER-GUARD: toIndex 99 is ok and reports moved:true");
+            check (rack (gt) == "reverb,delay,compressor", "PLG-REORDER-GUARD: toIndex 99 lands last in the rack (" + rack (gt) + ")");
+            check (idxOf (gt, "mixerPlugins", "volume") > rackSpan (gt).second && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: ...and still ahead of the fader (rack span unchanged)");
+            check ((int) r["data"].getProperty ("toIndex", -1) == idxOf (gt, "plugins", "compressor"),
+                   "PLG-REORDER-GUARD: the result names the index it landed at");
+            check (undoDepth() == depthBefore + 1, "PLG-REORDER-GUARD: a real move is ONE undo step");
+            check (ok (cmd (ops, "undo")) && rack (gt) == "compressor,reverb,delay" && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: undo restores C,R,D (" + rack (gt) + ")");
+        }
+        // Negative toIndex: the front of the rack, never ahead of a hidden element before it.
+        {
+            const auto r = reorder (gt, idxOf (gt, "plugins", "delay"), -5);
+            check (ok (r) && (bool) movedOf (r) && rack (gt) == "delay,compressor,reverb" && rackSpan (gt) == span0,
+                   "PLG-REORDER-GUARD: a negative toIndex lands first in the rack, span unchanged (" + rack (gt) + ")");
+            check (ok (cmd (ops, "undo")) && rack (gt) == "compressor,reverb,delay", "PLG-REORDER-GUARD: ...and undoes");
+        }
+        // Refusals: nothing moves, no transaction opens.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const auto missing = reorder (gt, idxOf (gt, "plugins", "compressor"), var());
+            check (! ok (missing) && errorOf (missing) == "missing 'toIndex'",
+                   "PLG-REORDER-GUARD: no toIndex is an error, not an append (" + errorOf (missing) + ")");
+            const auto fader = reorder (gt, faderIdx, span0.first);
+            check (! ok (fader) && errorOf (fader) == "that slot is a fixed mixer element",
+                   "PLG-REORDER-GUARD: the hidden fader cannot be moved (" + errorOf (fader) + ")");
+            const int gateIdx = idxOf (gt, "mixerPlugins", "moshTrackMute");
+            const auto gate = reorder (gt, gateIdx, span0.second);
+            check (gateIdx >= 0 && ! ok (gate) && errorOf (gate) == "that slot is a fixed mixer element",
+                   "PLG-REORDER-GUARD: the hidden mute gate cannot be moved (" + errorOf (gate) + ")");
+            check (rack (gt) == "compressor,reverb,delay" && idxOf (gt, "mixerPlugins", "volume") == faderIdx
+                       && idxOf (gt, "mixerPlugins", "moshTrackMute") == gateIdx,
+                   "PLG-REORDER-GUARD: the refusals changed nothing");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "PLG-REORDER-GUARD: the refusals opened no transaction");
+        }
+        // No-ops: ok {moved:false}, no transaction, logged undoable:false.
+        {
+            const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+            const int reverbIdx = idxOf (gt, "plugins", "reverb");
+            const auto same = reorder (gt, reverbIdx, reverbIdx);
+            check (ok (same) && movedOf (same).isBool() && ! (bool) movedOf (same),
+                   "PLG-REORDER-GUARD: a move to its own slot is ok {moved:false}");
+            const auto last = cmd (ops, "get_command_log", args1 ("limit", 1))["data"].getProperty ("entries", var());
+            check (last.size() == 1 && last[0].getProperty ("command", var()).toString() == "reorder_plugin"
+                       && last[0].getProperty ("undoable", var()).isBool() && ! (bool) last[0].getProperty ("undoable", var()),
+                   "PLG-REORDER-GUARD: the no-op is logged undoable:false");
+            // The last rack plugin sent "to the end": before the guard this hopped the fader.
+            const auto end = reorder (gt, idxOf (gt, "plugins", "delay"), 99);
+            check (ok (end) && ! (bool) movedOf (end), "PLG-REORDER-GUARD: the last plugin sent to 99 stays put (moved:false)");
+            const auto front = reorder (gt, idxOf (gt, "plugins", "compressor"), -1);
+            check (ok (front) && ! (bool) movedOf (front), "PLG-REORDER-GUARD: the first plugin sent to -1 stays put (moved:false)");
+            check (rack (gt) == "compressor,reverb,delay" && rackSpan (gt) == span0 && idxOf (gt, "mixerPlugins", "volume") == faderIdx,
+                   "PLG-REORDER-GUARD: the no-ops changed nothing (" + rack (gt) + ")");
+            check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                   "PLG-REORDER-GUARD: the no-ops opened no transaction (undo depth unchanged)");
+        }
+        // Alone in the rack: nothing to be ordered against, wherever it is sent.
+        {
+            const auto solo = cmd (ops, "create_track", args1 ("name", "Reorder Solo"))["data"].getProperty ("trackId", var()).toString();
+            check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", solo }, { "type", "compressor" }})))
+                       && ok (cmd (ops, "set_track_volume", objN ({{ "trackId", solo }, { "db", -3.0 }}))),
+                   "PLG-REORDER-GUARD: a one-plugin track with a fader");
+            const int at = idxOf (solo, "plugins", "compressor"), soloFader = idxOf (solo, "mixerPlugins", "volume");
+            const int depthBefore = undoDepth();
+            const auto r = reorder (solo, at, 99);
+            check (ok (r) && ! (bool) movedOf (r) && idxOf (solo, "plugins", "compressor") == at
+                       && idxOf (solo, "mixerPlugins", "volume") == soloFader && undoDepth() == depthBefore,
+                   "PLG-REORDER-GUARD: the only rack plugin sent to 99 stays ahead of the fader, no undo step");
+        }
+        // The fader BETWEEN two rack plugins (touch the fader, then load another plugin):
+        // the span of the other rack plugins then excludes the moved plugin's own slot.
+        // Sending the first to the front, or the last to the end, must not hop the fader.
+        {
+            const auto mid = cmd (ops, "create_track", args1 ("name", "Reorder Mid"))["data"].getProperty ("trackId", var()).toString();
+            check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", mid }, { "type", "compressor" }})))
+                       && ok (cmd (ops, "set_track_volume", objN ({{ "trackId", mid }, { "db", -3.0 }})))
+                       && ok (cmd (ops, "load_builtin", objN ({{ "trackId", mid }, { "type", "delay" }}))),
+                   "PLG-REORDER-GUARD: compressor, fader touch, then delay");
+            const int cAt = idxOf (mid, "plugins", "compressor"), dAt = idxOf (mid, "plugins", "delay"),
+                      fAt = idxOf (mid, "mixerPlugins", "volume");
+            const bool between = cAt < fAt && fAt < dAt;
+            check (between, "PLG-REORDER-GUARD: the hidden fader sits between the two rack plugins (compressor "
+                       + String (cAt) + ", fader " + String (fAt) + ", delay " + String (dAt) + ")");
+            if (between)
+            {
+                const int depthBefore = undoDepth(), actionsBefore = um.getNumActionsInCurrentTransaction();
+                const auto front = reorder (mid, cAt, 0);
+                check (ok (front) && movedOf (front).isBool() && ! (bool) movedOf (front),
+                       "PLG-REORDER-GUARD: fader between: the first plugin sent to 0 stays put (moved:false)");
+                const auto end = reorder (mid, dAt, 99);
+                check (ok (end) && movedOf (end).isBool() && ! (bool) movedOf (end),
+                       "PLG-REORDER-GUARD: fader between: the last plugin sent to 99 stays put (moved:false)");
+                // The fader's own slot is what a drag onto the neighbour's near half asks for
+                // (compressor "above delay", delay "below compressor"): the visible order
+                // would not change, so neither may hop the fader.
+                const auto hopDown = reorder (mid, cAt, fAt);
+                check (ok (hopDown) && movedOf (hopDown).isBool() && ! (bool) movedOf (hopDown),
+                       "PLG-REORDER-GUARD: fader between: the first plugin sent to the fader's slot stays put (moved:false)");
+                const auto hopUp = reorder (mid, dAt, fAt);
+                check (ok (hopUp) && movedOf (hopUp).isBool() && ! (bool) movedOf (hopUp),
+                       "PLG-REORDER-GUARD: fader between: the last plugin sent to the fader's slot stays put (moved:false)");
+                check (idxOf (mid, "plugins", "compressor") == cAt && idxOf (mid, "plugins", "delay") == dAt
+                           && idxOf (mid, "mixerPlugins", "volume") == fAt,
+                       "PLG-REORDER-GUARD: fader between: no no-op crossed the fader");
+                check (undoDepth() == depthBefore && um.getNumActionsInCurrentTransaction() == actionsBefore,
+                       "PLG-REORDER-GUARD: fader between: the no-ops opened no transaction");
+                // A real swap still works and is one undo step.
+                const auto swap = reorder (mid, dAt, 0);
+                check (ok (swap) && (bool) movedOf (swap) && rack (mid) == "delay,compressor" && undoDepth() == depthBefore + 1,
+                       "PLG-REORDER-GUARD: fader between: a real swap is one undo step (" + rack (mid) + ")");
+                check (ok (cmd (ops, "undo")) && rack (mid) == "compressor,delay" && idxOf (mid, "mixerPlugins", "volume") == fAt,
+                       "PLG-REORDER-GUARD: fader between: ...and undoes");
+            }
+        }
+    }
+
+    // ─── LYR-CANCEL: cancel_lyric_job with nothing in flight. It only bumps an epoch so an
+    // in-flight generation skips its landing; with none running it is an honest no-op:
+    // ok, no undo step, nothing in the edit changes. (This is the hermetic cover the
+    // 2026-10-02 coverage waiver named; the in-flight effect needs the generative service.)
+    section ("LYR-CANCEL: cancel_lyric_job with no generation in flight is an ok no-op");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto depth = [&] { return um.getUndoDescriptions().size(); };
+        const int before = depth();
+        const int tracksBefore = te::getAudioTracks (eng.edit()).size();
+        const auto r = cmd (ops, "cancel_lyric_job", var (new DynamicObject()));
+        check (ok (r), "LYR-CANCEL: cancel_lyric_job answers ok with nothing to cancel");
+        check (depth() == before && te::getAudioTracks (eng.edit()).size() == tracksBefore,
+               "LYR-CANCEL: it opened no undo step and changed nothing");
+        const auto again = cmd (ops, "cancel_lyric_job", var (new DynamicObject()));
+        check (ok (again), "LYR-CANCEL: it is repeatable");
+    }
+
     // ─── Master-bus plugins: host plugins (limiter, bus EQ, …) on getMasterPluginList(),
     // mirroring the per-track plugin commands one level up (no trackId). Built-ins only
     // (compressor/reverb/4bandEq/delay) — deterministic, no VST3 dependency — plus one
@@ -4493,6 +5160,123 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 plugins.getLast()->state.getParent().removeChild (plugins.getLast()->state, nullptr);
         }
         check (eng.edit().getMasterPluginList().getPlugins().isEmpty(), "synthetic internal plugin cleaned up -- master bus fully empty for later sections");
+    }
+
+    // ─── The Master row (V3) puts the master chain under the mouse: a dial drag on a master
+    // plugin sends many set_master_plugin_param calls sharing one `gesture` id, and they
+    // must be ONE undo step, as set_plugin_param's are. Also here: a full master bus and a
+    // reorder that moves nothing are refused / answered BEFORE any transaction opens. ───
+    section ("MASTER-GESTURE: master param drag is one undo step");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto undoDepth = [&] { return um.getUndoDescriptions().size(); };
+        auto errorOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        auto masterOrder = [&] () -> String {
+            StringArray order;
+            auto plugins = ops.snapshot().getProperty ("master", var()).getProperty ("plugins", var());
+            if (auto* arr = plugins.getArray())
+                for (auto& p : *arr) order.add (p.getProperty ("type", var()).toString());
+            return order.joinIntoString (",");
+        };
+        // Parameter 0 of the master plugin at `index`, normalised; -1 when absent.
+        auto param0 = [&] (int index) -> double {
+            auto plugins = ops.snapshot().getProperty ("master", var()).getProperty ("plugins", var());
+            if (auto* arr = plugins.getArray())
+                for (auto& p : *arr)
+                    if ((int) p.getProperty ("index", -1) == index)
+                    {
+                        auto params = p.getProperty ("params", var());
+                        if (auto* ps = params.getArray())
+                            for (auto& pp : *ps)
+                                if ((int) pp.getProperty ("index", -1) == 0)
+                                    return (double) pp.getProperty ("value", -1.0);
+                    }
+            return -1.0;
+        };
+        auto setParam = [&] (double value, const var& gesture) {
+            auto* o = new DynamicObject();
+            o->setProperty ("index", 0); o->setProperty ("paramIndex", 0); o->setProperty ("value", value);
+            if (! gesture.isVoid()) o->setProperty ("gesture", gesture);
+            return cmd (ops, "set_master_plugin_param", var (o));
+        };
+        auto near = [] (double a, double b) { return std::abs (a - b) < 0.02; };
+
+        check (masterOrder().isEmpty(), "MASTER-GESTURE starts with a clean master bus");
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "compressor" }}))), "compressor loaded on the master");
+        check (ok (setParam (0.2, var())), "a plain set_master_plugin_param (no gesture) ok");
+        check (near (param0 (0), 0.2), "the plain call set the value");
+
+        // One drag: three calls, one gesture id, one undo step.
+        const int beforeDrag = undoDepth();
+        check (ok (setParam (0.4, "master-drag-1")), "drag call 1 ok");
+        check (undoDepth() == beforeDrag + 1, "the first call of a drag opens one undo step");
+        check (ok (setParam (0.6, "master-drag-1")), "drag call 2 ok");
+        check (ok (setParam (0.8, "master-drag-1")), "drag call 3 ok");
+        check (undoDepth() == beforeDrag + 1, "the later calls of the drag join that step (still one)");
+        check (near (param0 (0), 0.8), "the drag's last value is the value");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.2), "ONE undo takes back the whole master drag");
+        check (undoDepth() == beforeDrag, "and the undo stack is back where the drag began");
+        check (ok (cmd (ops, "redo")) && near (param0 (0), 0.8), "ONE redo puts the whole drag back");
+
+        // A second drag (another id) is its own step; so is a call with no gesture.
+        const int beforeSecond = undoDepth();
+        check (ok (setParam (0.5, "master-drag-2")) && ok (setParam (0.3, "master-drag-2")), "a second drag ok");
+        check (undoDepth() == beforeSecond + 1, "a second drag is one more step, not part of the first");
+        check (ok (setParam (0.35, var())) && undoDepth() == beforeSecond + 2, "a call without a gesture is its own step");
+        check (ok (setParam (0.45, "master-drag-2")) && undoDepth() == beforeSecond + 3,
+               "a finished drag's id does not join across another step");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.35), "undo the late call");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.3), "undo the plain call");
+        check (ok (cmd (ops, "undo")) && near (param0 (0), 0.8), "undo the second drag in one step");
+
+        // A malformed gesture is refused before anything is touched.
+        {
+            const int depth = undoDepth();
+            auto bad = setParam (0.9, "not a valid id!");
+            check (! ok (bad) && errorOf (bad).startsWith ("bad gesture"), "a malformed gesture is refused");
+            auto notString = setParam (0.9, 7);
+            check (! ok (notString) && errorOf (notString).startsWith ("bad gesture"), "a non-string gesture is refused");
+            check (undoDepth() == depth && near (param0 (0), 0.8), "a refused gesture opens no step and changes nothing");
+        }
+
+        // A reorder that moves nothing: ok {moved:false}, no transaction.
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "reverb" }}))), "reverb loaded on the master");
+        {
+            const int depth = undoDepth();
+            auto same = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", 0 }}));
+            check (ok (same) && ! (bool) same["data"].getProperty ("moved", true), "reorder to the same slot answers moved:false");
+            auto front = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", -1 }}));
+            check (ok (front) && ! (bool) front["data"].getProperty ("moved", true), "the first plugin moved earlier stays (moved:false)");
+            auto end = cmd (ops, "reorder_master_plugin", objN ({{ "index", 1 }, { "toIndex", 99 }}));
+            check (ok (end) && ! (bool) end["data"].getProperty ("moved", true), "the last plugin moved later stays (moved:false)");
+            check (undoDepth() == depth && masterOrder() == "compressor,reverb", "a reorder that moves nothing opens no undo step");
+            auto moved = cmd (ops, "reorder_master_plugin", objN ({{ "index", 0 }, { "toIndex", 1 }}));
+            check (ok (moved) && (bool) moved["data"].getProperty ("moved", false)
+                   && (int) moved["data"].getProperty ("toIndex", -1) == 1, "a real move answers moved:true and where it landed");
+            check (undoDepth() == depth + 1 && masterOrder() == "reverb,compressor", "a real move is one undo step");
+            check (ok (cmd (ops, "undo")) && masterOrder() == "compressor,reverb", "undo puts the master order back");
+        }
+
+        // A full master bus is refused before the transaction (four visible plugins: the
+        // fifth slot is the spectral tap's, whether or not it exists yet).
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "delay" }}))), "delay loaded (3)");
+        check (ok (cmd (ops, "load_master_builtin", objN ({{ "type", "4bandEq" }}))), "4bandEq loaded (4)");
+        {
+            const int depth = undoDepth();
+            auto full = cmd (ops, "load_master_builtin", objN ({{ "type", "chorus" }}));
+            check (! ok (full) && errorOf (full) == "master bus is full", "a fifth master plugin is refused: master bus is full");
+            check (undoDepth() == depth, "the refused load opened no undo step");
+            check (masterOrder() == "compressor,reverb,delay,4bandEq", "the refused load changed nothing");
+            check (eng.edit().getMasterPluginList().getPlugins().size() == 4, "and left nothing behind in the physical list");
+            // The next real edit is still exactly one step (no empty transaction in between).
+            check (ok (cmd (ops, "bypass_master_plugin", objN ({{ "index", 0 }, { "bypassed", true }}))) && undoDepth() == depth + 1,
+                   "the edit after a refused load is exactly one step");
+            check (ok (cmd (ops, "undo")) && undoDepth() == depth, "and one undo takes it back");
+        }
+
+        for (int guard = 0; guard < 8 && masterOrder().isNotEmpty(); ++guard)
+            cmd (ops, "remove_master_plugin", objN ({{ "index", 0 }}));
+        check (masterOrder().isEmpty(), "MASTER-GESTURE leaves the master bus clean");
     }
 
     // ─── The spectral tap is telemetry, not an undo step. In the 2026-09-23 real-app
@@ -10469,6 +11253,72 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
     // identity and adoption, the keeper/rejected undo posture, the listening-start
     // arithmetic, the authority handshake the phone depends on, and persistence across a
     // save/reload. Real capture (a mic, a landed wave clip) is hardware-gated.
+    // Delete track (the V3 track right-click menu, 2026-12-14) is remove_track: one undo
+    // step, NO cascade to the paired vocal lane, and refused while recording onto the track.
+    section ("DELETE-TRACK: a paired Lead or Takes lane deletes alone, one undo re-engages the loop");
+    {
+        auto& um = eng.edit().getUndoManager();
+        auto steps = [&] { return um.getUndoDescriptions().size(); };
+        auto loopData = [&] { return cmd (ops, "loop_state")["data"]; };
+        auto exists = [&] (const String& id) { return trackById (id).isObject(); };
+        auto armedOf = [&] (const String& id) { return (bool) trackById (id).getProperty ("armed", false); };
+        for (const bool deleteLead : { true, false })
+        {
+            const String which = deleteLead ? "Lead" : "Takes";
+            const auto leadId = cmd (ops, "create_track", args1 ("name", "Del " + which))["data"].getProperty ("trackId", var()).toString();
+            const auto setup = cmd (ops, "loop_setup", args1 ("trackId", leadId));
+            const auto takesId = setup["data"].getProperty ("takesTrackId", var()).toString();
+            check (ok (setup) && takesId.isNotEmpty(), "DELETE-TRACK (" + which + "): the vocal pair is set up");
+            check ((bool) loopData().getProperty ("engaged", false), "DELETE-TRACK (" + which + "): the loop is engaged before");
+            const bool takesArmedBefore = armedOf (takesId);
+            const auto gone = deleteLead ? leadId : takesId;
+            const auto partner = deleteLead ? takesId : leadId;
+            check (ok (cmd (ops, "rename_track", objN ({ { "trackId", partner }, { "name", "Del partner " + which } }))),
+                   "DELETE-TRACK (" + which + "): a real edit is the newest step");
+            const auto before = steps();
+            const auto removed = cmd (ops, "remove_track", args1 ("trackId", gone));
+            check (ok (removed), "DELETE-TRACK (" + which + "): remove_track ok");
+            check (! exists (gone) && exists (partner), "DELETE-TRACK (" + which + "): only that row is gone (no cascade)");
+            check (steps() == before + 1, "DELETE-TRACK (" + which + "): exactly one undo step");
+            const auto after = loopData();
+            check (! (bool) after.getProperty ("engaged", true) && after.getProperty ("phase", var()).toString() == "setup_required",
+                   "DELETE-TRACK (" + which + "): the loop disengages (setup_required)");
+            check (ok (cmd (ops, "undo")), "DELETE-TRACK (" + which + "): undo ok");
+            check (exists (gone), "DELETE-TRACK (" + which + "): one undo brings the track back with the same id");
+            const auto back = loopData();
+            check ((bool) back.getProperty ("engaged", false)
+                       && back.getProperty ("leadTrackId", var()).toString() == leadId
+                       && back.getProperty ("takesTrackId", var()).toString() == takesId,
+                   "DELETE-TRACK (" + which + "): ...and the loop re-engages with the same ids");
+            check (trackById (partner).getProperty ("name", var()).toString() == "Del partner " + which,
+                   "DELETE-TRACK (" + which + "): the undo did not take the rename before it");
+            check (armedOf (takesId) == takesArmedBefore,
+                   "DELETE-TRACK (" + which + "): the Takes lane's arm state after the undo is what it was ("
+                       + String (takesArmedBefore ? "armed" : "not armed") + ")");
+        }
+
+        // Refused while recording onto the track. A headless run has no device to record
+        // with, so the hook stands in for the WHOLE recording-onto predicate
+        // (MoshOps::isRecordingOnto returns early on it): this proves only that cmdRemoveTrack
+        // refuses when the predicate is true, and that another track is still deletable. The
+        // predicate itself (transport recording, an input device targeting this track,
+        // count-in and loop-record included) is covered only by VERIFICATION.md WS-delete-track.
+        const auto recId = cmd (ops, "create_track", args1 ("name", "Del rec"))["data"].getProperty ("trackId", var()).toString();
+        const auto otherId = cmd (ops, "create_track", args1 ("name", "Del other"))["data"].getProperty ("trackId", var()).toString();
+        check (ok (cmd (ops, "rename_track", objN ({ { "trackId", recId }, { "name", "Del rec named" } }))), "DELETE-TRACK: a real edit first");
+        const auto before = steps();
+        ops.setRemoveTrackRecordingForSelfTest (recId);
+        const auto refused = cmd (ops, "remove_track", args1 ("trackId", recId));
+        const auto allowed = cmd (ops, "remove_track", args1 ("trackId", otherId));
+        ops.setRemoveTrackRecordingForSelfTest ({});
+        check (! ok (refused) && refused.getProperty ("error", var()).toString().contains ("stop recording first"),
+               "DELETE-TRACK: remove_track is refused while recording onto that track");
+        check (exists (recId), "DELETE-TRACK: ...and the track is still there");
+        check (ok (allowed) && ! exists (otherId), "DELETE-TRACK: a track not being recorded onto still deletes");
+        check (steps() == before + 1, "DELETE-TRACK: the refusal opened no undo step (only the allowed delete is one)");
+        check (ok (cmd (ops, "remove_track", args1 ("trackId", recId))), "DELETE-TRACK: after recording it deletes (fixture cleanup)");
+    }
+
     section ("MOSHI-LOOP: phone loop model (headless)");
     {
         auto& tempoSeq = eng.edit().tempoSequence;
@@ -10755,31 +11605,111 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (clipTrackId (passClipId) == leadId, "redo returns the clip to LEAD");
         check ((bool) firstContribution (loopState()).getProperty ("keeper", false), "redo restores the keeper flag");
 
-        // ── Again: the pass is rejected, muted, and the loop rewinds to its entry ──
+        // ── Again: the pass is DELETED (friends round 2), the loop rewinds to its entry ──
+        // The target here is a KEEPER on the Lead (the redo above restored it): the owner's
+        // rule is that Again applies to the latest pass even when it was kept.
         {
+            auto& againUm = eng.edit().getUndoManager();
+            const int depthBefore = againUm.getUndoDescriptions().size();
+            const int partsBefore = loopState().getProperty ("contributions", var()).size();
+            String passFile;
+            {
+                auto snap = ops.snapshot();
+                auto tv = snap.getProperty ("tracks", var());
+                if (auto* tracksArr = tv.getArray())
+                    for (auto& t : *tracksArr)
+                    {
+                        auto cv = t.getProperty ("clips", var());
+                        if (auto* clips = cv.getArray())
+                            for (auto& c : *clips)
+                                if (c.getProperty ("id", var()).toString() == passClipId)
+                                    passFile = c.getProperty ("sourceFile", var()).toString();
+                    }
+            }
+            check (passFile.isNotEmpty() && File (passFile).existsAsFile(), "Again fixture: the pass has a WAV on disk");
+
             auto again = cmd (ops, "loop_again", args1 ("targetId", passId));
             check (ok (again), "loop_again ok");
             check ((bool) again["data"].getProperty ("applied", false),
-                   "loop_again applied:true headless -- the reject itself committed");
+                   "loop_again applied:true headless -- the delete itself committed");
             check (! (bool) again["data"].getProperty ("restarted", true),
                    "loop_again restarted:false headless");
-            check (again["data"].getProperty ("detail", var()).toString().contains ("did not restart"),
-                   "loop_again's detail names the failed restart");
-            check (again["data"].getProperty ("rejectedId", var()).toString() == passId, "loop_again names the rejected pass");
+            check (again["data"].getProperty ("detail", var()).toString().startsWith ("Deleted Part 1")
+                       && again["data"].getProperty ("detail", var()).toString().contains ("did not restart"),
+                   "loop_again's detail says Deleted and names the failed restart (got '"
+                       + again["data"].getProperty ("detail", var()).toString() + "')");
+            check (again["data"].getProperty ("deletedId", var()).toString() == passId, "loop_again names the deleted pass (deletedId)");
+            check (again["data"].getProperty ("rejectedId", var()).toString() == passId, "loop_again keeps rejectedId for existing consumers");
+            check (again["data"].getProperty ("clipId", var()).toString() == passClipId, "loop_again names the removed clip");
+            check (again["data"].getProperty ("file", var()).toString() == passFile, "loop_again names the WAV it kept on disk");
+            check (File (passFile).existsAsFile(), "the WAV is still on disk after Again (Undo needs it)");
             auto st = loopState();
-            auto part = firstContribution (st);
-            check ((bool) part.getProperty ("rejected", false), "the pass reads back as rejected");
-            check (! (bool) part.getProperty ("keeper", true), "a rejected pass is no longer a keeper");
-            check (clipMuted (passClipId), "the rejected clip is MUTED in the snapshot");
-            check (clipTrackId (passClipId) == takesId, "the rejected clip is back on the TAKES track");
+            check (st.getProperty ("contributions", var()).size() == partsBefore - 1, "the contributions count dropped by one");
+            check (clipTrackId (passClipId).isEmpty(), "the deleted clip is gone from the snapshot");
             check (std::abs ((double) listeningOf (st).getProperty ("qn", -1.0) - passEntryQn) < 1.0e-6,
-                   "listening rewound to the rejected pass's own entry");
+                   "listening rewound to the deleted pass's own entry");
+            check (st.getProperty ("lastId", var()).toString() != passId && st.getProperty ("reviewId", var()).toString() != passId,
+                   "lastId / reviewId no longer name the deleted pass");
+            check (st.getProperty ("lastId", var()).isVoid() && st.getProperty ("reviewId", var()).isVoid(),
+                   "with no pass left, lastId / reviewId are null");
+            check (jsonlHas ("loop_again", "true"), "loop_again logged undoable:true (it removed a clip)");
+            check (againUm.getUndoDescriptions().size() == depthBefore + 1,
+                   "a stopped Again is exactly ONE undo step (" + String (againUm.getUndoDescriptions().size() - depthBefore) + ")");
         }
         check (ok (cmd (ops, "undo")), "undo after loop_again ok");
         {
             auto part = firstContribution (loopState());
-            check (! (bool) part.getProperty ("rejected", true), "undo clears the rejected flag");
-            check (! clipMuted (passClipId), "undo un-mutes the restored pass");
+            check (part.getProperty ("id", var()).toString() == passId, "undo brings back the SAME pass id");
+            check (part.getProperty ("clipId", var()).toString() == passClipId, "...with the SAME clip id");
+            check (clipTrackId (passClipId) == leadId, "...on the track it was deleted from (the Lead)");
+            check ((bool) part.getProperty ("keeper", false), "...and still a keeper");
+            // The ids are preferences an Undo never touches; they still name the restored
+            // pass, so Keep / Again / Review act on IT, never on an older (kept) pass.
+            const auto st = loopState();
+            check (st.getProperty ("lastId", var()).toString() == passId,
+                   "after the Undo, lastId names the restored pass again (got '" + st.getProperty ("lastId", var()).toString() + "')");
+            check (st.getProperty ("reviewId", var()).toString() == passId, "...and so does reviewId");
+        }
+        check (ok (cmd (ops, "redo")), "redo after loop_again ok");
+        check (clipTrackId (passClipId).isEmpty(), "redo removes the pass again");
+        check (loopState().getProperty ("lastId", var()).isVoid(), "after the redo, lastId reads null again (its pass is gone)");
+        check (ok (cmd (ops, "undo")), "undo the redo: the pass is back for the checks below");
+        check (clipTrackId (passClipId) == leadId, "the pass is back on the Lead");
+
+        // ── Record starts where the producer put the playhead (friends round 2, B1) ──
+        // A Mac seek moves the loop's listening start, so Put Me In / the strip's Record
+        // start there. A preference: no undo step, logged undoable:false by set_transport.
+        {
+            auto& seekUm = eng.edit().getUndoManager();
+            const int depthBefore = seekUm.getUndoDescriptions().size();
+            check (ok (cmd (ops, "set_transport", args1 ("position", 4.0))), "seek to 4 s ok");
+            check (std::abs ((double) listeningOf (loopState()).getProperty ("qn", -1.0) - secToQn (4.0)) < 1.0e-6,
+                   "a seek moved the loop's listening start to the playhead");
+            check (std::abs ((double) listeningOf (loopState()).getProperty ("entryQn", -1.0) - secToQn (4.0)) < 1.0e-6,
+                   "...and its entry");
+            check (ok (cmd (ops, "set_transport", args1 ("action", "to_start"))), "to_start ok");
+            check ((double) listeningOf (loopState()).getProperty ("qn", -1.0) == 0.0, "to_start moves the listening start to 0");
+            check (ok (cmd (ops, "set_transport", args1 ("marker", 2.0))), "set_transport {marker} ok");
+            check (std::abs ((double) listeningOf (loopState()).getProperty ("qn", -1.0) - secToQn (2.0)) < 1.0e-6,
+                   "a start-marker move moves the listening start too");
+            check (ok (cmd (ops, "set_transport", objN ({{ "position", 6.0 }, { "keepMarker", true }}))), "keepMarker seek ok");
+            check (std::abs ((double) listeningOf (loopState()).getProperty ("qn", -1.0) - secToQn (2.0)) < 1.0e-6,
+                   "a keepMarker seek (playhead drag while playing) leaves the listening start at the marker");
+            check (seekUm.getUndoDescriptions().size() == depthBefore, "seeks added nothing to undo");
+            check (jsonlHas ("set_transport", "false"), "set_transport logged undoable:false");
+            check (ok (cmd (ops, "set_transport", args1 ("position", 4.0))), "seek to 4 s again ok");
+            auto rec = cmd (ops, "loop_record");
+            check (ok (rec) && std::abs ((double) rec["data"].getProperty ("entryQn", -1.0) - secToQn (4.0)) < 1.0e-6,
+                   "loop_record then starts at the seek (entryQn " + rec["data"].getProperty ("entryQn", var()).toString() + ")");
+
+            // The owner's sequence: Keep moves the cursor forward; a seek afterwards wins.
+            check (ok (cmd (ops, "loop_keep", args1 ("targetId", passId))), "loop_keep (resume branch) ok");
+            check (ok (cmd (ops, "set_transport", args1 ("position", 0.5))), "click near bar 1 ok");
+            auto rec2 = cmd (ops, "loop_record");
+            check (std::abs ((double) rec2["data"].getProperty ("entryQn", -1.0) - secToQn (0.5)) < 1.0e-6,
+                   "after a Keep, the next Record starts at the clicked spot, not where the loop left off");
+            // Leave the cursor where the checks below expect it (qn 0, as after loop_home).
+            check (ok (cmd (ops, "set_transport", args1 ("action", "to_start"))), "back to the start");
         }
 
         // ── the transport verbs never error, even with no device ──
@@ -11041,8 +11971,19 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         // Swap to ANOTHER project, then open the saved one back.
         auto npFile2 = eng.sessionDir().getChildFile ("projects").getChildFile ("selftest-new2.mosh");
         npFile2.deleteFile();
+        // WS-start-marker: a project replacement resets the start marker (emitProjectReplaced).
+        // Observed WITHOUT re-stamping it: a play would set it to the playhead and hide a
+        // missing reset, so the witness is a Stop, which returns to the marker.
+        {
+            auto* seek = new DynamicObject(); seek->setProperty ("position", 2.0);
+            cmd (ops, "set_transport", var (seek));
+            cmd (ops, "set_transport", args1 ("action", "play"));      // marker := 2
+        }
         check (ok (cmd (ops, "new_project", args1 ("name", "selftest-new2"))), "second new_project ok");
         check (tracks (ops) == 0, "second new project is empty");
+        cmd (ops, "set_transport", args1 ("action", "stop"));
+        check (std::abs ((double) ops.snapshot()["transport"].getProperty ("position", -1.0)) < 0.01,
+               "start marker: a new project resets it (Stop returns to 0, not to the old song's 2 s)");
         sawProjectReplacementEvent = false;
         lastProjectReplacementReason.clear();
         lastProjectReplacementManagedByUi = true;
@@ -11110,6 +12051,216 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         // at startup, so idempotency across runs does not depend on this.)
         check (ok (cmd (ops, "open_project", args1 ("file", sessionEdit.getFullPathName()))), "restored the session edit (clean teardown)");
         npFile.deleteFile(); npFile2.deleteFile(); saFile.deleteFile();
+    }
+
+    // ─── rename_project: the V3 song title (friends round 2, 2026-12-14) ───
+    // The song saved as a sibling under the new name (same extension), the old file to the
+    // Trash, the editFile and Recent list re-pointed, the undo history untouched, the dirty
+    // flag cleared. Everything stays in the session dir: the Trash is swapped for a mover
+    // into <session>/selftest-trash, because JUCE ignores $HOME and the real Trash is the
+    // owner's.
+    section ("RENAME-PROJECT: the song title renames the file, old one to the Trash, undo untouched");
+    {
+        const auto sessionEdit = eng.editFile();
+        const auto dir = eng.sessionDir().getChildFile ("selftest-rename");
+        dir.deleteRecursively();
+        dir.createDirectory();
+        const auto trash = eng.sessionDir().getChildFile ("selftest-trash");
+        trash.deleteRecursively();
+        trash.createDirectory();
+        juce::StringArray trashed;
+        ops.setRenameTrashForSelfTest ([&] (const File& f)
+        {
+            trashed.add (f.getFullPathName());
+            return f.moveFileTo (trash.getChildFile (f.getFileName()));
+        });
+        auto& um = eng.edit().getUndoManager();
+        auto recentPaths = [&]
+        {
+            juce::StringArray out;
+            auto rp = eng.recentProjects();
+            if (auto* arr = rp.getArray())
+                for (auto& e : *arr) out.add (e.getProperty ("path", var()).toString());
+            return out;
+        };
+        const auto first = dir.getChildFile ("Rename me.mosh");
+        check (ok (cmd (ops, "save_as", args1 ("file", first.getFullPathName()))) && eng.editFile() == first,
+               "RENAME-PROJECT: fixture saved as Rename me.mosh");
+        check (ok (cmd (ops, "create_track", args1 ("name", "Rename probe"))), "RENAME-PROJECT: an undoable edit first");
+        const int nTracks = tracks (ops);
+        const auto undoBefore = um.getUndoDescriptions();
+
+        const auto r = cmd (ops, "rename_project", args1 ("name", "  Night drive "));
+        const auto renamed = dir.getChildFile ("Night drive.mosh");
+        check (ok (r), "RENAME-PROJECT: rename_project ok");
+        check (r["data"].getProperty ("file", var()).toString() == renamed.getFullPathName()
+                   && r["data"].getProperty ("name", var()).toString() == "Night drive",
+               "RENAME-PROJECT: result names the new sibling file and its name (trimmed)");
+        check (eng.editFile() == renamed && renamed.existsAsFile(), "RENAME-PROJECT: the new file exists and is the song's file");
+        check (! first.exists() && trashed.contains (first.getFullPathName())
+                   && trash.getChildFile (first.getFileName()).existsAsFile(),
+               "RENAME-PROJECT: the old file went to the Trash (the selftest's stand-in)");
+        check (ops.snapshot()["session"].getProperty ("editFile", var()).toString() == renamed.getFullPathName(),
+               "RENAME-PROJECT: snapshot.session.editFile is the new file");
+        check (recentPaths().contains (renamed.getFullPathName()) && ! recentPaths().contains (first.getFullPathName()),
+               "RENAME-PROJECT: Recent lists the new file and not the old one");
+        check (um.getUndoDescriptions() == undoBefore, "RENAME-PROJECT: the undo history is untouched (no step added or lost)");
+        check (! (bool) ops.snapshot()["session"].getProperty ("dirty", true), "RENAME-PROJECT: the song is saved (not dirty)");
+        check (tracks (ops) == nTracks, "RENAME-PROJECT: the song's tracks are all there");
+        check (ok (cmd (ops, "undo")) && tracks (ops) == nTracks - 1, "RENAME-PROJECT: undo still takes back the edit before the rename");
+        check (eng.editFile() == renamed, "RENAME-PROJECT: ...and does not move the file back");
+
+        // Same name: ok, nothing changes. Empty: refused. A name another file has: refused,
+        // nothing written.
+        trashed.clear();
+        check (ok (cmd (ops, "rename_project", args1 ("name", "Night drive"))) && eng.editFile() == renamed && trashed.isEmpty(),
+               "RENAME-PROJECT: the same name is ok and does nothing");
+        const auto empty = cmd (ops, "rename_project", args1 ("name", "   "));
+        check (! ok (empty) && eng.editFile() == renamed, "RENAME-PROJECT: an empty name is refused");
+        const auto other = dir.getChildFile ("Taken.mosh");
+        other.replaceWithText ("not a song");
+        const auto filesBefore = dir.findChildFiles (File::findFiles, false).size();
+        const auto clash = cmd (ops, "rename_project", args1 ("name", "Taken"));
+        check (! ok (clash) && clash.getProperty ("error", var()).toString() == "a song called \"Taken\" is already there",
+               "RENAME-PROJECT: a name another file has is refused (got: " + clash.getProperty ("error", var()).toString() + ")");
+        check (other.loadFileAsString() == "not a song" && eng.editFile() == renamed
+                   && dir.findChildFiles (File::findFiles, false).size() == filesBefore && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // Refused while recording: saveProjectAs stops the transport first, which would cut
+        // the take mid-pass. Nothing written, moved or trashed.
+        auto errOf = [] (const var& r) { return r.getProperty ("error", var()).toString(); };
+        auto noFileNamed = [&] (const String& name)
+        {
+            for (const auto& f : dir.findChildFiles (File::findFiles, false))
+                if (f.getFileName() == name) return false;
+            return true;
+        };
+        ops.setRenamePretendRecordingForSelfTest (true);
+        const auto recRefused = cmd (ops, "rename_project", args1 ("name", "Mid take"));
+        ops.setRenamePretendRecordingForSelfTest (false);
+        check (! ok (recRefused) && errOf (recRefused) == "cannot rename the song while recording -- stop recording first",
+               "RENAME-PROJECT: refused while recording (got: " + errOf (recRefused) + ")");
+        check (eng.editFile() == renamed && noFileNamed ("Mid take.mosh") && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // Refused in a shared (multiplayer) session: the song's path is the stem base both
+        // sides use.
+        ops.lockManager().activate ("selftest-peer");
+        const auto mpRefused = cmd (ops, "rename_project", args1 ("name", "Shared name"));
+        ops.lockManager().deactivate();
+        check (! ok (mpRefused) && errOf (mpRefused) == "leave the shared session before renaming the song",
+               "RENAME-PROJECT: refused in a shared session (got: " + errOf (mpRefused) + ")");
+        check (eng.editFile() == renamed && noFileNamed ("Shared name.mosh") && trashed.isEmpty(),
+               "RENAME-PROJECT: ...and nothing was written, moved or trashed");
+
+        // A case-only change renames the file. juce::File's == ignores case on macOS, so this
+        // used to answer ok and change nothing.
+        const auto recase = cmd (ops, "rename_project", args1 ("name", "night Drive"));
+        check (ok (recase) && recase["data"].getProperty ("name", var()).toString() == "night Drive"
+                   && eng.editFile().getFileName() == "night Drive.mosh",
+               "RENAME-PROJECT: a case-only change is a rename (got: " + eng.editFile().getFileName() + ")");
+        check (! noFileNamed ("night Drive.mosh") && noFileNamed ("Night drive.mosh"),
+               "RENAME-PROJECT: ...the file on disk is spelled the new way and the old spelling is gone");
+        // On a case-sensitive disk (Linux CI; a Mac only on such a volume) the old spelling was
+        // a file of its own: it went to the Trash, and a song that differs only in case is
+        // another song, never overwritten.
+        const bool caseSensitiveDisk = ! dir.getChildFile ("NIGHT DRIVE.mosh").exists();
+        check (trashed.size() == (caseSensitiveDisk ? 1 : 0),
+               "RENAME-PROJECT: ...and only a separate old file was trashed (" + String (trashed.size()) + ", case-sensitive disk: "
+                   + (caseSensitiveDisk ? "yes" : "no") + ")");
+        if (caseSensitiveDisk)
+        {
+            const auto twin = dir.getChildFile ("NIGHT drive.mosh");
+            twin.replaceWithText ("another song");
+            const auto twinRefused = cmd (ops, "rename_project", args1 ("name", "NIGHT drive"));
+            check (! ok (twinRefused) && twin.loadFileAsString() == "another song" && ! noFileNamed ("night Drive.mosh"),
+                   "RENAME-PROJECT: a song that differs only in case is not overwritten (got: " + errOf (twinRefused) + ")");
+            twin.deleteFile();
+        }
+
+        // Takes: a rename copies the song's takes into "<new name> Recordings" and leaves the
+        // old folder where it is (the undo history can still bring back a take that lives only
+        // there). Renaming BACK to the first name must not pick up a take still in that name's
+        // folder that has this take's name and size but other audio.
+        {
+            const double rate = eng.edit().engine.getDeviceManager().getSampleRate() > 0.0
+                              ? eng.edit().engine.getDeviceManager().getSampleRate() : 44100.0;
+            auto writeWav = [&] (const File& f, float w)
+            {
+                f.deleteFile();
+                WavAudioFormat wav;
+                std::unique_ptr<AudioFormatWriter> wr (wav.createWriterFor (new FileOutputStream (f), rate, 1, 24, {}, 0));
+                AudioBuffer<float> buf (1, (int) (rate * 0.5));
+                for (int i = 0; i < buf.getNumSamples(); ++i)
+                    buf.setSample (0, i, 0.2f * std::sin (w * (float) i));
+                const bool okw = wr != nullptr && wr->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
+                wr.reset();
+                check (okw, "RENAME-PROJECT: take fixture written: " + f.getFileName());
+            };
+            auto sourceOf = [&] (const String& clipId)
+            {
+                for (auto* t : te::getAudioTracks (eng.edit()))
+                    for (auto* c : t->getClips())
+                        if (c->itemID.toString() == clipId)
+                            if (auto* w = dynamic_cast<te::WaveAudioClip*> (c))
+                                return w->getCurrentSourceFile();
+                return File();
+            };
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song"))), "RENAME-PROJECT: renamed to Take song");
+            const auto folderA = mosh::recordings::folderFor (dir.getChildFile ("Take song.mosh"));
+            folderA.createDirectory();
+            const auto take1 = folderA.getChildFile ("Lead_Take_1.wav");
+            const auto staleA2 = folderA.getChildFile ("Lead_Take_2.wav");   // Again's deleted pass: its WAV stays
+            writeWav (take1, 0.03f);
+            writeWav (staleA2, 0.05f);
+            const auto ad1 = cmd (ops, "adopt_recording_residue", args1 ("file", take1.getFullPathName()));
+            const auto clip1 = ad1["data"].getProperty ("clipId", var()).toString();
+            check (ok (ad1) && sourceOf (clip1) == take1, "RENAME-PROJECT: a take in the song's Recordings folder is on the song");
+
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song B"))), "RENAME-PROJECT: renamed to Take song B");
+            const auto folderB = mosh::recordings::folderFor (dir.getChildFile ("Take song B.mosh"));
+            check (sourceOf (clip1) == folderB.getChildFile ("Lead_Take_1.wav") && sourceOf (clip1).hasIdenticalContentTo (take1),
+                   "RENAME-PROJECT: the take was copied into Take song B Recordings and the clip plays the copy");
+            check (take1.existsAsFile() && staleA2.existsAsFile(),
+                   "RENAME-PROJECT: the old Recordings folder is left in place (the undo history can still reach it)");
+
+            const auto takeB2 = folderB.getChildFile ("Lead_Take_2.wav");   // a new take in B: number 2 is free there
+            writeWav (takeB2, 0.07f);
+            check (takeB2.getSize() == staleA2.getSize() && ! takeB2.hasIdenticalContentTo (staleA2),
+                   "RENAME-PROJECT: fixture: B's take 2 and A's stale take 2 have one size and other audio");
+            const auto ad2 = cmd (ops, "adopt_recording_residue", args1 ("file", takeB2.getFullPathName()));
+            const auto clip2 = ad2["data"].getProperty ("clipId", var()).toString();
+            check (ok (ad2) && sourceOf (clip2) == takeB2, "RENAME-PROJECT: B's new take is on the song");
+
+            check (ok (cmd (ops, "rename_project", args1 ("name", "Take song"))),
+                   "RENAME-PROJECT: renamed back to Take song (its old file is in the Trash)");
+            const auto back2 = sourceOf (clip2);
+            check (back2.isAChildOf (folderA) && back2.hasIdenticalContentTo (takeB2) && back2 != staleA2,
+                   "RENAME-PROJECT: the clip still plays B's take, not Take song's stale take of the same name and size (plays "
+                       + back2.getFileName() + ")");
+            check (staleA2.existsAsFile() && ! staleA2.hasIdenticalContentTo (takeB2),
+                   "RENAME-PROJECT: ...and the stale take was not overwritten");
+        }
+
+        // A legacy .tracktionedit keeps its extension.
+        const auto legacy = dir.getChildFile ("Old song.tracktionedit");
+        check (ok (cmd (ops, "save_as", args1 ("file", legacy.getFullPathName()))) && eng.editFile() == legacy,
+               "RENAME-PROJECT: legacy fixture saved as .tracktionedit");
+        const auto lr = cmd (ops, "rename_project", args1 ("name", "Older song"));
+        check (ok (lr) && eng.editFile() == dir.getChildFile ("Older song.tracktionedit") && ! legacy.exists(),
+               "RENAME-PROJECT: a .tracktionedit stays a .tracktionedit");
+
+        // Logged undoable:false.
+        bool logged = false;
+        for (auto& ln : juce::StringArray::fromLines (eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString()))
+            if (ln.contains ("\"command\": \"rename_project\"") && ln.contains ("\"undoable\": false")) logged = true;
+        check (logged, "RENAME-PROJECT: logged undoable:false");
+
+        ops.setRenameTrashForSelfTest ({});
+        check (ok (cmd (ops, "open_project", args1 ("file", sessionEdit.getFullPathName()))), "RENAME-PROJECT: restored the session edit");
+        dir.deleteRecursively();
+        trash.deleteRecursively();
     }
 
     // ─── Project safety: auto-save / dirty flag (DATA-LOSS gap 1) ───
@@ -11835,6 +12986,120 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
 
         browseDir.deleteRecursively();
         cmd (ops, "remove_track", args1 ("trackId", trkId));   // tidy up the probe track
+    }
+
+    // ─── "Hear the scale" (preview_scale) ───
+    // Headless: no device, so this proves the validation, the schedule (notes, the bar it
+    // starts on, the beat spacing, clip grid vs Edit grid), the audible:false answer, and the
+    // three negative properties of a transient command (no log line, no snapshot event, no
+    // revision bump). Sound and timing over a real beat are the owner's START-hear-scale row;
+    // the synth's sample-exact onsets and latency delay are MoshTests "[scalepreview]".
+    section ("Hear the scale (preview_scale)");
+    {
+        auto sess = [&] { return ops.snapshot().getProperty ("session", var()); };
+        const double tempoBefore = (double) sess().getProperty ("tempo", 120.0);
+        const int beatsPerBar = (int) sess().getProperty ("timeSigNumerator", 4);
+        auto st = cmd (ops, "create_track", args1 ("name", "ScalePreview"))["data"].getProperty ("trackId", var()).toString();
+        auto sc = cmd (ops, "add_test_tone_clip", objN ({{ "trackId", st }, { "seconds", 4.0 }, { "freq", 220.0 }}))["data"]
+                      .getProperty ("clipId", var()).toString();
+        const double clipStart = [&] {
+            // Hold the snapshot: ranging over a temporary's array would dangle.
+            const auto snap = ops.snapshot();
+            if (auto* tracks = snap.getProperty ("tracks", var()).getArray())
+                for (auto& t : *tracks)
+                    if (auto* cs = t.getProperty ("clips", var()).getArray())
+                        for (auto& c : *cs)
+                            if (c.getProperty ("id", var()).toString() == sc) return (double) c.getProperty ("start", -1.0);
+            return -1.0;
+        }();
+        check (sc.isNotEmpty() && clipStart >= 0.0, "preview_scale: fixture clip exists");
+
+        auto bad = [&] (var a, const String& want, const String& label) {
+            auto r = cmd (ops, "preview_scale", a);
+            check (! ok (r) && r.getProperty ("error", var()).toString().contains (want),
+                   "preview_scale rejects " + label + " (" + r.getProperty ("error", var()).toString() + ")");
+        };
+        bad (objN ({{ "tonic", "G" }, { "mode", "major" }}), "action", "a missing action");
+        bad (objN ({{ "action", "play" }, { "tonic", "G" }, { "mode", "major" }}), "action", "an unknown action");
+        bad (objN ({{ "action", "start" }, { "tonic", "H" }, { "mode", "major" }}), "tonic", "tonic H");
+        bad (objN ({{ "action", "start" }, { "mode", "major" }}), "tonic", "a missing tonic");
+        bad (objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "dorian" }}), "mode", "mode dorian");
+        bad (objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" }, { "bpm", 5.0 }}), "bpm", "bpm 5");
+        bad (objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" }, { "beatsPerNote", 0 }}), "beatsPerNote", "beatsPerNote 0");
+        bad (objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" }, { "clipId", "nope" }}), "no clip", "an unknown clip");
+
+        auto pitchesOf = [] (const var& r) {
+            Array<int> out;
+            if (auto* a = r["data"].getProperty ("notes", var()).getArray())
+                for (auto& n : *a) out.add ((int) n.getProperty ("pitch", -1));
+            return out;
+        };
+        auto timeOf = [] (const var& r, int i) {
+            auto* a = r["data"].getProperty ("notes", var()).getArray();
+            return a != nullptr && i < a->size() ? (double) (*a)[i].getProperty ("time", -1.0) : -1.0;
+        };
+
+        // The beat's own grid: bars from the clip's start at the form's 88 BPM.
+        const double pos = clipStart + 1.3;
+        cmd (ops, "set_transport", objN ({{ "action", "stop" }, { "position", pos }}));
+        const double bar88 = beatsPerBar * 60.0 / 88.0;
+        auto g = cmd (ops, "preview_scale", objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" },
+                                                   { "clipId", sc }, { "bpm", 88.0 }}));
+        check (ok (g), "preview_scale start ok headless");
+        check (! (bool) g["data"].getProperty ("audible", true)
+                   && g["data"].getProperty ("reason", var()).toString().isNotEmpty(),
+               "preview_scale says audible:false and why (" + g["data"].getProperty ("reason", var()).toString() + ")");
+        check (pitchesOf (g) == Array<int> ({ 67, 69, 71, 72, 74, 76, 78, 79 }), "preview_scale: G major is 67 69 71 72 74 76 78 79");
+        check (g["data"].getProperty ("grid", var()).toString() == "clip", "preview_scale: an unwarped clip keeps its own grid");
+        const double s0 = (double) g["data"].getProperty ("startsAt", -1.0);
+        const double barsIn = (s0 - clipStart) / bar88;
+        check (std::abs (barsIn - std::round (barsIn)) < 1.0e-6 && s0 >= pos + 0.12 - 1.0e-9 && s0 < pos + 0.12 + bar88,
+               "preview_scale starts on the clip's next bar line at least 120 ms ahead (" + String (s0, 4) + ")");
+        check (std::abs (timeOf (g, 0) - s0) < 1.0e-9 && std::abs (timeOf (g, 7) - timeOf (g, 6) - 60.0 / 88.0) < 1.0e-9,
+               "preview_scale: one note per beat at 88 BPM");
+        check ((double) g["data"].getProperty ("endsAt", 0.0) > timeOf (g, 7), "preview_scale: endsAt is after the last note");
+
+        // A bar line inside the 120 ms lookahead is skipped for the next one.
+        cmd (ops, "set_transport", objN ({{ "position", clipStart + bar88 - 0.05 }}));
+        auto late = cmd (ops, "preview_scale", objN ({{ "action", "start" }, { "tonic", "G" }, { "mode", "major" },
+                                                      { "clipId", sc }, { "bpm", 88.0 }}));
+        check (std::abs ((double) late["data"].getProperty ("startsAt", -1.0) - (clipStart + 2.0 * bar88)) < 1.0e-6,
+               "preview_scale skips a bar line closer than 120 ms");
+
+        // No clip: the Edit's tempo sequence.
+        cmd (ops, "set_tempo", args1 ("bpm", 100.0));
+        cmd (ops, "set_transport", objN ({{ "position", 1.3 }}));
+        auto e = cmd (ops, "preview_scale", objN ({{ "action", "start" }, { "tonic", "E" }, { "mode", "minor" }, { "beatsPerNote", 2 }}));
+        check (pitchesOf (e) == Array<int> ({ 64, 66, 67, 69, 71, 72, 74, 76 }), "preview_scale: E minor is 64 66 67 69 71 72 74 76");
+        check (e["data"].getProperty ("grid", var()).toString() == "edit", "preview_scale: no clip follows the Edit's grid");
+        const double bar100 = beatsPerBar * 0.6;
+        check (std::abs ((double) e["data"].getProperty ("startsAt", -1.0) - bar100) < 1.0e-6
+                   && std::abs (timeOf (e, 1) - timeOf (e, 0) - 1.2) < 1.0e-6,
+               "preview_scale: Edit grid at 100 BPM, next bar, two beats a note (" + String (timeOf (e, 0), 4) + ")");
+
+        // Transient: no log line, no snapshot event, no revision bump.
+        auto revision = [&] {
+            return (int) cmd (ops, "batch_status", args1 ("transactionId", "probe"))["data"].getProperty ("revision", -1);
+        };
+        const int rev0 = revision();
+        eventTypes.clear();
+        for (int i = 0; i < 3; ++i)
+            cmd (ops, "preview_scale", objN ({{ "action", "start" }, { "tonic", "C" }, { "mode", "major" }}));
+        auto stop = cmd (ops, "preview_scale", args1 ("action", "stop"));
+        check (ok (stop) && ! (bool) stop["data"].getProperty ("stopped", true), "preview_scale stop ok (nothing was playing headless)");
+        check (! hadEvent ("snapshot_invalidated"), "preview_scale emits NO snapshot_invalidated");
+        check (rev0 >= 0 && revision() == rev0, "preview_scale does not bump the edit revision (no beginTxn)");
+        eventTypes.clear();
+        auto lg = cmd (ops, "get_command_log", args1 ("limit", 400))["data"].getProperty ("entries", var());
+        int lines = 0;
+        if (auto* a = lg.getArray())
+            for (auto& le : *a)
+                if (le.getProperty ("command", var()).toString() == "preview_scale") ++lines;
+        check (lines == 0, "preview_scale writes ZERO command-log lines");
+
+        cmd (ops, "set_tempo", args1 ("bpm", tempoBefore));
+        cmd (ops, "set_transport", objN ({{ "position", 0.0 }}));
+        cmd (ops, "remove_track", args1 ("trackId", st));
     }
 
     // ─── Live note audition (audition_note / all_notes_off) ───
@@ -13047,6 +14312,149 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         quarantined.deleteFile(); old.deleteFile();
         }
 
+    // ─── REC-FOLDER — a take lands in the song's own "<stem> Recordings" folder ───
+    // The 2026-12-13 owner run left "Vocal · Takes_Take_1.wav" … "_Take_18.wav" loose in
+    // ~/Documents: Tracktion's default pattern records next to the .mosh file. Headless we
+    // cannot record, but the decision is ONE engine hook (getFileForNewAudioRecording) that
+    // WaveInputDevice asks before its own pattern, so it is asked here on a real track of
+    // the live Edit. Then: the residue scan reads the new folder (and still the old loose
+    // place), and Save As carries the song's takes — the clip's current source AND its
+    // TAKES lanes — into the new song's folder by copy, leaving the old song's files where
+    // they are. The live landing itself is --v3-vocal-smoke's "Take landing" (it checks
+    // the landed file's folder).
+    section ("REC-FOLDER: takes land in the song's Recordings folder; residue + Save As follow it");
+    {
+        const auto sessionEdit = eng.editFile();
+        const auto projDir = sessionEdit.getParentDirectory();
+        const auto takesDir = mosh::recordings::folderFor (sessionEdit);
+        check (takesDir.getParentDirectory() == projDir
+                   && takesDir.getFileName() == sessionEdit.getFileNameWithoutExtension() + " Recordings",
+               "the song's takes folder is \"<stem> Recordings\" beside the song (" + takesDir.getFullPathName() + ")");
+        takesDir.deleteRecursively();   // idempotent across --selftest runs
+
+        const String trackName = String (CharPointer_UTF8 ("Vocal \xc2\xb7 Takes"));   // the owner's track, middle dot and all
+        const auto tid = cmd (ops, "create_track", args1 ("name", trackName))["data"].getProperty ("trackId", var()).toString();
+        te::AudioTrack* track = nullptr;
+        for (auto* t : te::getAudioTracks (eng.edit()))
+            if (t->itemID.toString() == tid) track = t;
+        check (track != nullptr, "REC-FOLDER track created");
+        if (track != nullptr)
+        {
+            auto& behaviour = eng.engine().getEngineBehaviour();
+            const auto first = behaviour.getFileForNewAudioRecording (*track, ".wav");
+            check (first == takesDir.getChildFile (trackName + "_Take_1.wav"),
+                   "the engine's next take file is <song> Recordings/<track>_Take_1.wav (" + first.getFullPathName() + ")");
+            check (takesDir.isDirectory(), "asking for the take file made the song's takes folder");
+            check (! first.exists(), "the take file itself is not created ahead of the recording");
+            const auto parsed = mosh::residue::parseTakeFileName (first.getFileNameWithoutExtension());
+            check (parsed.has_value() && parsed->trackName == trackName && parsed->take == 1,
+                   "the take name still parses as <track>_Take_<n> (residue + tempo-name readers unchanged)");
+            check (! projDir.getChildFile (trackName + "_Take_1.wav").exists(),
+                   "nothing lands loose next to the song");
+
+            // Take 1 on disk and a quarantined take 2 → the next take is 3, never a reused number.
+            first.replaceWithText ("x");
+            takesDir.getChildFile (trackName + "_Take_2.wav.quarantined-0000abcd").replaceWithText ("x");
+            check (behaviour.getFileForNewAudioRecording (*track, ".wav").getFileName() == trackName + "_Take_3.wav",
+                   "the next take skips a number on disk and one a quarantine rename still holds");
+            first.deleteFile();
+            takesDir.getChildFile (trackName + "_Take_2.wav.quarantined-0000abcd").deleteFile();
+        }
+
+        // Readable takes planted where a crash would leave them: one in the song's folder, one
+        // loose next to the song (a take from before this change).
+        const double rate = eng.edit().engine.getDeviceManager().getSampleRate() > 0.0
+                          ? eng.edit().engine.getDeviceManager().getSampleRate() : 44100.0;
+        auto writeWav = [&] (const File& f, double seconds)
+        {
+            f.deleteFile();
+            WavAudioFormat wav;
+            std::unique_ptr<AudioFormatWriter> w (wav.createWriterFor (new FileOutputStream (f), rate, 1, 24, {}, 0));
+            AudioBuffer<float> buf (1, (int) (rate * seconds));
+            for (int i = 0; i < buf.getNumSamples(); ++i)
+                buf.setSample (0, i, 0.2f * std::sin (0.03f * (float) i));
+            const bool okw = w != nullptr && w->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
+            w.reset();
+            check (okw, "REC-FOLDER fixture written: " + f.getFileName());
+        };
+        const auto folderTake = takesDir.getChildFile (trackName + "_Take_4.wav");
+        const auto laneTake   = takesDir.getChildFile (trackName + "_Take_5.wav");
+        const auto looseTake  = projDir.getChildFile (trackName + "_Take_6.wav");
+        writeWav (folderTake, 0.5);
+        writeWav (laneTake, 0.75);
+        writeWav (looseTake, 0.5);
+
+        auto listedFiles = [&]
+        {
+            StringArray files;
+            auto l = cmd (ops, "list_recording_residue")["data"].getProperty ("residue", var());
+            if (auto* arr = l.getArray())
+                for (auto& e : *arr)
+                    files.add (e.getProperty ("file", var()).toString());
+            return files;
+        };
+        {
+            const auto files = listedFiles();
+            check (files.contains (folderTake.getFullPathName()), "residue lists a take in the song's Recordings folder");
+            check (files.contains (looseTake.getFullPathName()), "residue still lists a loose take next to the song (pre-REC-FOLDER)");
+        }
+
+        // Adopt the folder take: the clip references it IN PLACE (no copy into imports/).
+        auto ad = cmd (ops, "adopt_recording_residue", args1 ("file", folderTake.getFullPathName()));
+        check (ok (ad), "adopt_recording_residue from the song's Recordings folder ok");
+        const auto clipId = ad["data"].getProperty ("clipId", var()).toString();
+        te::WaveAudioClip* wave = nullptr;
+        for (auto* t : te::getAudioTracks (eng.edit()))
+            for (auto* c : t->getClips())
+                if (c->itemID.toString() == clipId) wave = dynamic_cast<te::WaveAudioClip*> (c);
+        check (wave != nullptr && wave->getCurrentSourceFile() == folderTake,
+               "the adopted clip plays the take from the song's folder");
+        check (! listedFiles().contains (folderTake.getFullPathName()), "an adopted take leaves the residue list");
+        if (wave != nullptr)
+        {
+            wave->addTake (folderTake);   // a loop-recorded clip: its lanes are files in the same folder
+            wave->addTake (laneTake);
+        }
+        check (ok (cmd (ops, "save")), "save (REC-FOLDER clip) ok");
+
+        // Save As into a new folder: the song's takes travel into "<new stem> Recordings".
+        auto destDir = selftestTempPath (eng, "recfolder-saveas");
+        destDir.deleteRecursively();
+        const auto destEdit = destDir.getChildFile ("Copy.mosh");
+        check (ok (cmd (ops, "save_as", args1 ("file", destEdit.getFullPathName()))), "save_as (REC-FOLDER) ok");
+        const auto destTakes = destDir.getChildFile ("Copy Recordings");
+        check (destTakes.getChildFile (folderTake.getFileName()).existsAsFile(),
+               "Save As copied the clip's take into the new song's Recordings folder, same name");
+        check (destTakes.getChildFile (laneTake.getFileName()).existsAsFile(),
+               "Save As copied the clip's other take lane too");
+        check (! destDir.getChildFile ("audio").getChildFile (folderTake.getFileName()).exists(),
+               "a take goes to the new song's Recordings folder, not to audio/");
+        check (folderTake.existsAsFile() && laneTake.existsAsFile(),
+               "the old song's takes are copied, never moved (it still references them)");
+        wave = nullptr;
+        for (auto* t : te::getAudioTracks (eng.edit()))
+            for (auto* c : t->getClips())
+                if (c->itemID.toString() == clipId) wave = dynamic_cast<te::WaveAudioClip*> (c);
+        check (wave != nullptr && wave->getCurrentSourceFile() == destTakes.getChildFile (folderTake.getFileName()),
+               "after Save As the clip plays the new song's copy");
+        const auto xml = destEdit.loadFileAsString();
+        // (The track name's middle dot may be written as a character reference, so the check
+        // reads the folder part of the reference only.)
+        check (xml.contains ("\"Copy Recordings/") && ! xml.contains (takesDir.getFullPathName()),
+               "the saved song references its takes relatively, inside its own folder (lanes included)");
+        bool lanesResolve = wave != nullptr;
+        if (wave != nullptr)
+            for (auto take : wave->state.getChildWithName (te::IDs::TAKES))
+                lanesResolve = lanesResolve
+                    && eng.edit().filePathResolver (take[te::IDs::source].toString()).isAChildOf (destTakes);
+        check (lanesResolve, "every take lane resolves into the new song's Recordings folder");
+
+        // Teardown: back to the harness session; the planted files go.
+        check (ok (cmd (ops, "open_project", args1 ("file", sessionEdit.getFullPathName()))), "restored the session edit (REC-FOLDER teardown)");
+        destDir.deleteRecursively();
+        looseTake.deleteFile();
+    }
+
     // ─── TPL-001 — the vocal recording template (new_project template:"vocal") ───
     // Composition only: the recipe is the same commands a producer could issue by hand.
     // What is provable headless is the SHAPE it leaves behind; that the armed track
@@ -13070,7 +14478,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         const auto beatId  = np["data"].getProperty ("beatTrackId", var()).toString();
         const auto adlibId = np["data"].getProperty ("adlibTrackId", var()).toString();
         const auto takesId = np["data"].getProperty ("takesTrackId", var()).toString();
-        const auto takesName = juce::String (juce::CharPointer_UTF8 ("Lead vocal \xc2\xb7 Takes"));
+        const auto takesName = juce::String ("Recording");
         var adlib, takes;
         if (auto* arr = tracks.getArray())
             for (auto& t : *arr)
@@ -13078,8 +14486,16 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 if (t.getProperty ("id", var()).toString() == adlibId) adlib = t;
                 if (t.getProperty ("id", var()).toString() == takesId) takes = t;
             }
-        check (names.size() == 4 && names[0] == "Beat" && names[1] == "Lead vocal" && names[2] == takesName && names[3] == "Ad-libs",
-               "template created exactly Beat, Lead vocal, its Takes lane, Ad-libs, in that order (" + names.joinIntoString (", ") + ")");
+        check (names.size() == 4 && names[0] == takesName && names[1] == "Lead vocal" && names[2] == "Ad-libs" && names[3] == "Beat",
+               "template created exactly Recording, Lead vocal, Ad-libs, Beat, in that order (" + names.joinIntoString (", ") + ")");
+        {
+            juce::String firstId;
+            if (auto* arr = tracks.getArray())
+                if (! arr->isEmpty())
+                    firstId = (*arr)[0].getProperty ("id", var()).toString();
+            check (firstId.isNotEmpty() && firstId == takesId,
+                   "the track at the top is the takes lane the loop is paired with (loop.takesTrackId)");
+        }
         check (takesId.isNotEmpty() && takes.isObject() && takesId != vocalId && takesId != adlibId && takesId != beatId,
                "takesTrackId is reported, distinct, and in the snapshot");
         {
@@ -13151,6 +14567,9 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         check (np["data"].getProperty ("leadPreset", var()).toString() == "mosh.tuned-lead"
                    && np["data"].getProperty ("adlibPreset", var()).toString() == "mosh.clean-lead",
                "the result names the chain on each vocal track");
+        check (np["data"].getProperty ("leadPresetSource", var()).toString() == "bundled"
+                   && np["data"].getProperty ("adlibPresetSource", var()).toString() == "bundled",
+               "...and says both are the bundled chains (no default is set on this session)");
         if (auto* arr = tracks.getArray())
             for (auto& t : *arr)
                 if (t.getProperty ("id", var()).toString() == beatId)
@@ -13180,6 +14599,13 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         // UNDO POSTURE: the template is the project's starting state (new_project is
         // undoable:false), not a run of edits. Nothing to undo, and an Undo changes nothing.
         check (! eng.edit().getUndoManager().canUndo(), "a fresh template project has nothing to undo");
+        // The rename and the move to the top run before the template's clearUndoHistory. A
+        // deferred Tracktion track sort (TrackList's AsyncUpdater, which writes through the
+        // UndoManager on the next message pump) must not land afterwards as a phantom step:
+        // pump the message loop the way the GUI does between commands, then look again.
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
+        check (! eng.edit().getUndoManager().canUndo(),
+               "still nothing to undo after a message pump (no deferred track sort lands as a phantom step)");
         cmd (ops, "undo");
         {
             auto after = ops.snapshot().getProperty ("tracks", var());
@@ -13215,6 +14641,36 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         const double loopEnd = (double) transport.getProperty ("loopEnd", 0.0);
         check (loopEnd > 0.0 && std::abs (loopEnd - (double) np["data"].getProperty ("loopEnd", -1.0)) < 1.0e-6,
                "loop end matches the four bars the recipe set");
+
+        // OLD SONGS KEEP WORKING (friends round 2). A song saved before 2026-12-14 has the
+        // takes lane named "Lead vocal · Takes", under the Lead, below the Beat. Pairing is by
+        // id (loopLeadTrackId / loopTakesTrackId), never by name: rebuild that layout on this
+        // song, save, reopen, and the loop is still engaged on the same two ids.
+        {
+            const auto oldName = juce::String (juce::CharPointer_UTF8 ("Lead vocal \xc2\xb7 Takes"));
+            check (ok (cmd (ops, "rename_track", objN ({{ "trackId", takesId }, { "name", oldName }}))), "old song: takes lane renamed to the old name");
+            check (ok (cmd (ops, "move_track", objN ({{ "trackId", beatId }, { "toIndex", 0 }}))), "old song: Beat back on top");
+            check (ok (cmd (ops, "move_track", objN ({{ "trackId", takesId }, { "toIndex", 2 }}))), "old song: takes lane under the Lead");
+            juce::StringArray oldOrder;
+            {
+                auto tv = ops.snapshot().getProperty ("tracks", var());
+                if (auto* arr = tv.getArray())
+                    for (auto& t : *arr) oldOrder.add (t.getProperty ("name", var()).toString());
+            }
+            check (oldOrder.joinIntoString ("|") == "Beat|Lead vocal|" + oldName + "|Ad-libs",
+                   "old song: the pre-2026-12-14 layout (" + oldOrder.joinIntoString (", ") + ")");
+            check (ok (cmd (ops, "save")), "old song: saved");
+            check (ok (cmd (ops, "reload")), "old song: reopened");
+            auto st = cmd (ops, "loop_state")["data"];
+            check ((bool) st.getProperty ("engaged", false)
+                       && st.getProperty ("leadTrackId", var()).toString() == vocalId
+                       && st.getProperty ("takesTrackId", var()).toString() == takesId,
+                   "old song: the loop is engaged on the same Lead and takes ids after reopening");
+            auto reuse = cmd (ops, "loop_setup", args1 ("trackId", vocalId));
+            check (ok (reuse) && ! (bool) reuse["data"].getProperty ("created", true)
+                       && reuse["data"].getProperty ("takesTrackId", var()).toString() == takesId,
+                   "old song: loop_setup reuses the old-named lane instead of adding one");
+        }
         // An unknown template still yields a usable empty project and says so.
         auto bad = cmd (ops, "new_project", args1 ("template", "nope"));
         check (ok (bad), "new_project with an unknown template still creates a project");
@@ -14759,6 +16215,9 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
             }
             return f;
         };
+        // 4 s: a 2-bar loop with its first hit on sample 0, the shortest a dropped loop gets.
+        // It read 121 while the refine dropped grid phases with fewer than 8 points; held
+        // exact here and in MoshTests "2- and 4-bar loops ..." (tests/test_bpm_estimate.cpp).
         auto clickFile = makeClickWav (120.0, 4.0, "click120.wav");
         check (clickFile.existsAsFile(), "detect: synthesized a 120bpm click WAV");
         auto imp = cmd (ops, "import_clip", objN ({{ "trackId", st }, { "file", clickFile.getFullPathName() }}));
@@ -14767,7 +16226,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
         auto det = cmd (ops, "detect_clip_bpm", args1 ("clipId", clickId));
         check (ok (det), "detect: 120bpm click detected ok");
         const double dbpm = (double) det["data"].getProperty ("bpm", 0.0);
-        check (std::abs (dbpm - 120.0) < 3.0, "detect: reported BPM ~120");
+        check (dbpm == 120.0, "detect: reported BPM exactly 120 (" + juce::String (dbpm, 2) + ")");
         check ((double) det["data"].getProperty ("confidence", 0.0) > 0.2, "detect: strong pulse -> good confidence");
 
         // Enabling warp with detect:true on the click locks sourceBpm to the detected
@@ -14782,7 +16241,7 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                 for (auto& c : *arr)
                     if (c.getProperty ("id", var()).toString() == clickId)
                         srcBpm = (double) c.getProperty ("sourceBpm", 0.0);
-            check (std::abs (srcBpm - 120.0) < 3.0, "detect: warp detect locked sourceBpm to ~120");
+            check (srcBpm == 120.0, "detect: warp detect locked sourceBpm to exactly 120 (" + juce::String (srcBpm, 2) + ")");
         }
         check (! ok (cmd (ops, "detect_clip_bpm", args1 ("clipId", "no-such"))), "detect: bad clipId rejected");
 
@@ -19344,10 +20803,67 @@ int runSelfTest (MoshEngine& eng, MoshOps& ops)
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
 
+    // The audio-stall notice: session.lastAudioStall from the logs dir, dismiss_audio_stall
+    // (no undo step, undoable:false), and a missing or corrupt file publishing nothing.
+    runAudioStallSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // The user's preset library: where a harness engine keeps it, what list_presets says
+    // about it, save_track_preset / delete_track_preset, apply_track_preset's replace and
+    // adopt rules, and set_default_track_preset with the template that reads it. Its files
+    // stay inside the session dir, and it leaves the library empty again before the
+    // template sections below read it. It adds tracks to the project the preset sections
+    // left open and then opens template projects of its own; every section after it opens
+    // its own project.
+    runUserPresetSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Plugin editors close before their plugin's place goes: remove_track and every Edit
+    // swap (new_project, open_project, reload). Opens its own projects.
+    runEditorLifetimeSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Mosh Gate: catalog, insert/undo, the snapshot's five parameters, zero latency,
+    // save/reload, the live meter, and an offline render (closed, open, floor). Opens its
+    // own project, so it sits here with the other project-opening sections.
+    runMoshGateSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Mosh OTT: thirteen parameters, the new-insert Depth, old projects' state, zero
+    // latency, save/reload, the level rise at the old defaults, and an offline render
+    // against the reference's static curves. Opens its own project.
+    runMoshOttSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
     // The V3 Start page's recipe (StartPage.tsx / vocalSetup.ts) and a cold relaunch of its
     // Tuned Lead project. Opens its own vocal-template project, so it runs here, after the
     // preset sections, equally unable to shift ids earlier sections assert on.
     runStartFlowSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Out-of-process hosting, S1: the fixture in a real helper process; null against
+    // in-process, crash, hang, reopen, restart budget. Opens its own project.
+    runPluginSandboxSelfTest (
+        eng, ops, { [] (const String& name) { section (name); },
+                    [] (bool condition, const String& message) { check (condition, message); },
+                    [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
+
+    // Where a take is recorded: the owner's Keep/Again sequence (the Lead armed by hand).
+    // Opens its own vocal-template project, so it runs here with the other project-opening
+    // sections, equally unable to shift ids earlier sections assert on.
+    runRecordingTargetSelfTest (
         eng, ops, { [] (const String& name) { section (name); },
                     [] (bool condition, const String& message) { check (condition, message); },
                     [&eng] (const String& leaf) { return selftestTempPath (eng, leaf); } });
@@ -20522,9 +22038,12 @@ int runLatencyCalibrationSmoke (MoshEngine& eng, MoshOps& ops)
     check (ok (cmd (ops, "move_clip", objN ({{ "clipId", clickId }, { "start", 1.0 }}))), "click moved to 1.0 s");
 
     // Where the click landed on `trackId`: the first clip's WAV, first sample over the floor,
-    // as an error against 1.0 s. Returns the landed clip's id.
+    // as an error against 1.0 s. Returns the landed clip's id; the error is left in
+    // lastLandingErrorMs (NaN when nothing landed).
+    double lastLandingErrorMs = std::numeric_limits<double>::quiet_NaN();
     auto checkLanding = [&] (const String& trackId, const String& suffix) -> String
     {
+        lastLandingErrorMs = std::numeric_limits<double>::quiet_NaN();
         var landed;
         {
             auto snap = ops.snapshot();
@@ -20563,6 +22082,7 @@ int runLatencyCalibrationSmoke (MoshEngine& eng, MoshOps& ops)
             {
                 const double onsetEditSeconds = clipStart + ((double) onset / reader->sampleRate - clipOffset);
                 const double errorMs = (onsetEditSeconds - 1.0) * 1000.0;
+                lastLandingErrorMs = errorMs;
                 std::cerr << "  ..   landed: clipStart=" << clipStart << " offset=" << clipOffset
                           << " onsetSample=" << onset << " onset=" << onsetEditSeconds
                           << " s error=" << errorMs << " ms\n";
@@ -20609,6 +22129,131 @@ int runLatencyCalibrationSmoke (MoshEngine& eng, MoshOps& ops)
     // ── 4. the calibrated take: record, then where did it land? ──
     const auto firstTakeClipId = recordTakeAndCheckLanding (0, {});
 
+    // ── 4b. (MOSH_LAT_MOSH_OTT=1) a take through Mosh OTT lands where a plain one does ──
+    // Friends round 2: Mosh OTT reports a real 2-sample lookahead. Tracktion must delay
+    // everything else by those 2 samples and land the take where the sound is heard. The
+    // 1 ms budget above cannot see 2 samples (0.04 ms), so two takes of a noise burst (one
+    // plain, one through Mosh OTT at Depth 0) are compared by cross-correlation (noise: one
+    // peak, where a tone's would repeat every cycle). Even at Depth 0 the crossover moves the
+    // burst a little; that is measured offline by running the burst's own WAV through
+    // moshfx::OTTCore (less its 2 samples), and the takes must differ by exactly it.
+    // Opt-in: it adds two takes and changes nothing in the default run.
+    bool firstTakeGone = false;
+    if (SystemStats::getEnvironmentVariable ("MOSH_LAT_MOSH_OTT", {}) == "1" && firstTakeClipId.isNotEmpty())
+    {
+        const String suffix (" (Mosh OTT)");
+        auto firstClipFile = [&] (const String& trackId)
+        {
+            auto tracksVar = ops.snapshot().getProperty ("tracks", var());
+            if (auto* tracks = tracksVar.getArray())
+                for (auto& t : *tracks)
+                    if (t.getProperty ("id", var()).toString() == trackId)
+                        if (auto* clips = t.getProperty ("clips", var()).getArray())
+                            if (! clips->isEmpty())
+                                return File (clips->getFirst().getProperty ("sourceFile", var()).toString());
+            return File();
+        };
+        auto readMono = [] (const File& f)
+        {
+            std::vector<float> out;
+            AudioFormatManager fm; fm.registerBasicFormats();
+            std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (f));
+            if (reader == nullptr || reader->lengthInSamples <= 0) return out;
+            AudioBuffer<float> buf ((int) reader->numChannels, (int) reader->lengthInSamples);
+            reader->read (&buf, 0, buf.getNumSamples(), 0, true, true);
+            out.assign (buf.getReadPointer (0), buf.getReadPointer (0) + buf.getNumSamples());
+            return out;
+        };
+        // Lag of b behind a in samples, to a fraction (parabola through the correlation peak).
+        auto lagOf = [] (const std::vector<float>& a, const std::vector<float>& b)
+        {
+            const int maxLag = 48, n = (int) jmin (a.size(), b.size());
+            std::vector<double> r;
+            for (int lag = -maxLag; lag <= maxLag; ++lag)
+            {
+                double sum = 0.0;
+                for (int i = maxLag; i + maxLag < n; ++i)
+                    sum += (double) b[(size_t) i] * (double) a[(size_t) (i - lag)];
+                r.push_back (sum);
+            }
+            int best = 1;
+            for (int k = 1; k + 1 < (int) r.size(); ++k)
+                if (r[(size_t) k] > r[(size_t) best]) best = k;
+            const double y0 = r[(size_t) best - 1], y1 = r[(size_t) best], y2 = r[(size_t) best + 1];
+            const double den = y0 - 2.0 * y1 + y2;
+            return (double) (best - maxLag) + (std::abs (den) > 1.0e-30 ? 0.5 * (y0 - y2) / den : 0.0);
+        };
+
+        // The burst: 2 ms of seeded noise at 1.0 s in a 2.5 s file, on its own track; the
+        // click track is muted, and the first take is removed (it would play into the next).
+        const File noiseFile = eng.sessionDir().getChildFile ("lat-ott-noise.wav");
+        {
+            AudioBuffer<float> noise (1, (int) (2.5 * rate));
+            noise.clear();
+            Random random (0x5eed);
+            const int at = (int) rate, length = (int) (0.002 * rate);
+            for (int i = 0; i < length; ++i)
+                noise.setSample (0, at + i, (float) (0.25 * (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / (length - 1)))
+                                                     * (2.0 * random.nextDouble() - 1.0)));
+            noiseFile.deleteFile();
+            WavAudioFormat wav;
+            if (auto os = std::unique_ptr<FileOutputStream> (noiseFile.createOutputStream()))
+                if (std::unique_ptr<AudioFormatWriter> writer (wav.createWriterFor (os.get(), rate, 1u, 24, {}, 0)); writer != nullptr)
+                {
+                    os.release();
+                    writer->writeFromAudioSampleBuffer (noise, 0, noise.getNumSamples());
+                }
+        }
+        check (ok (cmd (ops, "remove_clip", args1 ("clipId", firstTakeClipId))), "first take removed" + suffix);
+        check (ok (cmd (ops, "set_track_mute", objN ({{ "trackId", clickTrackId }, { "mute", true }}))), "click track muted" + suffix);
+        const auto noiseTrackId = cmd (ops, "create_track", args1 ("name", "Noise"))["data"].getProperty ("trackId", var()).toString();
+        check (ok (cmd (ops, "import_clip", objN ({{ "trackId", noiseTrackId }, { "file", noiseFile.getFullPathName() }, { "startSeconds", 0.0 }}))),
+               "the noise burst on its own track" + suffix);
+        double crossoverLag = std::nan ("");
+        if (const auto burst = readMono (noiseFile); ! burst.empty())
+        {
+            moshfx::OTTCore core;
+            core.prepare (rate);
+            moshfx::OTTSettings settings;
+            settings.amount = 0.0f;
+            std::vector<float> l (burst), r (burst);
+            float* channels[2] = { l.data(), r.data() };
+            core.processBlock (channels, 2, (int) l.size(), settings);
+            crossoverLag = lagOf (burst, l) - (double) moshfx::OTTCore::latencySamples();
+        }
+        pump (500);
+
+        const auto plainClipId = recordTakeAndCheckLanding (0, " (noise burst, plain)");
+        const auto plainTake = readMono (firstClipFile (takeTrackId));
+        if (plainClipId.isNotEmpty())
+            check (ok (cmd (ops, "remove_clip", args1 ("clipId", plainClipId))), "plain noise take removed" + suffix);
+        check (ok (cmd (ops, "load_builtin", objN ({{ "trackId", noiseTrackId }, { "type", "moshOTT" }}))), "Mosh OTT on the noise track" + suffix);
+        check (ok (cmd (ops, "set_plugin_param", objN ({{ "trackId", noiseTrackId }, { "index", 0 }, { "paramIndex", 0 }, { "value", 0.0 }}))),
+               "Depth 0: the crossover and the lookahead, no dynamics" + suffix);
+        pump (800);   // the graph rebuild with the new latency
+        const auto ottClipId = recordTakeAndCheckLanding (0, " (noise burst through Mosh OTT)");
+        const auto ottTake = readMono (firstClipFile (takeTrackId));
+        if (! plainTake.empty() && ! ottTake.empty() && std::isfinite (crossoverLag))
+        {
+            const double lag = lagOf (plainTake, ottTake);
+            std::cerr << "  ..   take through Mosh OTT behind the plain take: " << lag << " samples (the crossover alone: "
+                      << crossoverLag << ")\n";
+            check (std::abs (lag - crossoverLag) < 0.5,
+                   "the take through Mosh OTT lands where the plain one did, give or take the crossover's own phase ("
+                       + String (lag, 2) + " samples behind; the crossover alone " + String (crossoverLag, 2)
+                       + "; uncompensated it would be " + String (crossoverLag + 2.0, 2) + ")");
+        }
+        else
+            check (false, "both noise takes and the offline reference read back" + suffix);
+        if (ottClipId.isNotEmpty())
+            check (ok (cmd (ops, "remove_clip", args1 ("clipId", ottClipId))), "OTT noise take removed" + suffix);
+        check (ok (cmd (ops, "set_track_mute", objN ({{ "trackId", noiseTrackId }, { "mute", true }})))
+                   && ok (cmd (ops, "set_track_mute", objN ({{ "trackId", clickTrackId }, { "mute", false }}))),
+               "noise track muted, click track back" + suffix);
+        firstTakeGone = true;
+        pump (500);
+    }
+
     // ── 5. arm, then record, with no message-loop turn in between ──
     // Any caller that arms and records back to back does this. Tracktion applies an arm on
     // the NEXT message-loop turn (te::InputDeviceInstance's deferred record-status update).
@@ -20619,7 +22264,8 @@ int runLatencyCalibrationSmoke (MoshEngine& eng, MoshOps& ops)
     // the audio callback that only goes wrong some of the time.
     const int busyMs = 150;
     check (ok (cmd (ops, "arm_track", objN ({{ "trackId", takeTrackId }, { "armed", false }}))), "take track disarmed");
-    check (ok (cmd (ops, "remove_clip", args1 ("clipId", firstTakeClipId))), "first take removed (it must not play into the second)");
+    if (! firstTakeGone)
+        check (ok (cmd (ops, "remove_clip", args1 ("clipId", firstTakeClipId))), "first take removed (it must not play into the second)");
     pump (500);   // everything above settles: only the arm below is still pending at Record
     auto rearm = cmd (ops, "arm_track", objN ({{ "trackId", takeTrackId }, { "armed", true }}));
     check (ok (rearm) && (bool) rearm["data"].getProperty ("applied", false), "take track re-armed");
@@ -20803,6 +22449,9 @@ static void checkTakesLandAsRecorded (MoshEngine& eng, MoshOps& ops)
     recordAndCheck ({ "Plain", "Plain_Take_1", 0.0, 4.0, 0, false });
     check (ordinaryTakeProperties.isNotEmpty(), "an ordinary take landed, to compare the others against ("
                                                     + ordinaryTakeProperties + ")");
+    // REC-FOLDER — the engine wrote the take into the song's own folder, not beside the song.
+    check (takeDir == mosh::recordings::folderFor (eng.editFile()),
+           "the take landed in the song's \"<stem> Recordings\" folder (" + takeDir.getFullPathName() + ")");
 
     // One bar at 60 is 4 s.
     recordAndCheck ({ "Vox 60", "Vox 60_Take_1", 0.0, 4.0 * sessionBpm / 60.0, 0, true });
@@ -21027,11 +22676,12 @@ int runV3VocalSmoke (MoshEngine& eng, MoshOps& ops)
         }
     }
 
-    // ── 3. pass 2: Again. Rejects pass 1 (muted, on Takes), rewinds to its entry, and
-    //       RESTARTS capture live with no count-in. ──
+    // ── 3. pass 2: Again. DELETES pass 1 (friends round 2; its WAV stays on disk for
+    //       Undo), rewinds to its entry, and RESTARTS capture live with no count-in. ──
     {
         auto again = cmd (ops, "loop_again", args1 ("targetId", pass1));
         check (ok (again) && (bool) again["data"].getProperty ("applied", false), "loop_again applied");
+        check (again["data"].getProperty ("deletedId", var()).toString() == pass1, "loop_again deleted pass 1");
         check ((bool) again["data"].getProperty ("restarted", false), "loop_again restarted capture with a live device");
         check ((double) again["data"].getProperty ("listeningQn", -1.0) == 8.0, "loop_again rewound to pass 1's entry (qn 8)");
         pump (300);
@@ -21042,12 +22692,12 @@ int runV3VocalSmoke (MoshEngine& eng, MoshOps& ops)
         check (ok (cmd (ops, "loop_stop")), "loop_stop (pass 2) ok");
         pump (300);
         const auto parts = contributions (loopState());
-        check (parts.size() == 2, "two contributions after pass 2 (got " + String (parts.size()) + ")");
-        if (parts.size() >= 2)
+        check (parts.size() == 1, "one contribution after pass 2: Again deleted pass 1 (got " + String (parts.size()) + ")");
+        check (take1.file.isNotEmpty() && File (take1.file).existsAsFile(), "pass 1's WAV is still on disk (Undo needs it)");
+        if (parts.size() >= 1)
         {
-            const auto p1 = parts[0], p2 = parts[1];
-            check ((bool) p1.getProperty ("rejected", false), "pass 1 is rejected");
-            check ((bool) clipById (p1.getProperty ("clipId", var()).toString()).getProperty ("mute", false), "pass 1's clip is muted");
+            const auto p2 = parts[0];
+            check (p2.getProperty ("id", var()).toString() != pass1, "the surviving contribution is not pass 1");
             pass2 = p2.getProperty ("id", var()).toString();
             check (p2.getProperty ("trackId", var()).toString() == takesId && ! (bool) p2.getProperty ("keeper", false), "pass 2 (unkept) lives on Takes");
             check (! (bool) clipById (p2.getProperty ("clipId", var()).toString()).getProperty ("mute", false), "pass 2 (the newest unkept pass) is audible");
@@ -21097,6 +22747,20 @@ int runV3VocalSmoke (MoshEngine& eng, MoshOps& ops)
         check (reverted, "undo reversed the keep: pass 2 is unkept and back on Takes (steps=" + String (steps) + ")");
         check (steps <= 2, "the keep reversed within two undo steps (a landed post-Keep pass costs one)");
         std::cerr << "  ..   undo steps to reverse the keep: " << steps << " (passes before undo: " << partsBeforeUndo << ")\n";
+
+        // Further back: pass 2's landing, then Again's delete -- pass 1 comes back, same id.
+        int moreSteps = 0;
+        bool pass1Back = false;
+        while (moreSteps < 3 && ! pass1Back)
+        {
+            check (ok (cmd (ops, "undo")), "undo ok (toward pass 1, step " + String (moreSteps + 1) + ")");
+            ++moreSteps;
+            for (auto& p : contributions (loopState()))
+                if (p.getProperty ("id", var()).toString() == pass1)
+                    pass1Back = true;
+        }
+        check (pass1Back, "undo brought pass 1 back with its own id (steps=" + String (moreSteps) + ")");
+        check (moreSteps == 2, "pass 1 came back after exactly two more steps: pass 2's landing, then the delete");
     }
 
     // ── 6. and however its file is named, a take lands as it was recorded ──
@@ -21163,6 +22827,42 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
             else Thread::sleep (20);
         }
     };
+    // Every "rec_wave" frame the 30 Hz timer emits during this smoke (REC-WAVE live below).
+    // The sink is detached on every way out: it captures these locals.
+    struct WaveFrame { String trackId, key, file; int from = 0, bins = 0; double peak = 0.0, startSec = 0.0, punchInSec = 0.0; };
+    std::vector<WaveFrame> waveFrames;
+    int waveEvents = 0, waveEnded = 0;
+    // Every "audio_route" event too (AUD-ROUTE live, at the end).
+    int routeEvents = 0;
+    ops.setEventSink ([&] (const var& e)
+    {
+        if (e.getProperty ("type", var()).toString() == "audio_route") ++routeEvents;
+        if (e.getProperty ("type", var()).toString() != "rec_wave") return;
+        ++waveEvents;
+        const auto payload = e.getProperty ("payload", var());
+        if ((bool) payload.getProperty ("ended", false)) ++waveEnded;
+        const auto takesVar = payload.getProperty ("takes", var());   // bound, never a temporary
+        if (auto* takes = takesVar.getArray())
+            for (auto& t : *takes)
+            {
+                WaveFrame f;
+                f.trackId = t.getProperty ("trackId", var()).toString();
+                f.key = t.getProperty ("key", var()).toString();
+                f.file = t.getProperty ("file", var()).toString();
+                f.from = (int) t.getProperty ("from", -1);
+                f.startSec = (double) t.getProperty ("startSec", -1.0);
+                f.punchInSec = (double) t.getProperty ("punchInSec", -1.0);
+                const auto binsVar = t.getProperty ("bins", var());
+                if (auto* bins = binsVar.getArray())
+                {
+                    f.bins = bins->size();
+                    for (auto& b : *bins)
+                        f.peak = jmax (f.peak, std::abs ((double) b[0]), std::abs ((double) b[1]));
+                }
+                waveFrames.push_back (f);
+            }
+    });
+    struct SinkGuard { MoshOps& o; ~SinkGuard() { o.setEventSink ({}); } } sinkGuard { ops };
     // What the Booth renders: snapshot.loop. NEVER loop_state in this smoke (see above).
     auto boothLoop = [&] { return ops.snapshot().getProperty ("loop", var()); };
     auto partsOf = [] (const var& loop) -> Array<var>
@@ -21199,6 +22899,29 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         reader->read (&buf, 0, (int) reader->lengthInSamples, 0, true, true);
         return buf.getMagnitude (0, buf.getNumSamples());
     };
+    // The ENGINE's answer, not the snapshot's: is a wave input recording onto this track now?
+    auto waveRecordingOn = [&] (const String& trackId) -> bool
+    {
+        const auto itemId = te::EditItemID::fromString (trackId);
+        for (auto* instance : eng.edit().getAllInputDevices())
+            if (instance != nullptr
+                && instance->getInputDevice().getDeviceType() == te::InputDevice::waveDevice
+                && instance->isRecording (itemId))
+                return true;
+        return false;
+    };
+    auto armedAudioTracks = [&] () -> StringArray
+    {
+        StringArray out;
+        auto snap = ops.snapshot();
+        auto tv = snap.getProperty ("tracks", var());
+        if (auto* tracks = tv.getArray())
+            for (auto& t : *tracks)
+                if ((bool) t.getProperty ("armed", false))
+                    out.add (t.getProperty ("id", var()).toString());
+        return out;
+    };
+    String loopbackDeviceId;   // the wave input the loop records from (a result's recordTarget.deviceID)
 
     // -- the song under the take: a guide the engine plays, looped back as the "voice". Both
     //    tones sit inside a two-bar take from bar 1 (120 BPM: a bar is 2 s). --
@@ -21349,8 +23072,8 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         check (boothLoop().getProperty ("currentId", var()).toString().isEmpty(),
                "bypassed stop: the Booth does not name a pass in flight once nothing is recording");
         const auto mid = boothLoop();
-        const int partsMid = partsOf (mid).size();
-        const auto lastMid = mid.getProperty ("lastId", var()).toString();
+        int partsMid = partsOf (mid).size();
+        auto lastMid = mid.getProperty ("lastId", var()).toString();
 
         // The fix, not just the guard: the export's own in-flight pass landed as a real,
         // stamped Part before the render detached the Edit from the device.
@@ -21371,14 +23094,11 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
             check (peakOf (clip) > 0.05, "bypassed stop: the export-ended Part is a non-silent WAV on disk");
         }
 
-        // A Booth start that could NOT roll must not name the pass the export ended as the
-        // capture in flight. loop_record / loop_keep / loop_again reported currentId from
-        // loopCurrent_ alone, while snapshot.loop gates it on the transport recording, so the
-        // result and the snapshot disagreed and the Booth marked "Not recording: ..." as rolling
-        // (review of PR #730, round 3). Disarming Takes makes loopStartCapture refuse
-        // (REC-NO-INPUT) with the stale pass still in loopCurrent_ -- now the ALREADY-
-        // finalized export pass above, not a stale unstamped one, but the refusal path below
-        // is unaffected either way: it never has a pass to roll into.
+        // NOTHING ARMED (a reopened project, an input device switched under the session).
+        // Before the claim (MoshOps::loopClaimRecordTarget) this start was refused with "no
+        // armed track with a usable input": the producer had to find the Takes lane's R
+        // button before the phone's Record would do anything. A loop start now arms Takes
+        // itself -- and still names no stale pass, because the export above finalized it.
         {
             // The export freed the playback context, and with no input instances arm_track
             // has nothing to disarm (ok, applied:false); the next start would rebuild the
@@ -21386,29 +23106,74 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
             eng.ensurePlaybackContext();
             auto disarm = cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", false }}));
             check (ok (disarm) && (bool) disarm["data"].getProperty ("applied", false),
-                   "bypassed stop: Takes disarmed, so the next Booth start cannot capture");
+                   "nothing armed: Takes disarmed by hand");
+            check (armedAudioTracks().isEmpty(), "nothing armed: no track is armed before the start");
+
             auto rec2 = cmd (ops, "loop_record");
-            check (ok (rec2) && ! (bool) rec2["data"].getProperty ("applied", true),
-                   "bypassed stop: Put Me In with nothing armed does not roll");
-            check (rec2["data"].getProperty ("currentId", var()).toString().isEmpty(),
-                   "bypassed stop: loop_record that did not roll names no pass in flight (got '"
-                       + rec2["data"].getProperty ("currentId", var()).toString() + "')");
-            const auto keeperId = passIds[passIds.size() - 1];   // kept above: Keep on it resumes
-            auto keep2 = cmd (ops, "loop_keep", args1 ("targetId", keeperId));
-            check (ok (keep2) && ! (bool) keep2["data"].getProperty ("applied", true),
-                   "bypassed stop: Keep (resume) with nothing armed does not roll");
-            check (keep2["data"].getProperty ("currentId", var()).toString().isEmpty(),
-                   "bypassed stop: loop_keep that did not roll names no pass in flight (got '"
-                       + keep2["data"].getProperty ("currentId", var()).toString() + "')");
-            auto again2 = cmd (ops, "loop_again", args1 ("targetId", passIds[0]));
-            check (ok (again2) && ! (bool) again2["data"].getProperty ("restarted", true),
-                   "bypassed stop: Again with nothing armed rejects the take but does not roll");
-            check (again2["data"].getProperty ("currentId", var()).toString().isEmpty(),
-                   "bypassed stop: loop_again that did not roll names no pass in flight (got '"
-                       + again2["data"].getProperty ("currentId", var()).toString() + "')");
-            check (! eng.edit().getTransport().isRecording(), "bypassed stop: nothing is recording after the refused starts");
+            check (ok (rec2) && (bool) rec2["data"].getProperty ("applied", false),
+                   "nothing armed: Put Me In arms the Takes lane and rolls (reason: '"
+                       + rec2["data"].getProperty ("reason", var()).toString() + "')");
+            const auto target = rec2["data"].getProperty ("recordTarget", var());
+            check (target.getProperty ("trackId", var()).toString() == takesId,
+                   "nothing armed: the result names the Takes lane as the record target");
+            loopbackDeviceId = target.getProperty ("deviceID", var()).toString();
+            check (loopbackDeviceId.isNotEmpty(), "nothing armed: the result names the input it records from");
+            check (! rec2["data"].hasProperty ("disarmed"), "nothing armed: nothing was disarmed, so the result lists nothing");
+            const auto nothingArmedPass = rec2["data"].getProperty ("currentId", var()).toString();
+            check (nothingArmedPass.isNotEmpty() && nothingArmedPass != exportPassId,
+                   "nothing armed: a NEW pass is in flight, not the one the export ended");
+            check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId),
+                   "nothing armed: the transport and the Takes input are recording");
+            check (armedAudioTracks() == StringArray (takesId), "nothing armed: Takes is the only armed track");
+            pump (1500);
+            check (ok (cmd (ops, "loop_stop")), "nothing armed: Stop pad ok");
+            pump (300);
+            const auto landed = boothLoop();
+            check (partsOf (landed).size() == partsMid + 1 && landed.getProperty ("lastId", var()).toString() == nothingArmedPass,
+                   "nothing armed: the take registered as a Part on the Takes lane");
+            partsMid = partsOf (landed).size();
+            lastMid = landed.getProperty ("lastId", var()).toString();
+        }
+
+        // A START THAT CANNOT ROLL, WITH AN EARLIER PASS PRESENT (added 2026-12-02; not yet
+        // run on hardware when written). loop_record is Unguarded for multiplayer, but the
+        // claim asks about the tracks it writes to: a peer's lock on the Takes lane refuses
+        // it before anything is written. This is also the one live way to make a start fail
+        // with an input present, so it carries PR #730 round 3's guarantee: such a start
+        // names no stale pass even though `lastId` is set.
+        {
+            eng.ensurePlaybackContext();
+            auto disarm = cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", false }}));
+            check (ok (disarm) && armedAudioTracks().isEmpty(), "locked claim: Takes disarmed, nothing armed");
+            String takesKey;
+            {
+                const auto snap = ops.snapshot();
+                if (auto* arr = snap["tracks"].getArray())
+                    for (auto& tr : *arr)
+                        if (tr.getProperty ("id", var()).toString() == takesId)
+                            takesKey = tr.getProperty ("logicalId", var()).toString();
+            }
+            check (takesKey.isNotEmpty(), "locked claim: the Takes lane has a logicalId");
+            auto* locks = new DynamicObject();
+            locks->setProperty (juce::Identifier (takesKey), "peer-b");
+            check (ok (cmd (ops, "mp_sync_locks", objN ({ { "active", true }, { "selfPeer", "peer-a" }, { "locks", var (locks) } }))),
+                   "locked claim: a peer locks the Takes lane");
+
+            auto refused = cmd (ops, "loop_record");
+            const auto reason = refused["data"].getProperty ("reason", var()).toString();
+            check (ok (refused) && ! (bool) refused["data"].getProperty ("applied", true),
+                   "locked claim: the start is answered, not rolled (ok, applied:false)");
+            check (reason.startsWith ("blocked: locked by"), "locked claim: the reason names the lock ('" + reason + "')");
+            check (refused["data"].getProperty ("currentId", var()).toString().isEmpty()
+                       && boothLoop().getProperty ("currentId", var()).toString().isEmpty(),
+                   "locked claim: no pass is named, though an earlier one exists (lastId '" + lastMid + "')");
+            check (boothLoop().getProperty ("lastId", var()).toString() == lastMid, "locked claim: lastId did not move");
+            check (! eng.edit().getTransport().isRecording() && armedAudioTracks().isEmpty(),
+                   "locked claim: nothing rolls and the claim armed nothing");
+
+            check (ok (cmd (ops, "mp_sync_locks", objN ({ { "active", false } }))), "locked claim: the multiplayer session ends");
             auto rearm = cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}));
-            check (ok (rearm) && (bool) rearm["data"].getProperty ("applied", false), "bypassed stop: Takes re-armed on the live input");
+            check (ok (rearm) && armedAudioTracks() == StringArray (takesId), "locked claim: Takes armed again, as the last start left it");
         }
 
         check (ok (cmd (ops, "set_transport", args1 ("action", "record"))), "bypassed stop: TopBar Record starts an ordinary take");
@@ -21657,6 +23422,393 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
                    + monitorModeOf (takesId) + "')");
     }
 
+    // -- REC-KEEP-OWNER, live. The owner's session, 2026-11: "hitting keep just stops the
+    //    recording, it doesn't move the vocal and keep recording, same with again". The Lead
+    //    had been armed by hand. Mosh arms with setTarget (move = true), so with one input
+    //    that took the microphone -- and the arm -- off the Takes lane; loop_record rolled on
+    //    the Lead, the take landed on the Lead, and Keep / Again found nothing on Takes.
+    //    Every loop start now claims Takes as the sole wave record target and verifies the
+    //    start (MoshOps::loopClaimRecordTarget / loopStartCapture). --
+    section ("REC-KEEP-OWNER live: lead armed by hand, then loop_record / loop_keep / loop_again");
+    {
+        auto partOf = [&] (const String& passId) -> var
+        {
+            for (auto& p : partsOf (boothLoop()))
+                if (p.getProperty ("id", var()).toString() == passId)
+                    return p;
+            return {};
+        };
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 0))), "owner: count-in off");
+        check (ok (cmd (ops, "set_input_monitor", objN ({{ "trackId", takesId }, { "mode", "off" }}))), "owner: Hear myself Off");
+        check (ok (cmd (ops, "loop_home")), "owner: the listening start is back at bar 1 (the guide is under the take)");
+        pump (200);
+        check (armedAudioTracks() == StringArray (takesId), "owner: Takes is the armed track to begin with");
+
+        // What arming the Lead does to Takes -- the mechanism, written down as a check so a
+        // change in Tracktion's move semantics is noticed here and not by the owner.
+        auto armLead = cmd (ops, "arm_track", objN ({{ "trackId", vocalId }, { "armed", true }}));
+        check (ok (armLead) && (bool) armLead["data"].getProperty ("applied", false), "owner: the Lead arms by hand");
+        check (armedAudioTracks() == StringArray (vocalId),
+               "owner: arming the Lead took the input, and the arm, off the Takes lane (armed: "
+                   + armedAudioTracks().joinIntoString (",") + ")");
+        check (ok (cmd (ops, "arm_track", objN ({{ "trackId", vocalId }, { "armed", false }}))), "owner: the Lead disarmed again");
+
+        // REC-IN-PAIR live -- the owner's "the In setting on the vocal track doesn't actually
+        // change anything". Nothing is armed and the microphone sits on the Lead (the arm
+        // above moved it there). An input picked on the LEAD has to go live on TAKES, the
+        // lane that records, and an armed Takes has to keep its arm across a second pick.
+        {
+            auto waveTargets = [&] (const String& trackId) -> bool
+            {
+                const auto itemId = te::EditItemID::fromString (trackId);
+                for (auto* instance : eng.edit().getAllInputDevices())
+                    if (instance != nullptr
+                        && instance->getInputDevice().getDeviceType() == te::InputDevice::waveDevice
+                        && instance->getTargets().contains (itemId))
+                        return true;
+                return false;
+            };
+            auto inputApplied = [&] (const String& trackId) -> bool
+            {
+                const auto tracks = ops.snapshot().getProperty ("tracks", var());   // bound, never a temporary
+                if (auto* arr = tracks.getArray())
+                    for (auto& t : *arr)
+                        if (t.getProperty ("id", var()).toString() == trackId)
+                            return (bool) t.getProperty ("input", var()).getProperty ("applied", false);
+                return false;
+            };
+            String pairDevice = loopbackDeviceId;
+            if (pairDevice.isEmpty())
+            {
+                auto inputs = cmd (ops, "list_wave_inputs");
+                auto list = inputs["data"].getProperty ("inputs", var());   // bound, never a temporary
+                if (auto* arr = list.getArray())
+                    if (! arr->isEmpty())
+                        pairDevice = arr->getReference (0).getProperty ("deviceID", var()).toString();
+            }
+            check (armedAudioTracks().isEmpty() && waveTargets (vocalId) && ! waveTargets (takesId),
+                   "in-pair: nothing is armed and the input sits on the Lead before the pick");
+
+            auto pick = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", pairDevice }}));
+            check (ok (pick) && (bool) pick["data"].getProperty ("applied", false),
+                   "in-pair: an input picked on the Lead is applied (reason: '"
+                       + pick["data"].getProperty ("reason", var()).toString() + "')");
+            check (pick["data"].getProperty ("appliedTo", var()).toString() == takesId
+                       && pick["data"].getProperty ("mirroredTo", var()).toString() == takesId,
+                   "in-pair: with the Lead not armed it is applied to Takes (appliedTo "
+                       + pick["data"].getProperty ("appliedTo", var()).toString() + ")");
+            check (waveTargets (takesId) && ! waveTargets (vocalId),
+                   "in-pair: the input really moved from the Lead to the Takes lane");
+            check (pick["data"].getProperty ("monitor", var()).toString() == "off",
+                   "in-pair: the result reports the monitor mode the input carries (Hear myself is Off: '"
+                       + pick["data"].getProperty ("monitor", var()).toString() + "')");
+            check (inputApplied (vocalId) && inputApplied (takesId),
+                   "in-pair: the snapshot shows the choice live on both lanes (input.applied)");
+            check (armedAudioTracks().isEmpty(), "in-pair: picking an input armed nothing");
+
+            check (ok (cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}))), "in-pair: Takes armed");
+            auto again = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", pairDevice }}));
+            check (ok (again) && again["data"].getProperty ("appliedTo", var()).toString() == takesId
+                       && armedAudioTracks() == StringArray (takesId) && waveTargets (takesId) && ! waveTargets (vocalId),
+                   "in-pair: a second pick from the Lead leaves Takes armed on that input (armed: "
+                       + armedAudioTracks().joinIntoString (",") + ")");
+
+            auto cleared = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", "" }}));
+            check (ok (cleared) && ! waveTargets (takesId) && ! waveTargets (vocalId) && armedAudioTracks().isEmpty(),
+                   "in-pair: No Input on the Lead takes the input off both lanes");
+        }
+        check (ok (cmd (ops, "arm_track", objN ({{ "trackId", takesId }, { "armed", true }}))), "owner: Takes re-armed");
+        pump (300);
+        const int partsBefore = partsOf (boothLoop()).size();
+
+        // THE SEQUENCE, with NO message pump and no snapshot read between the Lead's arm,
+        // its In choice and loop_record: Tracktion applies an arm on the next message-loop
+        // turn, so a claim that only works after a pump would pass a slower test and fail
+        // the owner, who pressed Record straight after.
+        if (loopbackDeviceId.isEmpty())
+        {
+            auto inputs = cmd (ops, "list_wave_inputs");
+            auto list = inputs["data"].getProperty ("inputs", var());   // bound, never a temporary
+            if (auto* arr = list.getArray())
+                if (! arr->isEmpty())
+                    loopbackDeviceId = arr->getReference (0).getProperty ("deviceID", var()).toString();
+        }
+        auto armByHand = cmd (ops, "arm_track", objN ({{ "trackId", vocalId }, { "armed", true }}));
+        auto pickInput = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", loopbackDeviceId }}));
+        auto rec = cmd (ops, "loop_record");
+        const bool rolling = eng.edit().getTransport().isRecording();
+        const bool onTakes = waveRecordingOn (takesId);
+        const bool onLead  = waveRecordingOn (vocalId);
+
+        check (ok (armByHand) && (bool) armByHand["data"].getProperty ("applied", false), "owner: arm_track on the Lead applied");
+        check (ok (pickInput) && (bool) pickInput["data"].getProperty ("applied", false), "owner: set_track_input on the Lead applied");
+        // REC-IN-PAIR live: the Lead is the armed lane, so the input lands on it, and the
+        // choice is written on Takes as well (which is why the claim below finds it).
+        check (pickInput["data"].getProperty ("appliedTo", var()).toString() == vocalId
+                   && pickInput["data"].getProperty ("mirroredTo", var()).toString() == takesId,
+               "owner: the In choice applied to the armed Lead and was mirrored to Takes (appliedTo "
+                   + pickInput["data"].getProperty ("appliedTo", var()).toString() + ")");
+        check (ok (rec) && (bool) rec["data"].getProperty ("applied", false),
+               "owner: loop_record rolls (reason: '" + rec["data"].getProperty ("reason", var()).toString() + "')");
+        check (rolling && onTakes, "owner: the transport is recording and the TAKES input is the one recording");
+        check (! onLead, "owner: nothing is recording onto the Lead");
+        check (rec["data"].getProperty ("recordTarget", var()).getProperty ("trackId", var()).toString() == takesId
+                   && rec["data"].getProperty ("recordTarget", var()).getProperty ("deviceID", var()).toString() == loopbackDeviceId,
+               "owner: the result names Takes on the chosen input as the record target");
+        {
+            const auto disarmed = rec["data"].getProperty ("disarmed", var());   // bound, never a temporary
+            check (disarmed.size() == 1 && disarmed[0].toString() == vocalId,
+                   "owner: the result says the Lead was disarmed (" + JSON::toString (disarmed, true) + ")");
+        }
+        check (armedAudioTracks() == StringArray (takesId),
+               "owner: Takes is the sole armed track (armed: " + armedAudioTracks().joinIntoString (",") + ")");
+        const auto passA = rec["data"].getProperty ("currentId", var()).toString();
+        check (passA.isNotEmpty(), "owner: a pass is in flight");
+        pump (1500);
+
+        // REC-IN-PAIR, the half that needs a take rolling: the In menu is refused outright,
+        // and the refusal wrote nothing (the stored choice used to change before the engine
+        // discovered it could not move a recording input).
+        {
+            auto storedInput = [&] (const String& trackId) -> String
+            {
+                const auto tracks = ops.snapshot().getProperty ("tracks", var());   // bound, never a temporary
+                if (auto* arr = tracks.getArray())
+                    for (auto& t : *arr)
+                        if (t.getProperty ("id", var()).toString() == trackId)
+                            return t.getProperty ("input", var()).getProperty ("deviceID", var()).toString();
+                return {};
+            };
+            check (storedInput (vocalId) == loopbackDeviceId && storedInput (takesId) == loopbackDeviceId,
+                   "in-pair: both lanes carry the chosen input while the take rolls");
+            for (const char* attempt : { "wavein_not_this_one", "" })
+            {
+                auto refused = cmd (ops, "set_track_input", objN ({{ "trackId", vocalId }, { "deviceID", attempt }}));
+                check (! ok (refused)
+                           && refused.getProperty ("error", var()).toString().contains ("Stop recording before changing the input"),
+                       "in-pair: set_track_input is refused while recording (" + String (attempt[0] == 0 ? "clear" : "change")
+                           + ": '" + refused.getProperty ("error", var()).toString() + "')");
+            }
+            check (storedInput (vocalId) == loopbackDeviceId && storedInput (takesId) == loopbackDeviceId,
+                   "in-pair: the refusal wrote nothing on either lane");
+            check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId),
+                   "in-pair: the take is still rolling on Takes after the refusal");
+        }
+
+        // KEEP: the take moves up to the Lead and recording carries straight on.
+        auto keep = cmd (ops, "loop_keep", args1 ("targetId", passA));
+        check (ok (keep) && (bool) keep["data"].getProperty ("applied", false),
+               "owner: Keep is accepted (error: '" + keep.getProperty ("error", var()).toString() + "')");
+        check ((bool) keep["data"].getProperty ("restarted", false),
+               "owner: Keep restarted recording (detail: '" + keep["data"].getProperty ("detail", var()).toString() + "')");
+        check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId) && ! waveRecordingOn (vocalId),
+               "owner: after Keep the Takes input is recording again, and only it");
+        check (keep["data"].getProperty ("recordTarget", var()).getProperty ("trackId", var()).toString() == takesId,
+               "owner: Keep's restart names Takes as the record target");
+        check (! keep["data"].hasProperty ("disarmed"), "owner: Keep's restart found Takes already claimed (nothing disarmed)");
+        {
+            const auto kept = partOf (passA);
+            check (kept.isObject() && (bool) kept.getProperty ("keeper", false)
+                       && kept.getProperty ("trackId", var()).toString() == vocalId,
+                   "owner: the kept take is on the Lead (the vocal moved)");
+            const auto keptClip = clipById (kept.getProperty ("clipId", var()).toString());
+            const double peak = peakOf (keptClip);
+            check (peak > 0.05, "owner: the kept take is a non-silent WAV on disk (peak " + String (peak, 3) + ")");
+            check (! (bool) keptClip.getProperty ("mute", false), "owner: the kept take is audible");
+        }
+        const auto passB = keep["data"].getProperty ("currentId", var()).toString();
+        check (passB.isNotEmpty() && passB != passA, "owner: Keep minted a new pass for the take now rolling");
+        pump (1500);
+
+        // AGAIN (friends round 2): the take is landed, then deleted (two undo steps), and
+        // recording carries on.
+        auto again = cmd (ops, "loop_again", args1 ("targetId", passB));
+        check (ok (again) && (bool) again["data"].getProperty ("applied", false),
+               "owner: Again is accepted (error: '" + again.getProperty ("error", var()).toString() + "')");
+        check ((bool) again["data"].getProperty ("restarted", false),
+               "owner: Again restarted recording (detail: '" + again["data"].getProperty ("detail", var()).toString() + "')");
+        check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId) && ! waveRecordingOn (vocalId),
+               "owner: after Again the Takes input is recording again, and only it");
+        {
+            check (! partOf (passB).isObject(), "owner: the redone take is gone from the song");
+            const auto keptFile = again["data"].getProperty ("file", var()).toString();
+            check (keptFile.isNotEmpty() && File (keptFile).existsAsFile(),
+                   "owner: its WAV is still on disk for Undo (" + keptFile + ")");
+        }
+        const auto passC = again["data"].getProperty ("currentId", var()).toString();
+        check (passC.isNotEmpty() && passC != passB, "owner: Again minted a new pass for the take now rolling");
+        pump (1200);
+
+        check (ok (cmd (ops, "loop_stop")), "owner: Stop pad ok");
+        pump (300);
+        {
+            const auto loop = boothLoop();
+            check (partsOf (loop).size() == partsBefore + 2,
+                   "owner: Record, Keep and Again left two Parts, Again deleted one (" + String (partsBefore) + " before, "
+                       + String (partsOf (loop).size()) + " after)");
+            check (loop.getProperty ("phase", var()).toString() == "idle" && loop.getProperty ("currentId", var()).toString().isEmpty(),
+                   "owner: idle with nothing in flight after the stop");
+            check (partOf (passC).getProperty ("trackId", var()).toString() == takesId, "owner: the last take landed on Takes");
+        }
+
+        // One Undo per step: the last capture, then the Again.
+        check (ok (cmd (ops, "undo")), "owner: undo (the last capture)");
+        check (! partOf (passC).isObject() && ! partOf (passB).isObject(), "owner: one Undo removes the last take and nothing else");
+        check (ok (cmd (ops, "undo")), "owner: undo (the Again)");
+        check (partOf (passB).isObject() && partOf (passB).getProperty ("trackId", var()).toString() == takesId,
+               "owner: the next Undo brings the deleted take back on Takes, same pass id");
+        check ((bool) partOf (passA).getProperty ("keeper", false), "owner: the keep is still in place after those two");
+    }
+
+    // -- Keep / Again inside the COUNT-IN. There is no take yet, so stopping here ended the
+    //    pass the producer was about to sing and answered "Nothing was captured". They are
+    //    refused now, and the transport is left exactly as it was (the phone already gates
+    //    this moment as `busy`). --
+    section ("REC-KEEP-OWNER live: Keep / Again during the count-in are refused");
+    {
+        const auto refusal = String (CharPointer_UTF8 ("Still counting in \xe2\x80\x94 wait for the downbeat"));
+        check (ok (cmd (ops, "loop_home")), "count-in: the listening start is bar 1");
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 1))), "count-in: one bar");
+        const int partsBefore = partsOf (boothLoop()).size();
+        pump (200);
+        waveFrames.clear();
+        auto rec = cmd (ops, "loop_record");
+        check (ok (rec) && (bool) rec["data"].getProperty ("applied", false), "count-in: Put Me In applied");
+        const auto passId = rec["data"].getProperty ("currentId", var()).toString();
+        pump (600);   // a bar is 2 s: well inside the pre-roll
+        check (boothLoop().getProperty ("phase", var()).toString() == "count_in",
+               "count-in: the Booth shows phase count_in (got " + boothLoop().getProperty ("phase", var()).toString() + ")");
+        // The rail announces the take during the count-in, with no audio yet: that frame's
+        // punchInSec, ahead of the playhead, is how the UI knows to say COUNT IN.
+        {
+            int countInBins = 0; bool announced = false; double punchIn = -1.0;
+            for (auto& f : waveFrames)
+                if (f.trackId == takesId) { announced = true; countInBins += f.bins; punchIn = f.punchInSec; }
+            const double pos = eng.edit().getTransport().getPosition().inSeconds();
+            check (announced, "count-in: rec_wave announced the take before the downbeat");
+            check (countInBins == 0, "count-in: no bins during the count-in, the file starts at the punch-in (" + String (countInBins) + ")");
+            check (announced && std::abs (punchIn) < 0.1 && pos < punchIn,
+                   "count-in: the frame's punchInSec is bar 1 and the playhead is still before it (punchInSec "
+                       + String (punchIn, 3) + ", position " + String (pos, 3) + ")");
+        }
+
+        for (const char* name : { "loop_keep", "loop_again" })
+        {
+            auto refused = cmd (ops, name, args1 ("targetId", passId));
+            check (! ok (refused) && refused.getProperty ("error", var()).toString() == refusal,
+                   String (name) + " during the count-in is refused (got '" + refused.getProperty ("error", var()).toString() + "')");
+            check (eng.edit().getTransport().isRecording() && waveRecordingOn (takesId),
+                   String (name) + " during the count-in left the transport recording");
+            check (boothLoop().getProperty ("currentId", var()).toString() == passId,
+                   String (name) + " during the count-in left the SAME pass in flight");
+            check (partsOf (boothLoop()).size() == partsBefore, String (name) + " during the count-in landed nothing");
+        }
+
+        pump (1650 + 1500);   // through the downbeat, then a bar of take
+        check (boothLoop().getProperty ("phase", var()).toString() == "recording",
+               "count-in: past the downbeat the phase is recording (got " + boothLoop().getProperty ("phase", var()).toString() + ")");
+        auto keep = cmd (ops, "loop_keep", args1 ("targetId", passId));
+        check (ok (keep) && (bool) keep["data"].getProperty ("restarted", false),
+               "count-in: past the downbeat the same Keep works and recording restarts (error: '"
+                   + keep.getProperty ("error", var()).toString() + "')");
+        pump (600);
+        check (ok (cmd (ops, "loop_stop")), "count-in: Stop pad ok");
+        pump (300);
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 0))), "count-in: off again for the cases below");
+    }
+
+    // -- REC-WAVE, live. The owner: "we should be able to see/preview the waveform of our
+    //    audio as we're recording, right now I see nothing at all to let me know I'm
+    //    recording". The "rec_wave" rail (MoshOps.RecWave.cpp) reads Tracktion's own
+    //    recording thumbnail from the 30 Hz timer. Proven here on a real input: real bins
+    //    arrive while the take rolls, each exactly once; Keep (finalize and restart in one
+    //    command, so no `ended`) shows up as a NEW key; the frame's file is the landed
+    //    clip's sourceFile, which is how the UI hands the picture over; one `ended` on stop;
+    //    and nothing at all while stopped. --
+    section ("REC-WAVE live: the take is drawn while it records");
+    {
+        auto framesFor = [&] (const String& key)
+        {
+            std::vector<WaveFrame> out;
+            for (auto& f : waveFrames) if (f.key == key) out.push_back (f);
+            return out;
+        };
+        check (waveEvents > 0, "rec-wave: the passes above already put frames on the rail (" + String (waveEvents) + " events)");
+        check (ok (cmd (ops, "loop_home")), "rec-wave: the listening start is bar 1 (the guide is under the take)");
+        check (ok (cmd (ops, "set_count_in", args1 ("bars", 0))), "rec-wave: count-in off");
+        pump (300);
+        waveFrames.clear(); waveEvents = 0; waveEnded = 0;
+        pump (500);
+        check (waveEvents == 0, "rec-wave: silent while nothing records (" + String (waveEvents) + " events in 500 ms)");
+
+        auto rec = cmd (ops, "loop_record");
+        check (ok (rec) && (bool) rec["data"].getProperty ("applied", false), "rec-wave: Put Me In applied");
+        const auto passA = rec["data"].getProperty ("currentId", var()).toString();
+        pump (1600);   // the guide's first tone is at 0.5-1.0 s
+        check (! waveFrames.empty(), "rec-wave: frames arrived while the take rolls");
+        const auto keyA = waveFrames.empty() ? String() : waveFrames.front().key;
+        const auto fileA = waveFrames.empty() ? String() : waveFrames.front().file;
+        bool oneLane = true, oneKey = true, contiguous = true;
+        int binsA = 0; double peakA = 0.0;
+        for (auto& f : waveFrames)
+        {
+            oneLane = oneLane && f.trackId == takesId;
+            oneKey = oneKey && f.key == keyA && f.file == fileA;
+            contiguous = contiguous && f.from == binsA;
+            binsA += f.bins;
+            peakA = jmax (peakA, f.peak);
+        }
+        check (keyA.isNotEmpty() && File::isAbsolutePath (fileA), "rec-wave: a frame names its take (key) and its recording file (" + fileA + ")");
+        check (oneLane, "rec-wave: only the Takes lane is on the rail");
+        check (oneKey, "rec-wave: one take is one key and one file");
+        check (contiguous, "rec-wave: every bin is sent once, in order (each frame starts where the last ended)");
+        check (binsA >= 20 && binsA <= 45, "rec-wave: about 1.6 s of 40 ms bins arrived (" + String (binsA) + ")");
+        check (peakA > 0.05, "rec-wave: the bins are the real input, not zeros (peak " + String (peakA, 3) + ")");
+        if (! waveFrames.empty())
+        {
+            check (std::abs (waveFrames.front().startSec) < 0.1 && std::abs (waveFrames.front().punchInSec) < 0.1,
+                   "rec-wave: bin 0 is the punch-in at bar 1 (startSec " + String (waveFrames.front().startSec, 3)
+                       + ", punchInSec " + String (waveFrames.front().punchInSec, 3) + ")");
+            check (File (fileA).existsAsFile(), "rec-wave: the named file is the one being written");
+        }
+        check (waveEnded == 0, "rec-wave: no `ended` while the take rolls");
+
+        // Keep: finalize and restart inside one command. The timer never sees a stop.
+        auto keep = cmd (ops, "loop_keep", args1 ("targetId", passA));
+        check (ok (keep) && (bool) keep["data"].getProperty ("restarted", false), "rec-wave: Keep restarted recording");
+        pump (1000);
+        String keyB, fileB;
+        for (auto& f : waveFrames)
+            if (f.key != keyA) { keyB = f.key; fileB = f.file; break; }
+        check (keyB.isNotEmpty(), "rec-wave: the take after Keep has a NEW key (how the UI knows the first one ended)");
+        check (fileB.isNotEmpty() && fileB != fileA, "rec-wave: and a new file");
+        const auto framesB = framesFor (keyB);
+        check (! framesB.empty() && framesB.front().from == 0, "rec-wave: the new take starts again at bin 0");
+        check (waveEnded == 0, "rec-wave: Keep sent no `ended` (the hand-off is by key change)");
+        bool keptHasFileA = false;
+        for (auto& p : partsOf (boothLoop()))
+            if (p.getProperty ("id", var()).toString() == passA)
+            {
+                const auto clip = clipById (p.getProperty ("clipId", var()).toString());
+                keptHasFileA = p.getProperty ("trackId", var()).toString() == vocalId
+                               && clip.getProperty ("sourceFile", var()).toString() == fileA;   // the same STRING: the UI matches by it
+            }
+        check (keptHasFileA, "rec-wave: the kept clip, now on the Lead, has the first take's file as its sourceFile");
+
+        const auto passB = boothLoop().getProperty ("currentId", var()).toString();
+        check (ok (cmd (ops, "loop_stop")), "rec-wave: Stop pad ok");
+        pump (400);
+        check (waveEnded == 1, "rec-wave: exactly one `ended` after the stop (got " + String (waveEnded) + ")");
+        bool landedHasFileB = false;
+        for (auto& p : partsOf (boothLoop()))
+            if (p.getProperty ("id", var()).toString() == passB)
+                landedHasFileB = clipById (p.getProperty ("clipId", var()).toString()).getProperty ("sourceFile", var()).toString() == fileB;
+        check (passB.isNotEmpty() && landedHasFileB, "rec-wave: the take that landed on stop has the second take's file as its sourceFile");
+        const int eventsAtStop = waveEvents;
+        pump (500);
+        check (waveEvents == eventsAtStop, "rec-wave: silent again after `ended`");
+    }
+
     // -- The Stop pad is the panic button: it ends ANY recording, not only a pass the loop
     //    started. The Booth shows phase "recording" and its Stop pad for a take the TopBar
     //    started, and the phone's Stop is always live once the loop is engaged. Before
@@ -21725,6 +23877,55 @@ int runV3BoothSmoke (MoshEngine& eng, MoshOps& ops)
         // mid-recording can hang in Tracktion's modal "Recording" alert.
         if (eng.edit().getTransport().isRecording())
             cmd (ops, "set_transport", args1 ("action", "stop"));
+    }
+
+    // -- AUD-ROUTE live: the output route with a real device open ----------------------
+    // The watcher (CoreAudio listeners, MoshOps.AudioRoute.cpp) exists in a session with
+    // audio, the snapshot carries the route of the open output, and a device picked by hand
+    // becomes the intended output without anything being "put back". Last, because the
+    // pick re-opens the device. Nothing here touches a system setting: the device picked is
+    // the one already open. A real unplug stays an owner row (VERIFICATION START-speakers).
+    {
+        section ("AUD-ROUTE live: the watcher is up, the route is read, a pick becomes the intention");
+        pump (200);   // at least one timer tick
+        check (ops.outputRouteWatcherActiveForTest(), "route: the CoreAudio watcher was built for a session with audio");
+
+        const auto outputName = deviceManager.getAudioDeviceSetup().outputDeviceName;
+        auto audioNow = [&] { return ops.snapshot().getProperty ("audio", var()); };
+        const auto before = audioNow();   // bound, never a temporary
+        const auto route = before.getProperty ("outputRoute", var()).toString();
+        std::cerr << "  ..   output=\"" << outputName << "\" outputRoute=" << route << "\n";
+        check (route == "speakers" || route == "headphones" || route == "unknown",
+               "route: snapshot.audio.outputRoute is one of the three (got \"" + route + "\")");
+        if (outputName.containsIgnoreCase ("BlackHole"))
+            check (route == "unknown", "route: a virtual loopback device is \"unknown\", whatever it is called");
+
+        const auto intent = eng.sessionDir().getChildFile ("audio-output-intent.json");
+        auto restoreLines = [&]
+        {
+            int n = 0;
+            for (const auto& line : StringArray::fromLines (eng.sessionDir().getChildFile ("mosh-log.jsonl").loadFileAsString()))
+                if (line.contains ("restoredIntended")) ++n;
+            return n;
+        };
+        check (! intent.existsAsFile() && ! before.hasProperty ("intendedOutputDevice"),
+               "route: no intended output before anything is picked by hand");
+        check (restoreLines() == 0, "route: nothing was put back during the smoke (the device was named in the environment)");
+
+        const int eventsBefore = routeEvents;
+        const auto picked = cmd (ops, "set_audio_device", args1 ("outputDevice", outputName));
+        check ((bool) picked.getProperty ("ok", false), "route: set_audio_device to the open output succeeds");
+        pump (300);
+        const auto after = audioNow();
+        check (after.getProperty ("outputDevice", var()).toString() == outputName, "route: the same output is open afterwards");
+        check (after.getProperty ("intendedOutputDevice", var()).toString() == outputName,
+               "route: the pick is the intended output in the snapshot");
+        check (JSON::parse (intent).getProperty ("outputDevice", var()).toString() == outputName,
+               "route: and in audio-output-intent.json");
+        check (after.getProperty ("outputRoute", var()).toString() == route, "route: the route did not move");
+        check (routeEvents == eventsBefore, "route: no audio_route event when neither the route nor the name moved");
+        check (restoreLines() == 0, "route: the intended output is the open one, so nothing is put back");
+        check (eng.audioReady(), "route: audio is still up");
     }
 
     // One machine-readable line for scripts/v3-acceptance/run.py.

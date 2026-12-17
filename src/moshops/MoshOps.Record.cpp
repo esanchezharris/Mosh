@@ -26,6 +26,7 @@
 #include "MoshOpsInternal.h"
 #include "state/Ids.h"
 #include "engine/RecordingResidue.h"
+#include "engine/SongRecordings.h"
 
 #include <set>
 
@@ -320,11 +321,13 @@ struct ResidueEntry
 
 juce::var MoshOps::recordingResidueToVar()
 {
-    // Read-only by contract. Cheap: one directory listing of the project dir (no
-    // recursion) plus one reader open per candidate; candidates are rare.
+    // Read-only by contract. Cheap: one directory listing of the project dir and one of
+    // the song's "<stem> Recordings" folder (REC-FOLDER — where takes land since
+    // 2026-12-13; older takes stay loose next to the edit file), no recursion, plus one
+    // reader open per candidate; candidates are rare.
     Array<var> out;
-    const auto dir = eng.editFile().getParentDirectory();
-    if (! dir.isDirectory())
+    const auto folders = mosh::recordings::scanFolders (eng.editFile());
+    if (folders.isEmpty() || ! folders.getFirst().isDirectory())
         return out;
 
     std::set<juce::String> referenced;
@@ -341,7 +344,7 @@ juce::var MoshOps::recordingResidueToVar()
     // has NO device open (its "current rate" is a default, not the take's truth).
     const double projectRate = 0.0;
     juce::AudioFormatManager afm; afm.registerBasicFormats();
-    for (const auto& file : mosh::residue::findResidue (dir, referenced))
+    for (const auto& file : mosh::residue::findResidue (folders, referenced))
     {
         const auto parsed = mosh::residue::parseTakeFileName (file.getFileNameWithoutExtension());
         std::unique_ptr<juce::AudioFormatReader> reader (afm.createReaderFor (file));

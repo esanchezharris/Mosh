@@ -41,12 +41,15 @@ describe("V3 playhead / sections / ruler geometry", () => {
     expect(clipBeats({ start: 2, length: 6 }, 120)).toEqual({ startBeat: 4, lengthBeats: 12 });
     expect(clipBeats({ start: 1.5, length: 1.7 }, 120).lengthBeats).toBeCloseTo(3.4, 9);    // exact, never rounded
   });
-  it("thins the grid with zoom: beats from 20 px, bars every 1/2/4", () => {
+  it("thins the grid with zoom: beats from 20 px, bars every 1/2/4/8/16", () => {
     expect(gridDensity(40)).toEqual({ beats: true, barStep: 1 });
     expect(gridDensity(19.9)).toEqual({ beats: false, barStep: 1 });   // bar 79.6 px
     expect(gridDensity(16.55)).toEqual({ beats: false, barStep: 1 });  // 145 BPM at 40 px/s: bars only
     expect(gridDensity(10)).toEqual({ beats: false, barStep: 2 });     // bar 40 px
     expect(gridDensity(5)).toEqual({ beats: false, barStep: 4 });      // bar 20 px
+    // The whole song in the window (MIN_PX_PER_SEC, 3 px/s): bar numbers never touch.
+    expect(gridDensity(beatPx(120, 3))).toEqual({ beats: false, barStep: 8 });    // bar 6 px
+    expect(gridDensity(beatPx(200, 3))).toEqual({ beats: false, barStep: 16 });   // bar 3.6 px
   });
   it("emits the visible marks, snapped to device pixels", () => {
     const m = gridMarks(8, 40, 1);
@@ -114,5 +117,56 @@ describe("V3 grid virtualization: gridMarks windowed by the visible range", () =
   it("gridMarks(..., range) with no range still returns the whole span (backward compatible)", () => {
     expect(gridMarks(8, 40, 1)).toEqual(gridMarks(8, 40, 1, undefined));
     expect(gridMarks(8, 40, 1, { startBeat: 0, endBeat: 8 })).toEqual(gridMarks(8, 40, 1));
+  });
+});
+
+// Friends round 2: the start marker and the two drag handles. One set_transport per drag,
+// shaped by the transport's state (MoshOps.TempoProject.cpp cmdSetTransport marker/keepMarker).
+import { SCRUB_SEEK_MS, markerKeyTarget, scrubArgs, startMarkerSec } from "./timeline";
+
+describe("V3 start marker + drags (scrubArgs)", () => {
+  const stopped = { playing: false, recording: false };
+  const playing = { playing: true, recording: false };
+  const recording = { playing: true, recording: true };
+  it("stopped: either handle moves the playhead and the marker together", () => {
+    expect(scrubArgs("playhead", stopped, 3.5)).toEqual({ position: 3.5 });
+    expect(scrubArgs("marker", stopped, 3.5)).toEqual({ position: 3.5 });
+  });
+  it("playing: the playhead seeks and keeps the marker; the marker moves alone", () => {
+    expect(scrubArgs("playhead", playing, 2)).toEqual({ position: 2, keepMarker: true });
+    expect(scrubArgs("marker", playing, 2)).toEqual({ marker: 2 });
+  });
+  it("recording: nothing is dragged", () => {
+    expect(scrubArgs("playhead", recording, 2)).toBeNull();
+    expect(scrubArgs("marker", recording, 2)).toBeNull();
+    expect(scrubArgs("marker", { playing: false, recording: true }, 2)).toBeNull();
+  });
+  it("clamps at the start and ignores a non-number", () => {
+    expect(scrubArgs("playhead", stopped, -4)).toEqual({ position: 0 });
+    expect(scrubArgs("marker", playing, Number.NaN)).toEqual({ marker: 0 });
+  });
+  it("draws the engine's startMarker, else the playhead (an older backend)", () => {
+    expect(startMarkerSec({ position: 7, startMarker: 2 })).toBe(2);
+    expect(startMarkerSec({ position: 7 })).toBe(7);
+    expect(startMarkerSec({ position: -1 })).toBe(0);
+  });
+  it("throttles playback seeks to about 10 Hz", () => {
+    expect(SCRUB_SEEK_MS).toBeGreaterThanOrEqual(80);
+    expect(SCRUB_SEEK_MS).toBeLessThanOrEqual(150);
+  });
+});
+
+describe("V3 start marker from the keyboard (markerKeyTarget)", () => {
+  it("Left / Right move one grid step, never below 0; Home goes to the start", () => {
+    expect(markerKeyTarget("ArrowRight", 2, 0.5)).toBe(2.5);
+    expect(markerKeyTarget("ArrowLeft", 2, 0.5)).toBe(1.5);
+    expect(markerKeyTarget("ArrowLeft", 0.2, 0.5)).toBe(0);
+    expect(markerKeyTarget("Home", 7, 0.5)).toBe(0);
+  });
+  it("other keys, and a step that cannot be used, are not handled", () => {
+    expect(markerKeyTarget(" ", 2, 0.5)).toBeNull();          // Space stays the transport's
+    expect(markerKeyTarget("Enter", 2, 0.5)).toBeNull();
+    expect(markerKeyTarget("ArrowRight", 2, 0)).toBeNull();
+    expect(markerKeyTarget("ArrowRight", 2, Number.NaN)).toBeNull();
   });
 });

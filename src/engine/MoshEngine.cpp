@@ -1,8 +1,10 @@
 #include "MoshEngine.h"
 #include "audio/CombinedAudioDevice.h"
+#include "audio/AudioStallWatchdog.h"
 #include "SessionMaintenance.h"
 #include "AudioDeviceStartup.h"
 #include "SessionPaths.h"
+#include "SongRecordings.h"
 #include "SourceRef.h"
 #include "UndoTrace.h"
 #include "state/Migrations.h"
@@ -10,6 +12,7 @@
 #include "state/TakeIdentity.h"
 #include "plugins/mixer/TrackMutePlugin.h"
 #include "plugins/MoshPluginTypes.h"
+#include "plugins/hosting/sandbox/Sandbox.h"
 #include "plugins/moshfx/MoshCompressorPlugin.h"
 #include "plugins/moshfx/MoshDelayLinePlugins.h"
 #include "plugins/moshfx/MoshFourOscPlugin.h"
@@ -116,6 +119,25 @@ namespace
             shadowingBuiltInsRegistered = true;
         }
         bool shadowingBuiltInsRegistered = false;
+
+        // REC-FOLDER — a take lands in the song's own folder, "<editDir>/<editStem>
+        // Recordings/<track>_Take_<n>.<ext>", not loose next to the .mosh file (the
+        // default %projectdir% pattern put a song saved in ~/Documents's takes straight into
+        // ~/Documents). WaveInputDevice's getDestinationRecordingFileToTry asks this first
+        // and falls back to its own pattern on an empty File, so a folder that cannot be
+        // made (read-only volume, no edit file yet) still records — where it always did.
+        // Called on the message thread when a recording context is prepared, never on the
+        // audio thread. Pure naming rules: engine/SongRecordings.h.
+        juce::File getFileForNewAudioRecording (te::Track& track, const juce::String& fileExtension) override
+        {
+            if (! track.edit.editFileRetriever)
+                return {};
+            const auto folder = mosh::recordings::folderFor (track.edit.editFileRetriever());
+            if (folder == juce::File() || ! folder.createDirectory().wasOk() || ! folder.hasWriteAccess())
+                return {};
+            return mosh::recordings::nextTakeFile (folder, track.getName(), fileExtension);
+        }
+
         bool shouldOpenAudioInputByDefault() override { return false; }
         // No audio → don't enumerate audio I/O device types (avoids the macOS
         // mic-permission prompt on headless/no-audio launches).
@@ -291,6 +313,7 @@ MoshEngine::MoshEngine (bool openAudioDevice, bool freshSession, const juce::Str
     const bool useOwnerSession = ! freshSession
                               && freshSessionName.isEmpty()
                               && explicitSession.isEmpty();
+    ownerSession = useOwnerSession;
     const auto moshDir = mosh::sessionpaths::moshDataDirectory (! useOwnerSession);
     session = mosh::sessionpaths::resolveSessionDirectory (
         moshDir, sessionLeaf, uniqueTag, useOwnerSession, explicitSession.isNotEmpty());
@@ -391,6 +414,18 @@ MoshEngine::MoshEngine (bool openAudioDevice, bool freshSession, const juce::Str
     // and registerBuiltInType ignores a duplicate type, so PluginHost's pass is a no-op.
     mosh::registerMoshPluginTypes (enginePtr->getPluginManager());
 
+    // Out-of-process hosting (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md): Mosh's factory
+    // goes in front of Tracktion's before the persisted Edit loads, so every
+    // ExternalPlugin instance, a reopened one included, is created through the policy.
+    // Under the default "inProcess" setting it changes nothing. The setting is a machine
+    // preference in this engine's plug-in state directory (a private one for harness runs).
+    {
+        mosh::sandbox::HostingMode mode;
+        if (mosh::sandbox::parseHostingMode (pluginHostingFile().loadFileAsString().trim(), mode))
+            mosh::sandbox::setHostingMode (mode);
+        mosh::sandbox::installFactory (enginePtr->getPluginManager());
+    }
+
     // Session directory: a stable per-app-data folder so save/reload round-trips.
     // Each harness run gets its own dir so it can't be polluted by (or clobber) a real
     // GUI session, or another concurrent harness — see freshSession below. Established
@@ -489,6 +524,64 @@ MoshEngine::MoshEngine (bool openAudioDevice, bool freshSession, const juce::Str
         editPtr->getUndoManager().clearUndoHistory();
     }
     wireEditResolvers();
+    createStallWatchdog();
+}
+
+juce::File MoshEngine::logsDir() const
+{
+    const auto overrideDir = juce::SystemStats::getEnvironmentVariable ("MOSH_LOGS_DIR", {}).trim();
+    if (overrideDir.isNotEmpty() && juce::File::isAbsolutePath (overrideDir))
+        return juce::File (overrideDir);
+    if (ownerSession)
+        return mosh::sessionpaths::moshDataDirectory (false).getChildFile ("logs");
+    return session.getChildFile ("logs");
+}
+
+void MoshEngine::createStallWatchdog()
+{
+    // Only where a device was asked for: headless runs stay hermetic. A degraded start
+    // (the device did not open) still gets one, since Retry can bring the device up later
+    // and the heartbeat is simply registered with JUCE's AudioDeviceManager.
+    if (! audioWanted || stallWatchdogPtr != nullptr)
+        return;
+
+    AudioStallWatchdog::Hooks hooks;
+    hooks.isPlaying = [this] { return editPtr != nullptr && editPtr->getTransport().isPlaying(); };
+    hooks.positionSeconds = [this]
+    {
+        if (editPtr == nullptr) return -1.0;
+        if (auto* context = editPtr->getCurrentPlaybackContext())
+            return context->getPosition().inSeconds();
+        return -1.0;
+    };
+    hooks.pluginChains = [this]
+    {
+        juce::StringArray lines;
+        if (editPtr == nullptr) return lines;
+        auto describe = [] (const juce::String& where, const te::Plugin::Array& plugins)
+        {
+            juce::StringArray names;
+            for (auto* p : plugins)
+                if (p != nullptr) names.add (p->getName());
+            return where + ": " + (names.isEmpty() ? juce::String ("(empty)") : names.joinIntoString (", "));
+        };
+        lines.add (describe ("Master", editPtr->getMasterPluginList().getPlugins()));
+        int index = 0;
+        for (auto* track : te::getAudioTracks (*editPtr))
+            lines.add (describe ("Track " + juce::String (++index), track->pluginList.getPlugins()));
+        return lines;
+    };
+    hooks.suspects = [this]
+    {
+        juce::StringArray names;
+        if (editPtr == nullptr) return names;
+        for (auto* p : te::getAllPlugins (*editPtr, true))
+            if (dynamic_cast<te::ExternalPlugin*> (p) != nullptr)
+                names.addIfNotAlreadyThere (p->getName());
+        return names;
+    };
+    stallWatchdogPtr = std::make_unique<AudioStallWatchdog> (
+        enginePtr->getDeviceManager().deviceManager, logsDir(), std::move (hooks));
 }
 
 bool MoshEngine::audioReady() const
@@ -526,6 +619,7 @@ juce::String MoshEngine::audioReadinessError() const
 
 MoshEngine::~MoshEngine()
 {
+    stallWatchdogPtr.reset();   // its hooks read the Edit; its heartbeat is a device callback
     undoTracer.reset();
     if (editPtr != nullptr)
         editPtr->getTransport().stop (false, false);
@@ -669,8 +763,13 @@ juce::String MoshEngine::openAudioDeviceBounded()
                "Running WITHOUT audio \xe2\x80\x94 playback and recording are off. Press Retry."));
     }
 
+    // Per device, not per run: the user may pick another output by hand after this, and
+    // that one's unplug / replug must still be restored (audio/OutputRoute.h TimedOutOutputs).
+    const auto launchOutput = launchSetup != nullptr
+        ? launchSetup->getStringAttribute ("audioOutputDeviceName") : juce::String();
     if (probe.status == audiostartup::ProbeProcessStatus::timedOut)
     {
+        timedOutOutputs.timedOut (launchOutput);
         audioOpen = false;
         return audiostartup::timeoutMessage (label, timeoutMs);
     }
@@ -698,6 +797,8 @@ juce::String MoshEngine::openAudioDeviceBounded()
              + juce::String (juce::CharPointer_UTF8 (". Running WITHOUT audio \xe2\x80\x94 playback and recording are off. Press Retry."));
     }
 
+    timedOutOutputs.opened (launchOutput);   // it answers now (a Retry after an earlier stall)
+
     // The HAL answered within the bound, so the real open is safe to do inline, exactly
     // where Tracktion has always done it (message thread, all its device bookkeeping in
     // the order it expects). Residual risk is the millisecond gap between probe and
@@ -723,6 +824,53 @@ juce::String MoshEngine::openAudioDeviceBounded()
         return audioReadinessError();
     }
 
+    return {};
+}
+
+juce::String MoshEngine::probeOutputOpen (const juce::String& outputName)
+{
+    if (! audioWanted || outputName.isEmpty())
+        return "no audio output to probe";
+
+    auto& manager = enginePtr->getDeviceManager().deviceManager;
+    auto probeSetup = audiostartup::outputOnlySetup (
+        std::unique_ptr<juce::XmlElement> (manager.createStateXml()).get());
+    if (probeSetup == nullptr)
+        probeSetup = std::make_unique<juce::XmlElement> ("DEVICESETUP");
+    probeSetup->setAttribute ("audioOutputDeviceName", outputName);
+
+    const int timeoutMs = audiostartup::timeoutMsFromEnv (
+        juce::SystemStats::getEnvironmentVariable ("MOSH_AUDIO_OPEN_TIMEOUT_MS", {}));
+    const auto nonce = juce::Uuid().toString();
+    const auto arguments = audiostartup::probeChildArguments (
+        juce::File::getSpecialLocation (juce::File::currentExecutableFile),
+        nonce,
+        probeSetup.get(),
+        0,
+        te::DeviceManager::defaultNumChannelsToOpen,
+        juce::SystemStats::getEnvironmentVariable ("MOSH_AUDIO_OPEN_STALL_MS", {})
+            .trim().getIntValue());
+    if (arguments.isEmpty())
+        return "The audio output setup is invalid or too large";
+
+    const auto probe = audiostartup::runProbeProcess (arguments, timeoutMs);
+    if (probe.status == audiostartup::ProbeProcessStatus::failedToStart)
+        return "The audio output safety probe could not start";
+    if (probe.status == audiostartup::ProbeProcessStatus::timedOut)
+    {
+        timedOutOutputs.timedOut (outputName);
+        return "Audio output \"" + outputName + "\" did not open within "
+             + juce::String (timeoutMs / 1000.0, 1) + "s";
+    }
+    if (probe.status == audiostartup::ProbeProcessStatus::failedToTerminate)
+        return "The audio output safety probe could not be terminated";
+
+    const auto response = audiostartup::parseProbeResponse (probe.output, nonce);
+    const bool exitMatches = (probe.exitCode == 0) == response.error.isEmpty();
+    if (! response.valid || ! exitMatches)
+        return "The audio output safety probe exited without a valid result";
+    if (response.error.isNotEmpty())
+        return "Audio output \"" + outputName + "\" could not open: " + response.error;
     return {};
 }
 
@@ -1276,19 +1424,60 @@ void MoshEngine::consolidateAudioInto (const juce::File& projectDir, const juce:
         return dest;
     };
 
+    // REC-FOLDER — a take in the LEAVING song's "<stem> Recordings" folder is carried into
+    // the new song's own folder under its own name (still "<track>_Take_<n>"), not into
+    // audio/: the new song's takes then sit together, and a Save As beside the old song (same
+    // directory, so localiseInto would leave it in the old song's folder) still gets its own
+    // copy. COPIED, never moved — the song being left still references its files. {} when
+    // the source is not one of the leaving song's takes, or the copy failed.
+    auto carryTake = [&] (const juce::File& src) -> juce::File
+    {
+        auto dest = mosh::recordings::carriedTakeDestination (src, leavingEdit, editPath);
+        if (dest == juce::File() || ! dest.getParentDirectory().createDirectory().wasOk())
+            return {};
+        if (! dest.existsAsFile() && ! src.copyFileTo (dest))
+            return {};
+        return dest;
+    };
+    auto relativeRef = [&] (const juce::File& f)
+    {
+        return f.getRelativePathFrom (editPath.getParentDirectory()).replaceCharacter ('\\', '/');
+    };
+
     for (auto* t : te::getAudioTracks (*editPtr))
     {
         if (t == nullptr) continue;
 
         for (auto* c : t->getClips())
             if (auto* w = dynamic_cast<te::WaveAudioClip*> (c))
-                if (auto dest = localiseInto (w->getCurrentSourceFile()); dest != juce::File())
+            {
+                auto dest = carryTake (w->getCurrentSourceFile());
+                if (dest == juce::File())
+                    dest = localiseInto (w->getCurrentSourceFile());
+                if (dest != juce::File())
                     // Re-point to a RELATIVE ref so the project dir moves/copies wholesale.
                     // The shared helper stores the path relative to the edit file's PARENT dir
                     // with portable '/' separators (a project saved on Windows must open on a
                     // friend's Mac) — matching the SamplerPlugin sounds below and the
                     // relink/commit paths, and never the edit-FILE-relative "../" form.
                     repointWaveClipSource (*w, dest, editPath.getParentDirectory(), true);
+
+                // REC-FOLDER — a loop-recorded clip's other takes (its TAKES lanes) are files
+                // in the same folder; carry those too, or the new song would keep reaching
+                // back into the old song's folder for every take but the current one. Only
+                // direct-file takes are touched (a ProjectItemID source never resolves to a
+                // file here), and only ones in the leaving song's takes folder.
+                auto takes = w->state.getChildWithName (te::IDs::TAKES);
+                for (int i = 0; i < takes.getNumChildren(); ++i)
+                {
+                    auto take = takes.getChild (i);
+                    const auto stored = take[te::IDs::source].toString();
+                    if (stored.isEmpty())
+                        continue;
+                    if (auto carried = carryTake (resolveAgainstEdit (leavingEdit, stored)); carried != juce::File())
+                        take.setProperty (te::IDs::source, relativeRef (carried), nullptr);
+                }
+            }
 
         // DRM-001 — also consolidate SamplerPlugin sounds (the bundled drum kit and any
         // assign_sample'd user files), re-pointing each to a path RELATIVE to the edit

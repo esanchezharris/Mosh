@@ -1,21 +1,22 @@
 import { test, expect, type Page } from "@playwright/test";
-import { bootV3, expectDispatched } from "./helpers";
+import { bootV3, expectDispatched, useHeadphones } from "./helpers";
 
 // Ported from master-bus, record-arm, uireach-input-monitor and uireach-remove-track
 // (v2 shell, retired).
 //
-//   master-bus       master fader/pan: PORT (V3 Mixer view). Master plugin chain: NO-V3-UI (the
-//                    V3 Mixer has a master volume/pan strip but no master rack) — kept through
-//                    the store. Sends: ALREADY COVERED by v3-mix.spec.ts ("+ Bus creates a
-//                    return, Add routes a send ..." — create_bus / add_send / set_send_level).
+//   master-bus       master fader/pan: PORT (V3 Mixer view). Master plugin chain: by mouse in
+//                    v3-master.spec.ts (the Master row under the tracks and its inspector);
+//                    the bridge-level test below stays as the command contract.
+//                    Sends: out of the interface since 2026-12-16; v3-mix.spec.ts covers
+//                    listing and removing an old song's send.
 //                    Meters: V3's Mixer draws no meters; the only V3 meter is the Booth input
 //                    meter (v3-keys-dock / v3-record), so the v2 ".v2-meter" check has no home.
 //   record-arm       Record button: ALREADY COVERED (v3-shell.spec.ts:12, :84-85). Takes tab:
 //                    ALREADY COVERED (v3-record.spec.ts "keep one pass and redo another").
 //                    Per-track arm, input picker: PORT below.
 //   input-monitor    Hear switch on an armed track: PORT below (also v3-checklist.spec.ts:239).
-//   remove-track     NO-V3-UI: V3 has no delete-track control (only the clip context menu's
-//                    Delete -> remove_clip). Kept through the store, with the one-undo contract.
+//   remove-track     PORT (2026-12-14): the track right-click menu's red Delete track, by
+//                    mouse, with the one-undo contract.
 
 type Track = { id: string; name: string; armed?: boolean; monitor?: string; input?: { deviceID: string }; plugins?: { index: number; enabled: boolean; name: string; params?: { index: number; value: number }[] }[] };
 type Snap = { tracks: Track[]; master?: { volumeDb?: number; pan?: number; plugins?: Track["plugins"] } };
@@ -56,8 +57,9 @@ test("master fader and pan: set_master_volume / set_master_pan read back through
   expect((await snap(page)).master?.pan).toBe(0);
 });
 
-// NO-V3-UI — no master rack in V3; the commands the v2 RightRail MasterCard sent.
-test("master plugin chain: add builtin + VST3, reorder, bypass, set a param, remove, undo (NO-V3-UI)", async ({ page }) => {
+// The master-chain commands through the bridge (a hosted VST3 included). The mouse path is
+// the Master row: e2e/v3-master.spec.ts.
+test("master plugin chain: add builtin + VST3, reorder, bypass, set a param, remove, undo (bridge)", async ({ page }) => {
   await bootV3(page);
   const masterPlugins = async () => (await snap(page)).master?.plugins ?? [];
   expect(await masterPlugins()).toHaveLength(0);
@@ -134,6 +136,9 @@ test("set_track_input: an audio track exposes an input picker in the Inspector a
 
 test("set_input_monitor: an armed audio track shows Hear, and it flips the track's monitor mode", async ({ page }) => {
   await bootV3(page);
+  // On the seed's speakers the speaker guard turns Hear off the moment a track is armed
+  // (v3-checklist-failures covers that); the switch itself is tested on headphones.
+  await useHeadphones(page);
   const bass = row(page, "Keys");
   const id = (await bass.getAttribute("data-track-id"))!;
   await expect(bass.getByTestId("v3-track-hear")).toHaveCount(0);            // only a track that is taking the mic has it
@@ -161,15 +166,21 @@ test("set_input_monitor: an armed audio track shows Hear, and it flips the track
 
 // ── remove_track ────────────────────────────────────────────────────────────
 
-// NO-V3-UI — V3 has no delete-track control. The v2 spec pinned the confirm gate and the
-// removal; here the command itself: the track goes, and one undo brings it back.
-test("remove_track removes the track, one undo restores it, and an unknown id is refused (NO-V3-UI)", async ({ page }) => {
+// The track right-click menu's red Delete track: no confirm, the track goes, and one ⌘Z
+// brings it back with the same id.
+test("right-click a track, Delete track removes it, one undo restores it, and an unknown id is refused", async ({ page }) => {
   await bootV3(page);
   await expect(page.getByTestId("v3-track")).toHaveCount(3);                 // anti-vacuity baseline
   const bass = row(page, "Bass");
   const id = (await bass.getAttribute("data-track-id"))!;
 
-  expect((await exec(page, "remove_track", { trackId: id })).ok).toBe(true);
+  await bass.locator(".hd").click({ button: "right" });
+  const del = page.getByTestId("v3-context-delete-track");
+  await expect(del).toBeVisible();
+  await expect(del).toHaveClass(/danger/);
+  await del.click();
+  await expectDispatched(page, "remove_track", { trackId: id });
+  await expect(page.getByTestId("v3-context")).toHaveCount(0);
   await expect(page.getByTestId("v3-track")).toHaveCount(2);
   await expect(page.locator(`[data-testid="v3-track"][data-track-id="${id}"]`)).toHaveCount(0);
   expect((await snap(page)).tracks.map((t) => t.id)).not.toContain(id);

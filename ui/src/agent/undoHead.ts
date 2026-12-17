@@ -26,7 +26,7 @@ export const KEEPS_UNDO_HEAD: ReadonlySet<string> = new Set([
   "mp_serialize_track", "mp_serialize_project", "mp_sync_locks",
   // Transport and audition: sound and position — except that a set_transport issued WHILE
   // RECORDING lands the take first (see LANDS_TAKE_WHILE_RECORDING).
-  "set_transport", "audition_file", "stop_audition", "audition_note", "all_notes_off",
+  "set_transport", "audition_file", "stop_audition", "audition_note", "all_notes_off", "preview_scale",
   // Device / engine preferences (TransactionSafe.h: NonUndoable).
   "set_metronome", "set_key", "set_count_in", "set_project_settings", "set_record_options",
   "set_input_monitor", "arm_track", "set_audio_device", "retry_audio_device",
@@ -47,6 +47,8 @@ export const KEEPS_UNDO_HEAD: ReadonlySet<string> = new Set([
   // on the Edit's own UndoManager as a new step even when nothing is recording.
   "save", "export_audio", "export_stems",
   "report_issue", "update_issue", "export_issue", "attach_issue_file",
+  // The audio-stall notice's Dismiss: an ack line in the logs dir, no transaction.
+  "dismiss_audio_stall",
   // Multiplayer signalling. store/mp.ts claims the track on every track click; the claim only
   // stamps a logical id (null UndoManager). Deliberately NOT here: mp_commit_track, which
   // store/mp.ts sends every 20 s in a session — it repoints each wave clip to its by-hash copy

@@ -19,6 +19,8 @@ export function targetLabel(context: PadContext): string {
   return context.state?.contributions.find((part) => part.id === id)?.label ?? "no part selected";
 }
 
+/** A `rejected` part exists only in a song recorded before 2026-12-14, when Again muted a
+ *  take instead of deleting it; its clip is still there, so "preserved redo" stays true. */
 export function contributionLabel(part: State["contributions"][number]): string {
   return `${part.label} · ${part.rejected ? "preserved redo" : part.keeper ? "kept" : "preserved"}`;
 }

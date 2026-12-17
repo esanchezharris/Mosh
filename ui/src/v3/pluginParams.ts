@@ -10,9 +10,37 @@ import type { Plugin, PluginParam } from "../types";
 /** Plugins whose row shows every control, in this order (parameter indices). The engine
  *  only ever appends parameters, so the order a person expects is kept here. */
 const FULL_LAYOUTS: Record<string, number[]> = {
-  // Key, Scale, Retune speed, Glide, Amount, Range, Mix, Output, Look-ahead
-  moshAutoTune: [0, 1, 2, 7, 3, 4, 5, 6, 8],
+  // Key, Scale, Detune, Retune speed, Glide, Amount, Range, Mix, Output, Look-ahead.
+  // Detune sits with Key and Scale: all three say WHERE the voice is tuned to (and a preset
+  // leaves all three alone); the rest say how it gets there.
+  moshAutoTune: [0, 1, 9, 2, 7, 3, 4, 5, 6, 8],
 };
+
+/** Controls that run both ways from a middle that means "off", by plugin type and parameter
+ *  index: the physical distance to each end, in whole steps of one unit (AutoTune's Detune:
+ *  100 cents each way). The row's slider fills from the middle, an arrow key is one unit, a
+ *  drag catches on the middle, and a double click goes back to it. */
+const CENTRED: Record<string, Record<number, number>> = {
+  moshAutoTune: { 9: 100 },
+};
+
+/** How far a centred control runs each way, in its own units, or null for any other one. */
+export function centredLimit(type: string, paramIndex: number): number | null {
+  return CENTRED[type]?.[paramIndex] ?? null;
+}
+
+/** A centred control's whole-unit amount (0 in the middle) for its 0-1 value, and back. */
+export const centredAmount = (value: number, limit: number): number => {
+  const v = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0.5;
+  return Math.round((v * 2 - 1) * limit) || 0;   // never -0
+};
+export const centredValue = (amount: number, limit: number): number =>
+  (Math.min(limit, Math.max(-limit, Math.round(amount))) + limit) / (2 * limit);
+
+/** What a DRAGGED centred slider lands on: within two units of the middle is the middle.
+ *  The row is narrow enough that a pixel is more than one unit, so without this 0 could not
+ *  be hit on purpose. The arrow keys still reach every unit. */
+export const centredDrag = (amount: number): number => (Math.abs(amount) <= 2 ? 0 : amount);
 
 /** True when the row shows every control with unit read-outs (it needs a wider value column). */
 export function showsEveryParam(plugin: Plugin): boolean {

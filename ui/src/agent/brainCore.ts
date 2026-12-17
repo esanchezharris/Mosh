@@ -73,8 +73,8 @@ export function buildSystemPrompt(
  *  retrieveContext() behind the `agentMemory` settings flag; omitted ⇒ no change to
  *  this function's prior (pre-M2) behavior. */
 export function systemPrompt(snap: Snapshot | null, query?: string, memory?: string): string {
-  const knowledge = query ? knowledgePromptSection(retrieveCards(query)) : "";
   const missing = unavailableAgentCommands(snap);
+  const knowledge = query ? knowledgePromptSection(retrieveCards(query, { unavailable: missing })) : "";
   const catalog = missing.size > 0 ? commandCatalogPrompt(missing) : undefined;
   return buildSystemPrompt(DEFAULT_RULES, snap, catalog, knowledge, memory);
 }

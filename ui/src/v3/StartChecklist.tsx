@@ -10,21 +10,27 @@ import { SilhouetteWave } from "./waves/SilhouetteWave";
 import { InputMeter } from "./InputMeter";
 import { dropDrumBeat } from "./beats";
 import {
-  AUTOTUNE_KEYS, AUTOTUNE_SCALES, CHECK_ITEMS, beatClipOf, beatDone, checklistSettled, firstOpenItem, hasOwnChain,
-  itemStates, micLaneOf, pickBackingTrack, repairTarget, resolveIds, setKeyArgs, songReady, tempoStillConfirmed, trackById,
+  AUTOTUNE_KEYS, AUTOTUNE_SCALES, CHECK_ITEMS, beatClipOf, beatDone, checklistSettled, customPresetOf, firstOpenItem, hasOwnChain,
+  hasTuner, itemStates, micLaneOf, pickBackingTrack, repairTarget, resolveIds, sameVoice, songReady, tempoStillConfirmed, trackById,
   voiceBlocker, voicePresetOf,
   type AutoTuneScale, type CheckChoice, type CheckKey, type MicState,
 } from "./startFlow";
 import { useStartMemory } from "./startMemory";
-import { createRecordingSong, friendlyError, speakerGuard, startIO, startRun } from "./startSong";
+import { createRecordingSong, friendlyError, startIO, startRun } from "./startSong";
+import { heardMonitorOf, requestHearOn, speakerGuard } from "./speakerGuard";
+import { useSelfDismissingNote } from "./noteCountdown";
 import { micFromEngineError, micFromPermission, type MicReport } from "./micCheck";
+import { AUDIO_FILTERS, DROP_CAP_BYTES, formatBpm, importBeat, loopBeat, type BeatSource } from "./beatImport";
+import { acceptSuggestion, analyseBeat, proposeBeat, sessionVoiceKey } from "./beatSuggest";
+import { listenToBeat, setBeatIntake } from "./beatSuggestStore";
+import { hearScale, sameScaleKey, scaleTransportStopped, stopScale, storeScaleIO, useScalePreview } from "./scalePreview";
 import {
-  AUDIO_FILTERS, DROP_CAP_BYTES, confirmTempo, detectBpm, doubleBpm, formatBpm, halveBpm, importBeat,
-  proposeTempo, clampBpm, type BeatSource,
-} from "./beatImport";
+  BeatSuggestForm, BeatSuggestLine, CHECK_BEAT_IDS, beatFormKey, readBeatForm, type BeatFormValue,
+} from "./BeatSuggestForm";
 import { pairingView } from "./phonePairing";
 import {
-  DEFAULT_VOCAL_CHAIN, TUNED_VOCAL_CHAIN, findPresetFile, looksLikeSpeakers, setupVocalLoop, switchVocalPreset,
+  DEFAULT_VOCAL_CHAIN, TUNED_VOCAL_CHAIN, defaultPresetFor, listTrackPresets, mirrorLeadChain, outputRouteOf,
+  setupVocalLoop, switchVocalPreset,
 } from "./vocalSetup";
 
 // The first-run checklist: the friends-first way into Mosh for a rapper or singer
@@ -34,10 +40,8 @@ import {
 // commands the rapper could run from the workspace; it adds none. Every edit goes through
 // store.exec (startSong.ts).
 //
-// The song itself (Beat, Lead vocal, Ad-libs) is made by createRecordingSong, at launch
+// The song itself (Recording, Lead vocal, Ad-libs, Beat) is made by createRecordingSong, at launch
 // (RecordingSetup.tsx) or from this panel's "New song".
-
-const KEY_LOOSE = "loose";
 
 const STATE_LABEL: Record<CheckChoice, string> = { todo: "To do", done: "Done", skipped: "Skipped" };
 
@@ -71,6 +75,8 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const memory = useStartMemory();
   const { beat, phone, progress, settingUp, songError, note } = memory;
   const { patchBeat, patchPhone, setItem, setNote } = memory;
+  // "Headphones are back" leaves on its own, like in the workspace notice.
+  useSelfDismissingNote("checklist", note, (gone) => { if (useStartMemory.getState().note === gone) setNote(null); });
   const ids = resolveIds(snapshot, memory.ids);
 
   const [current, setCurrent] = useState<CheckKey | null>(() => firstOpenItem(progress));
@@ -78,10 +84,11 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const [mic, setMic] = useState<MicState>("unknown");
   const [micReport, setMicReport] = useState<MicReport | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [presets, setPresets] = useState<{ clean?: string; tuned?: string } | null>(null);
-  const [tunedOpen, setTunedOpen] = useState(false);
-  const [keyLabel, setKeyLabel] = useState<string>(KEY_LOOSE);
-  const [scale, setScale] = useState<AutoTuneScale>("Major");
+  const [presets, setPresets] = useState<{ clean?: string; tuned?: string; leadDefaultId?: string } | null>(null);
+  // The Beat step's Key and Scale menus once the rapper touched them; until then they show
+  // what was heard (beatFormKey). Not kept in the song memory: the key that was USED is the
+  // song's own (session.key), and that is what everything else reads.
+  const [beatKey, setBeatKey] = useState<Pick<BeatFormValue, "keyLabel" | "scale"> | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [pairRequested, setPairRequested] = useState(false);
   const [pairShownAt, setPairShownAt] = useState<number | null>(null);
@@ -94,9 +101,10 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const recording = !!snapshot.transport?.recording;
   const lead = trackById(snapshot, ids.leadTrackId);
   const lane = micLaneOf(snapshot, ids);
-  const hearingMyself = lane ? lane.monitor !== "off" : false;
+  const laneMonitor = lane ? heardMonitorOf(snapshot, lane.id) : undefined;   // the pair's, when the mic is on the Lead
+  const hearingMyself = laneMonitor !== undefined && laneMonitor !== "off";
   const outputDevice = snapshot.audio?.outputDevice ?? "";
-  const onSpeakers = looksLikeSpeakers(outputDevice);
+  const onSpeakers = outputRouteOf(snapshot.audio) === "speakers";
   const leadOwnChain = hasOwnChain(lead) && voicePresetOf(lead) === "none";
   // The producer's own effects sit on a track that also has a bundled preset: switching
   // would re-insert the new chain ahead of the fader, i.e. AFTER their effects
@@ -149,6 +157,30 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
     return id;
   };
 
+  /** A clip that is now the song's beat: remember it, then one listen for tempo and key
+   *  (detect_clip_analysis: a read, no undo step). A beat that could not be listened to at
+   *  all reads as "couldn't hear": the field still works. */
+  const listenToNewBeat = async (clipId: string, fileName: string) => {
+    // Remember the new clip before detection runs, so nothing in between can lose it.
+    patchBeat({ clipId, fileName, proposal: null, confirmed: false, confirmedBpm: null, adopted: false, skipped: false });
+    await useStore.getState().refresh();
+    const heard = await analyseBeat(listenToBeat, clipId);
+    const proposal = proposeBeat(heard, fileName, useStore.getState().snapshot?.session.tempo ?? 120);
+    patchBeat({ proposal, bpmText: formatBpm(proposal.tempo.bpm) });
+  };
+
+  /** A file the workspace's drop router put on the Beat track while this step is open
+   *  (dropped on the Beat lane, not on this card): it is the beat, where it was dropped. */
+  const adoptBeat = async (clipId: string, fileName: string) => {
+    if (importing.current > 0) return;
+    importing.current += 1;
+    try {
+      await busyWhile(async () => { setNote(null); await listenToNewBeat(clipId, fileName); });
+    } finally {
+      importing.current -= 1;
+    }
+  };
+
   const addBeat = async (source: BeatSource, fileName: string) => {
     // One beat at a time. Buttons are disabled while busy, but a DROP is not a button: two
     // overlapping imports would stack both beats at bar 1.
@@ -168,18 +200,20 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
         const previous = remembered ?? beatClipOf(fresh, { ...m.ids, backingTrackId: beatTrackId }, m.beat)?.id ?? null;
         const added = await importBeat(startRun, source, beatTrackId, previous);
         if (!added.ok || !added.clipId) { setNote(added.error ? `Couldn't add that beat: ${added.error}` : "Couldn't add that beat."); return; }
-        // Remember the new clip before detection runs, so nothing in between can lose it.
-        patchBeat({ clipId: added.clipId, fileName, proposal: null, confirmed: false, confirmedBpm: null, adopted: false, skipped: false });
-        await useStore.getState().refresh();
-        const detected = await detectBpm(startRun, added.clipId);
-        const proposal = proposeTempo(detected, fileName, useStore.getState().snapshot?.session.tempo ?? 120);
-        patchBeat({ proposal, bpmText: formatBpm(proposal.bpm) });
+        await listenToNewBeat(added.clipId, fileName);
         setNote(added.error);   // null, or "the old one is still there"
       });
     } finally {
       importing.current -= 1;
     }
   };
+
+  // The latest addBeat / adoptBeat, for callers registered once (the sample browser's
+  // hand-over, the drop router's landing on the Beat lane).
+  const addBeatRef = useRef(addBeat);
+  addBeatRef.current = addBeat;
+  const adoptBeatRef = useRef(adoptBeat);
+  adoptBeatRef.current = adoptBeat;
 
   const chooseBeat = async () => {
     const picked = await pickFiles({ title: "Choose a beat", filters: AUDIO_FILTERS });
@@ -199,34 +233,88 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
     // addBeat is stable enough for a drop: it reads everything it needs from the stores.
   }, []);   // eslint-disable-line react-hooks/exhaustive-deps
 
-  // While the Beat item is open, a file dropped ANYWHERE on the workspace is the beat: it
-  // lands on the Beat track at bar 1 and its tempo is read. With the item closed (or the
-  // checklist gone) a drop is the workspace's ordinary import again.
+  // While the Beat item is open, a file dropped on THIS PANEL is the beat: it lands on the
+  // Beat track at bar 1 and its tempo and key are read. Only the Beat card lights; the
+  // workspace's full-window veil stays away. A file dropped on the arrangement lands where
+  // it is dropped (the workspace's router); one dropped on the Beat lane is still read here
+  // as the beat (adoptBeat). With the item closed (or the checklist gone) every drop is the
+  // workspace's ordinary import again.
   const beatOpen = current === "beat" && !!lead;
   useEffect(() => {
     if (!beatOpen) return;
-    const clear = setFileDropIntercept(recording ? () => setNote("Stop the take first.") : dropBeat);
-    const enter = (e: DragEvent) => { if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) setDragging(true); };
+    const clear = setFileDropIntercept(recording ? () => setNote("Stop the take first.") : dropBeat,
+      { zone: (t) => !!t?.closest('[data-testid="v3-checklist"]'), hidesVeil: true });
+    // The sample browser's Import and a row dragged out of it are the beat too (they are
+    // not OS drops, so the intercept above never sees them).
+    const clearIntake = setBeatIntake(recording
+      ? () => setNote("Stop the take first.")
+      : (file, fileName) => addBeatRef.current({ kind: "path", file }, fileName),
+    recording ? undefined : (clipId, fileName) => adoptBeatRef.current(clipId, fileName));
+    // The card lights while a file drag is over the checklist, where it takes the drop; over
+    // the arrangement the drop is the workspace's and its veil names the lane instead.
+    const overChecklist = (e: DragEvent) => {
+      const files = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+      const target = e.target instanceof Element ? e.target : null;
+      setDragging(files && !!target?.closest('[data-testid="v3-checklist"]'));
+    };
     const leave = (e: DragEvent) => { if (!e.relatedTarget) setDragging(false); };
-    window.addEventListener("dragenter", enter);
+    window.addEventListener("dragenter", overChecklist);
+    window.addEventListener("dragover", overChecklist);
     window.addEventListener("dragleave", leave);
     window.addEventListener("drop", leave);
     return () => {
       clear();
+      clearIntake();
       setDragging(false);
-      window.removeEventListener("dragenter", enter);
+      window.removeEventListener("dragenter", overChecklist);
+      window.removeEventListener("dragover", overChecklist);
       window.removeEventListener("dragleave", leave);
       window.removeEventListener("drop", leave);
     };
   }, [beatOpen, recording, dropBeat, setNote]);
 
+  // A new beat, or a new listen to it, starts the key menus from what was heard again.
+  useEffect(() => { setBeatKey(null); }, [beat.clipId, beat.proposal]);
+  const beatConfirmed = tempoStillConfirmed(snapshot, beat);
   // A blank or non-numeric field is NOT 0 → 40 BPM: it is "not typed yet". The Use button
   // is disabled then, and anything that needs a number falls back to the session tempo.
-  const typedBpm = Number(beat.bpmText);
-  const bpmTyped = beat.bpmText.trim() !== "" && Number.isFinite(typedBpm) && typedBpm > 0;
-  const bpmValue = clampBpm(bpmTyped ? typedBpm : (snapshot.session.tempo ?? 120));
-  const setBpm = (bpm: number) => patchBeat({ bpmText: formatBpm(clampBpm(bpm)), confirmed: false, confirmedBpm: null });
-  const beatConfirmed = tempoStillConfirmed(snapshot, beat);
+  // Once the beat is confirmed the menus show the song's key: what was accepted (in the
+  // pop-up or here), not what was heard.
+  const beatForm: BeatFormValue = {
+    bpmText: beat.bpmText, ...(beatKey ?? beatFormKey(beat.proposal, snapshot.session.key, { confirmed: beatConfirmed })),
+  };
+  const { bpm: bpmValue, key: chosenKey } = readBeatForm(beatForm, snapshot.session.tempo ?? 120);
+  /** Any edit of the form brings "Use …" back: what was confirmed is no longer what it says. */
+  const editBeatForm = (patch: Partial<BeatFormValue>) => {
+    const { bpmText, ...key } = patch;
+    if (bpmText !== undefined) patchBeat({ bpmText, confirmed: false, confirmedBpm: null });
+    if (Object.keys(key).length > 0) {
+      setBeatKey({ keyLabel: beatForm.keyLabel, scale: beatForm.scale, ...key });
+      if (beat.confirmed) patchBeat({ confirmed: false, confirmedBpm: null });
+    }
+  };
+  const songKey = sessionVoiceKey(snapshot.session.key);
+
+  // "▶ Hear the scale" (scalePreview.ts): the chosen key's scale once over the beat. It plays
+  // alongside "Hear it with the click"; with the transport stopped it starts the beat, and
+  // stops it again afterwards.
+  const hearingScale = useScalePreview((s) => (s.hearing?.owner === "checklist" ? s.hearing : null));
+  const [scaleNote, setScaleNote] = useState<string | null>(null);
+  const startScale = () => {
+    if (!beatClip || !chosenKey) return;
+    void hearScale(storeScaleIO, "checklist", { key: chosenKey, clipId: beatClip.id, clipStart: beatClip.start, bpm: bpmValue })
+      .then(setScaleNote);
+  };
+  const toggleScale = () => { if (hearingScale) void stopScale(storeScaleIO, "checklist"); else startScale(); };
+  const chosenKeySig = chosenKey ? `${chosenKey.tonic}/${chosenKey.mode}` : "";
+  useEffect(() => {
+    if (!hearingScale) return;
+    if (!chosenKey) { void stopScale(storeScaleIO, "checklist"); return; }
+    if (!sameScaleKey(hearingScale.key, chosenKey)) startScale();
+  }, [chosenKeySig]);   // eslint-disable-line react-hooks/exhaustive-deps
+  // The live transport (see BeatSuggestModal): the snapshot's misses a TopBar or Space stop.
+  const transportPlaying = useStore((s) => s.transport.playing);
+  useEffect(() => { if (!transportPlaying && hearingScale) scaleTransportStopped(); }, [transportPlaying]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const stopPreview = async () => {
     if (!previewing && metronomeBefore.current === null) return;
@@ -240,6 +328,8 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   const togglePreview = () => busyWhile(async () => {
     if (previewing) { await stopPreview(); return; }
     if (!beatClip) return;
+    // A scale that started the transport would stop it again when it ends, under the click.
+    await stopScale(storeScaleIO, "checklist");
     metronomeBefore.current = !!useStore.getState().snapshot?.session.metronome;
     await startRun("set_tempo", { bpm: bpmValue });
     await startRun("set_transport", { loop: true, loopStart: beatClip.start, loopEnd: beatClip.start + beatClip.length });
@@ -248,12 +338,24 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
     setPreviewing(true);
   });
 
-  const useTempo = () => busyWhile(async () => {
+  // "Use 88 BPM, F minor": the same Accept the first-beat pop-up runs (acceptSuggestion):
+  // the tempo and the tuner's Key/Scale on Lead and Takes as ONE undo step, then the song's
+  // key. The checklist also loops the beat (machine state, not an undo step).
+  // After "Hear it with the click" the tempo is already set, as its own undo step, so this
+  // one then holds only the tuner: tempo and tuner are two ⌘Z apart in that case.
+  const useSuggestion = () => busyWhile(async () => {
     if (!beatClip) return;
+    await stopScale(storeScaleIO, "checklist");
     await stopPreview();
-    const error = await confirmTempo(startRun, bpmValue, beatClip);
-    if (error) { setNote(friendlyError("set_tempo", error)); return; }
-    patchBeat({ confirmed: true, confirmedBpm: clampBpm(bpmValue), adopted: false });
+    const accepted = await acceptSuggestion({ run: startRun, snapshot: () => useStore.getState().snapshot },
+      { bpm: bpmValue, key: chosenKey, ids });
+    if (!accepted.ok) { setNote(friendlyError("set_tempo", accepted.error ?? undefined)); return; }
+    const loopError = await loopBeat(startRun, beatClip);
+    if (loopError) { setNote(friendlyError("set_transport", loopError)); return; }
+    patchBeat({ confirmed: true, confirmedBpm: bpmValue, adopted: false });
+    if (accepted.skipped.length > 0) {
+      setNote(`${accepted.skipped.join(" and ")} ${accepted.skipped.length > 1 ? "are" : "is"} frozen, so the tuning there kept its key. Unfreeze, then set the key under Voice.`);
+    }
     setItem("beat", "done");
     advanceFrom("beat");
   });
@@ -262,9 +364,11 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
   // project swap) restores the click and stops the loop too. The saved click lives in a
   // ref the cleanup can still read.
   useEffect(() => {
+    if (current !== "beat") { setScaleNote(null); void stopScale(storeScaleIO, "checklist"); }
     if (current !== "beat" && (previewing || metronomeBefore.current !== null)) void stopPreview();
   }, [current]);   // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => {
+    void stopScale(storeScaleIO, "checklist");
     const saved = metronomeBefore.current;
     if (saved === null) return;
     metronomeBefore.current = null;
@@ -314,8 +418,9 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
     if (current !== "voice") return;
     void checkMic();
     void (async () => {
-      const [clean, tuned] = await Promise.all([findPresetFile(startIO, DEFAULT_VOCAL_CHAIN), findPresetFile(startIO, TUNED_VOCAL_CHAIN)]);
-      setPresets({ clean, tuned });
+      const listed = await listTrackPresets(startIO);
+      const fileOf = (stem: string) => listed.find((p) => p.name === stem)?.file;
+      setPresets({ clean: fileOf(DEFAULT_VOCAL_CHAIN), tuned: fileOf(TUNED_VOCAL_CHAIN), leadDefaultId: defaultPresetFor(listed, "lead")?.id });
     })();
   }, [current, ids.leadTrackId]);   // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -335,32 +440,43 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
     const keyLabelNow = AUTOTUNE_KEYS[Math.round(Math.min(1, Math.max(0, keyParam.value)) * (AUTOTUNE_KEYS.length - 1))];
     return keyLabelNow ? { keyLabel: keyLabelNow, scale: scaleLabel } : null;
   };
-  /** Opening the Tuned card starts from the key the tuner already has, so "Update the key"
-   *  or a Fix never erases it with the default. */
-  const openTuned = () => {
-    const tunerKey = currentTunerKey();
-    if (tunerKey) { setKeyLabel(tunerKey.keyLabel); setScale(tunerKey.scale); }
-    setTunedOpen(true);
-  };
-
+  // Tuned Lead takes the song's key (the Beat step sets it, on every tuner on Lead and
+  // Takes), else the key the tuner already has, else none (C Chromatic: loose). The Voice
+  // step has no key picker of its own (owner, 2026-12-14): the Beat step is where the key
+  // is chosen and changed.
   const switchVoice = (to: "clean" | "tuned", keep?: { keyLabel: string; scale: AutoTuneScale } | null) => busyWhile(async () => {
     if (!ids.leadTrackId) return;
     const key = to !== "tuned" ? undefined
-      : keep ? keep
-        : keyLabel !== KEY_LOOSE ? { keyLabel, scale } : { keyLabel: "C", scale: "Chromatic" as const };
+      : keep ?? sessionVoiceKey(useStore.getState().snapshot?.session.key) ?? currentTunerKey() ?? { keyLabel: "C", scale: "Chromatic" as const };
     const r = await switchVocalPreset(startIO, { leadId: ids.leadTrackId, takesId: ids.takesTrackId, to, key });
     if (!r.ok) { setNote(r.error); return; }
-    const keyArgs = key ? setKeyArgs(key.keyLabel, key.scale) : null;
-    if (keyArgs) await startRun("set_key", keyArgs);
     setNote(to === "tuned" ? "Tuned Lead is on your voice." : "Clean Lead is on your voice.");
-    if (to === "tuned") setTunedOpen(false);
+  });
+
+  /** The Takes lane lost step with a Lead that carries the singer's own preset: put the
+   *  Lead's preset on it (apply replaces the one there), with the Lead's Key and Scale. */
+  const mirrorOwnPreset = () => busyWhile(async () => {
+    if (!ids.leadTrackId || !ids.takesTrackId) return;
+    const said = await mirrorLeadChain(startIO, ids.leadTrackId, ids.takesTrackId, snapshot, { replace: true });
+    if (said) setNote(said);
   });
 
   const toggleHearMyself = () => busyWhile(async () => {
     if (!lane) return;
-    const target = hearingMyself ? "off" : "automatic";
-    if (target === "automatic" && onSpeakers) speakerGuard.markOverride();
-    await startIO.setMonitor(lane.id, target);
+    // The singer's own choice: the guard no longer owns this lane's mute. Turning it ON goes
+    // through requestHearOn (speakerGuard.ts): over speakers it switches back to the chosen
+    // output when that is plugged in, else it asks for a second click before feeding them.
+    if (hearingMyself) {
+      speakerGuard.userToggled(lane.id, false);
+      await startIO.setMonitor(lane.id, "off");
+      return;
+    }
+    const said = await requestHearOn(lane.id, {
+      snapshot: () => useStore.getState().snapshot,
+      exec: (command, args) => useStore.getState().exec(command, args ?? {}),
+      turnOn: async (trackId) => { await startIO.setMonitor(trackId, "automatic"); },
+    });
+    if (said.note) setNote(said.note);
   });
 
   const confirmVoice = () => {
@@ -431,9 +547,13 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
 
   // ── layout ────────────────────────────────────────────────────────────────────────
   const leadPreset = voicePresetOf(lead);
-  const lanePreset = lane && lane.id !== lead?.id ? voicePresetOf(lane) : leadPreset;
-  const needsFix = leadPreset === "lost-tuner" || leadPreset === "stacked" || leadPreset === "mixed"
-    || (lanePreset !== leadPreset && (leadPreset === "clean" || leadPreset === "tuned"));
+  const ownPreset = customPresetOf(lead);
+  const laneOutOfStep = (leadPreset === "clean" || leadPreset === "tuned" || leadPreset === "custom") && !sameVoice(lead, lane);
+  const needsFix = leadPreset === "lost-tuner" || leadPreset === "stacked" || leadPreset === "mixed" || laneOutOfStep;
+  const leadTuned = hasTuner(lead);
+  // What the tuner on the Lead is set to, said plainly; the key itself is changed under Beat.
+  const tunerKeyNow = leadTuned ? currentTunerKey() : null;
+  const tunerFromBeat = !!tunerKeyNow && !!songKey && tunerKeyNow.keyLabel === songKey.keyLabel && tunerKeyNow.scale === songKey.scale;
   const loopBlock = snapshot.loop?.blockReason ?? "";
   const keptCount = (snapshot.loop?.contributions ?? []).filter((p) => p.keeper).length;
   const newSong = () => { void createRecordingSong().then((made) => { if (made) setCurrent("beat"); }); };
@@ -453,7 +573,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
       <header className="check-top">
         <b>Getting started</b>
         <button type="button" className="icon-x" data-testid="v3-check-dismiss" aria-label="Close getting started"
-          title="Close. File › Getting started brings it back." onClick={() => memory.dismiss()}>×</button>
+          title="Close. Help › Getting Started Checklist brings it back." onClick={() => memory.dismiss()}>×</button>
       </header>
 
       <div className="check-body">
@@ -463,7 +583,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
           <section className="check-card" data-testid="v3-check-song">
             {settingUp ? (
               <p className="set-hint" role="status" data-testid="v3-check-song-busy">
-                Setting up your song: a track for your beat, one for your lead vocal, one for ad-libs.
+                Setting up your song: a Recording lane for your takes, one for your lead vocal, one for ad-libs, and one for your beat.
               </p>
             ) : (
               <>
@@ -500,7 +620,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                     <span className="set-hint">{beat.fileName || beatClip.name}</span>
                   </div>
                 ) : (
-                  <span>Drag a .wav, .mp3 or .aiff anywhere on the window</span>
+                  <span>Drop your beat here</span>
                 )}
               </div>
               <div className="start-actions">
@@ -513,41 +633,24 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
               </div>
 
               {beatClip && (
-                <div className="start-tempo" data-testid="v3-check-tempo">
-                  <p className="start-lead" data-testid="v3-check-tempo-line">
-                    {beatConfirmed
-                      ? <>Your beat is at <b>{formatBpm(beat.confirmedBpm ?? bpmValue)}</b> BPM.</>
-                      : beat.proposal === null
-                        ? <>Still <b>{beat.bpmText || formatBpm(Math.round(snapshot.session.tempo ?? 120))}</b> BPM?</>
-                        : beat.proposal.source === "session"
-                          ? <>Couldn't hear the tempo. Type it; it's often in the file name.</>
-                          : beat.proposal.sure
-                            ? <>Sounds like <b>{formatBpm(beat.proposal.bpm)}</b> BPM.</>
-                            : <>Not sure. Sounds like <b>{formatBpm(beat.proposal.bpm)}</b> BPM?</>}
-                  </p>
-                  <div className="start-actions">
-                    <label className="set-hint start-bpm">
-                      BPM
-                      <input className="field" type="number" min={40} max={240} step={1} data-testid="v3-check-bpm"
-                        value={beat.bpmText} disabled={disabledAll}
-                        onChange={(e) => patchBeat({ bpmText: e.target.value, confirmed: false })} />
-                    </label>
-                    <button type="button" className="btn sm" data-testid="v3-check-bpm-half" disabled={disabledAll}
-                      onClick={() => setBpm(halveBpm(bpmValue))}>÷2</button>
-                    <button type="button" className="btn sm" data-testid="v3-check-bpm-double" disabled={disabledAll}
-                      onClick={() => setBpm(doubleBpm(bpmValue))}>×2</button>
-                  </div>
-                  <div className="start-actions">
+                <BeatSuggestForm ids={CHECK_BEAT_IDS} className="start-tempo" value={beatForm} onChange={editBeatForm}
+                  fallbackTempo={snapshot.session.tempo ?? 120} disabled={disabledAll}
+                  proposal={beat.proposal} onHearScale={toggleScale} hearing={!!hearingScale}
+                  line={beatConfirmed
+                    ? <>Your beat is at <b>{formatBpm(beat.confirmedBpm ?? bpmValue)}</b> BPM.{songKey
+                      ? <> The song's key is <b>{songKey.keyLabel} {songKey.scale.toLowerCase()}</b>.</> : null}</>
+                    : beat.proposal === null
+                      ? <>Still <b>{beat.bpmText || formatBpm(Math.round(snapshot.session.tempo ?? 120))}</b> BPM?</>
+                      : <BeatSuggestLine proposal={beat.proposal} />}
+                  onAccept={beatConfirmed ? undefined : () => void useSuggestion()}
+                  extras={(
                     <button type="button" className={`btn sm${previewing ? " on" : ""}`} data-testid="v3-check-preview"
                       aria-pressed={previewing} disabled={disabledAll && !previewing}
                       onClick={() => void togglePreview()}>{previewing ? "■ Stop" : "▶ Hear it with the click"}</button>
-                    {!beatConfirmed && (
-                      <button type="button" className="btn pri sm" data-testid="v3-check-bpm-confirm" disabled={disabledAll || !bpmTyped}
-                        onClick={() => void useTempo()}>Use {formatBpm(bpmValue)} BPM</button>
-                    )}
-                  </div>
+                  )}>
                   <p className="set-hint">If the click drifts from the beat, try ÷2 or ×2.</p>
-                </div>
+                  {hearingScale && scaleNote && <p className="set-hint" data-testid="v3-check-beat-hear-note">{scaleNote}</p>}
+                </BeatSuggestForm>
               )}
               {states.beat !== "done" && !beatDone(snapshot, ids, beat) && (
                 <button type="button" className="btn ghost sm check-skip" data-testid="v3-check-skip-beat" disabled={disabledAll}
@@ -563,7 +666,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
           {current === "voice" && lead && (
             <div className="check-panel" data-testid="v3-check-voice">
               <p className="set-hint" data-testid="v3-check-voice-say">
-                Put your headphones on and say something. You should hear yourself{leadPreset === "tuned" ? ", tuned" : ""}.
+                Put your headphones on and say something. You should hear yourself{leadTuned ? ", tuned" : ""}.
               </p>
               <div className="start-room" data-testid="v3-check-room">
                 <div className={`start-row${micReport && micReport.problem !== "ok" ? " warn" : ""}`} data-testid="v3-check-mic">
@@ -606,10 +709,19 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                     </p>
                   )}
                   <div className="start-presets" role="radiogroup" aria-label="Vocal sound">
+                    {ownPreset && (
+                      // The singer's own preset is what is on the voice: shown as the
+                      // selected sound. Tuned and Clean below still switch away from it.
+                      <button type="button" role="radio" aria-checked="true" data-testid="v3-check-custom"
+                        data-preset-id={ownPreset.id} className="start-preset sel" disabled={disabledAll}>
+                        <b>{presets?.leadDefaultId === ownPreset.id ? "Your default" : "Your preset"}: {ownPreset.name}</b>
+                        <span className="set-hint">Your own saved chain. Change it from Preset in the mixer.</span>
+                      </button>
+                    )}
                     {presets?.tuned && (
                       <button type="button" role="radio" aria-checked={leadPreset === "tuned"} data-testid="v3-check-tuned"
                         className={`start-preset${leadPreset === "tuned" ? " sel" : ""}`} disabled={disabledAll || leadHasOwnEffects}
-                        onClick={openTuned}>
+                        onClick={() => { if (leadPreset !== "tuned") void switchVoice("tuned"); }}>
                         <b>Tuned Lead</b>
                         <span className="set-hint">Pitch correction that snaps you to the key.</span>
                       </button>
@@ -623,34 +735,28 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
                   </div>
                 </>
               )}
-              {tunedOpen && (
-                <div className="start-key" data-testid="v3-check-key">
-                  <label className="set-hint">Key
-                    <select className="field" data-testid="v3-check-key-root" value={keyLabel} disabled={disabledAll}
-                      onChange={(e) => setKeyLabel(e.target.value)}>
-                      <option value={KEY_LOOSE}>I don't know, keep it loose</option>
-                      {AUTOTUNE_KEYS.map((k) => <option key={k} value={k}>{k}</option>)}
-                    </select>
-                  </label>
-                  {keyLabel !== KEY_LOOSE && (
-                    <label className="set-hint">Scale
-                      <select className="field" data-testid="v3-check-key-scale" value={scale} disabled={disabledAll}
-                        onChange={(e) => setScale(e.target.value as AutoTuneScale)}>
-                        <option value="Major">Major</option>
-                        <option value="Minor">Minor</option>
-                      </select>
-                    </label>
+              {leadTuned && (
+                <p className="set-hint" data-testid="v3-check-voice-key">
+                  {tunerKeyNow
+                    ? <>Tuned to <b>{tunerKeyNow.keyLabel} {tunerKeyNow.scale.toLowerCase()}</b>{tunerFromBeat ? ", from your beat" : ""}.</>
+                    : beatClip
+                      ? <>No key yet, so the tuning stays loose. Set it under Beat.</>
+                      : <>No key yet, so the tuning stays loose. Add a beat to set it.</>}
+                  {/* The key menus live on the Beat item's form, which needs a beat: with none,
+                      the button says so rather than promising a key control that isn't there. */}
+                  {!tunerFromBeat && (
+                    <button type="button" className="btn ghost sm" data-testid="v3-check-voice-key-beat"
+                      onClick={() => setCurrent("beat")}>{beatClip ? "Set the key" : "Add your beat"}</button>
                   )}
-                  <button type="button" className="btn pri sm" data-testid="v3-check-tuned-apply" disabled={disabledAll}
-                    onClick={() => void switchVoice("tuned")}>{leadPreset === "tuned" ? "Update the key" : "Use Tuned Lead"}</button>
-                  <button type="button" className="btn ghost sm" onClick={() => setTunedOpen(false)}>Cancel</button>
-                </div>
+                </p>
               )}
               {needsFix && !leadOwnChain && !leadHasOwnEffects && (
                 <div className="start-warn" role="alert" data-testid="v3-check-fix-chain">
                   Your vocal sound needs a quick fix.
                   <button type="button" className="btn sm" disabled={disabledAll}
                     onClick={() => {
+                      // The singer's own preset on the Lead: bring the Takes lane back to it.
+                      if (leadPreset === "custom") { void mirrorOwnPreset(); return; }
                       // Repair to the preset that is actually there (a doubled Clean chain
                       // stays Clean) and keep the key the tuner already had.
                       const target = repairTarget(lead);
@@ -751,7 +857,7 @@ function ChecklistPanel({ snapshot }: { snapshot: Snapshot }) {
         </label>
         {lead && (
           <button type="button" className="btn ghost sm" data-testid="v3-check-new-song" disabled={disabledAll || mpActive}
-            title={mpActive ? "A shared session keeps its own song" : "A new song with Beat, Lead vocal and Ad-libs tracks"}
+            title={mpActive ? "A shared session keeps its own song" : "A new song with Recording, Lead vocal, Ad-libs and Beat tracks"}
             onClick={newSong}>New song</button>
         )}
       </footer>

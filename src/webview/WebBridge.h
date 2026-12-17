@@ -42,11 +42,22 @@ public:
         run on a worker thread; the apply leg then re-enters commandHandler on the
         message thread with the fetched program attached as args.__prefetchedProgram. */
     void setBeatRecipeFetchHandler (AsyncCommandHandler h) { beatRecipeFetchHandler = std::move (h); }
+    /** The listening half of detect_clip_analysis (decode + tempo + key, about 0.2 s),
+        run on a worker thread. The bridge first resolves the clip to its file through
+        commandHandler with args.__resolveOnly, on the message thread, so locks and the
+        transaction pre-dispatch apply as for any command; only then does this run.
+        It answers with the command's whole result envelope. */
+    using ClipAnalysisWorker = std::function<juce::var (const juce::String& clipId, const juce::String& filePath)>;
+    void setClipAnalysisWorker (ClipAnalysisWorker w) { clipAnalysisWorker = std::move (w); }
     void setSnapshotProvider (SnapshotProvider p) { snapshotProvider = std::move (p); }
     void setRemoteStartHandler (RemoteHandler h) { remoteStartHandler = std::move (h); }
     void setRemoteStopHandler (RemoteHandler h) { remoteStopHandler = std::move (h); }
     void setRemoteStatusProvider (RemoteStatusProvider p) { remoteStatusProvider = std::move (p); }
     void setBrainRuntimeStatusProvider (RuntimeStatusProvider p) { brainRuntimeStatusProvider = std::move (p); }
+    /** The audio-stall notice's "Reveal report" (MoshOps::revealAudioStallReport): shows
+        the pending report in Finder. Not a command; it changes nothing and takes no path
+        from the page. */
+    void setRevealAudioStallReportHandler (RuntimeStatusProvider p) { revealAudioStallReportHandler = std::move (p); }
     /** Owner-driven Local AI switch. The brain no longer starts itself at launch
         (OwnerRuntimeConfig::autoStart defaults false), so these are how it is
         turned on and off during a session. Both return the runtime status. */
@@ -108,11 +119,13 @@ private:
     CommandHandler    commandHandler;
     AsyncCommandHandler asyncCommandHandler;
     AsyncCommandHandler beatRecipeFetchHandler;
+    ClipAnalysisWorker  clipAnalysisWorker;
     SnapshotProvider  snapshotProvider;
     RemoteHandler     remoteStartHandler;
     RemoteHandler     remoteStopHandler;
     RemoteStatusProvider remoteStatusProvider;
     RuntimeStatusProvider brainRuntimeStatusProvider;
+    RuntimeStatusProvider revealAudioStallReportHandler;
     RuntimeStatusProvider brainRuntimeStartHandler;
     RuntimeStatusProvider brainRuntimeStopHandler;
     RuntimeStatusProvider aiToolsStatusProvider;

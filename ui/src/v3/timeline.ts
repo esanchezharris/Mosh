@@ -58,6 +58,48 @@ export function sectionBox(section: BeatSpan, tempo: number | undefined, pxPerSe
 
 
 
+// ── start marker + playhead drags (friends round 2) ───────────────────────────────────────
+// The start marker is where play starts and where Stop returns (the engine's insert marker,
+// transport.startMarker). Both it and the green playhead can be dragged; each drag is ONE
+// set_transport on release (plus throttled seeks while dragging the playhead during play).
+
+export type ScrubKind = "playhead" | "marker";
+
+/** The set_transport args a drag of `kind` to `sec` sends, or null when it may not move:
+ *  - recording: nothing moves (a take's start is not dragged mid-take);
+ *  - stopped, either handle: {position} (playhead and marker move together, so "play starts
+ *    here" stays true);
+ *  - playing, the playhead: {position, keepMarker} (playback jumps; Stop still returns to the
+ *    marker);
+ *  - playing, the marker: {marker} (only the return point moves; playback carries on). */
+export function scrubArgs(kind: ScrubKind, t: { playing: boolean; recording: boolean }, sec: number): Record<string, unknown> | null {
+  if (t.recording) return null;
+  const at = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  if (!t.playing) return { position: at };
+  return kind === "playhead" ? { position: at, keepMarker: true } : { marker: at };
+}
+
+/** The marker's position to draw: the engine's `startMarker` when it sends one, else the
+ *  playhead (an older backend: when stopped, play starts at the playhead). */
+export function startMarkerSec(t: { position: number; startMarker?: number }): number {
+  return Math.max(0, t.startMarker ?? t.position);
+}
+
+/** The start marker from the keyboard (it is a focusable slider): Left / Right move it one
+ *  grid step (`step`, seconds), Home puts it at the start. Other keys: null (not handled).
+ *  The result goes through scrubArgs like a drag, so it is refused while recording. */
+export function markerKeyTarget(key: string, sec: number, step: number): number | null {
+  const s = Number.isFinite(step) && step > 0 ? step : 0;
+  if (key === "Home") return 0;
+  if (key === "ArrowRight" && s > 0) return Math.max(0, sec) + s;
+  if (key === "ArrowLeft" && s > 0) return Math.max(0, Math.max(0, sec) - s);
+  return null;
+}
+
+/** Seeks a playhead drag sends WHILE playing, at most one per this many ms (~10 Hz): every
+ *  set_transport is a synchronous command plus a log line, so never one per pointermove. */
+export const SCRUB_SEEK_MS = 100;
+
 /** A ruler click at lane-relative `x` → session seconds at this zoom (clamped at the start). */
 export function secondsAtLaneX(x: number, pxPerSec: number): number {
   return Math.max(0, x / pxPerSec);
@@ -92,10 +134,11 @@ export function clipBeats(box: TimeBox, tempo: number | undefined): { startBeat:
 // no grid of their own (owner decision: content only, as in Logic / Ableton).
 
 /** What the grid shows at this zoom: beat marks (and their ".2 .3 .4" labels) only when a beat
- *  is at least 20 px, and bars thinned to every 2nd or 4th when a bar gets narrower than 48 px. */
-export function gridDensity(beatPx: number): { beats: boolean; barStep: 1 | 2 | 4 } {
+ *  is at least 20 px, and bars thinned (every 2nd, 4th, 8th, 16th) so drawn bars and their
+ *  numbers stay at least 48 px apart. */
+export function gridDensity(beatPx: number): { beats: boolean; barStep: 1 | 2 | 4 | 8 | 16 } {
   const barPx = beatPx * 4;
-  return { beats: beatPx >= 20, barStep: barPx >= 48 ? 1 : barPx * 2 >= 48 ? 2 : 4 };
+  return { beats: beatPx >= 20, barStep: ([1, 2, 4, 8] as const).find((n) => barPx * n >= 48) ?? 16 };
 }
 
 export type GridMark = { beat: number; x: number; bar: boolean; barNo: number };

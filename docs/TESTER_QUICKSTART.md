@@ -53,9 +53,10 @@ Mac's built-in mic is fine to start.
    microphone: choose **OK**. (If you chose Don't Allow by mistake, the Voice step tells you
    how to turn it back on.)
 2. **Your beat.** Drag your beat file onto the page, or click **Choose a file…**. Mosh listens
-   for the tempo and says something like *"Sounds like 88 BPM."* Click **▶ Hear it with the
-   click**: if the click drifts away from the beat, try **÷2** or **×2**, or type the BPM
-   (it's often in the file name). Then click **Use 88 BPM** and **Next**. No beat handy?
+   for the tempo and the key and says something like *"Suggested: 88 BPM, F minor."* Click
+   **▶ Hear it with the click**: if the click drifts away from the beat, try **÷2** or **×2**,
+   or type the BPM (it's often in the file name). If the key is wrong, pick the right one, or
+   **No key**. Then click **Use 88 BPM, F minor** and **Next**. No beat handy?
    **Use a drum beat**.
 3. **Your voice.** **Clean Lead** is already on: your voice cleaned up and evened out. Pick
    **Tuned Lead** if you want pitch correction; choose your song's key if you know it, or

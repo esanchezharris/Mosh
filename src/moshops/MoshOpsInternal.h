@@ -9,6 +9,7 @@
 // its own TU's anonymous namespace. Bodies are verbatim moves (plus the
 // `inline` keyword) — never duplicated.
 
+#include "plugins/hosting/sandbox/Sandbox.h"
 #include <tracktion_engine/tracktion_engine.h>
 #include <juce_data_structures/juce_data_structures.h>
 #include "state/Ids.h"
@@ -335,6 +336,7 @@ namespace mosh
         // effectiveBuiltinType/builtinCreationXmlType below for the two-way translation.
         { "highpass",     "High-Pass Filter",      "Filter",     false },
         { "softclip",     "Soft Clipper",          "Dynamics",   false },
+        { "moshGate",     "Mosh Gate",             "Dynamics",   false },
     };
 
     inline const BuiltinSpec* findBuiltin (const juce::String& type)
@@ -413,6 +415,11 @@ namespace mosh
         // plugin's `catalogId` against the resolved `plugin_by_name` binding's identity.
         // Missing/absent catalogId on a plugin fails that predicate closed, by construction.
         o.setProperty ("catalogId", PluginHost::idFor (plugin.desc));
+        // Out-of-process hosting (sandbox design §7). Additive and only on a sandboxed
+        // instance: {mode:"helper", state, restarts, dryBlocks, pid}. Absent = in-process,
+        // so every existing payload stays byte-identical.
+        if (const auto sb = sandbox::describe (plugin.getAudioPluginInstance()); sb.isObject())
+            o.setProperty ("sandbox", sb);
     }
 
     // Master-bus plugins — the master plugin list also carries internal utility plugins

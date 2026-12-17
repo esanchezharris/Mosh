@@ -2,6 +2,9 @@
 
 #include <juce_core/juce_core.h>
 
+#include <optional>
+#include <vector>
+
 namespace mosh::recording
 {
 
@@ -82,6 +85,23 @@ inline bool shouldDeferMonitorChange (bool isRecording, bool currentModeDiffersF
     return isRecording && currentModeDiffersFromRequested;
 }
 
+/** The monitor mode the snapshot reports for a track. Monitoring belongs to the input
+    DEVICE, so a track only has one through an input: its own instance first; with none, the
+    mode queued for it (asked for before an input fed it); with nothing queued, the mode of
+    the microphone on its vocal-loop partner lane (the pair is one microphone on one lane at
+    a time -- without this the lane the microphone is NOT on reads the default "automatic"
+    while Hear is off on the other, and the speaker guard and the Booth's switch act on a
+    microphone state that does not exist). Only then the default. */
+template <typename Mode>
+Mode reportedMonitorMode (const std::optional<Mode>& ownInstance, const std::optional<Mode>& queued,
+                          const std::optional<Mode>& pairPartner, Mode whenNothingFeedsIt)
+{
+    if (ownInstance.has_value()) return *ownInstance;
+    if (queued.has_value())      return *queued;
+    if (pairPartner.has_value()) return *pairPartner;
+    return whenNothingFeedsIt;
+}
+
 /** loop_stop is the Booth's and the phone's panic button: it ends WHATEVER is recording. A
     pass the loop started is finalized as a pass (its own transaction, the pass id stamped, a
     Part). Any other recording -- the TopBar Record, an agent's set_transport record -- is
@@ -96,6 +116,38 @@ inline LoopStopRoute loopStopRoute (bool recording, bool passInFlight, bool play
     if (recording)
         return passInFlight ? LoopStopRoute::finalizePass : LoopStopRoute::landTake;
     return playing ? LoopStopRoute::stopPlayback : LoopStopRoute::nothing;
+}
+
+/** AGAIN DELETES THE PASS (friends round 2, 2026-12-14). The loop's last/review ids are
+    preferences that name a pass, written through a null UndoManager, so an Undo never puts
+    them back. Again therefore leaves them naming the pass it deleted, and loop_state reports
+    an id whose pass is not in the song as null: the Booth's and the phone's Keep / Again /
+    Review find no target while the pass is gone, and the same target again the moment an
+    Undo brings the clip back. (Re-pointing them at an older pass, as the first version did,
+    left that older pass -- often a keeper -- as the target after the Undo, so the next Again
+    deleted a keeper.) `passes` is every pass in the song now. */
+struct LoopPassRef { juce::String id; int order = 0; };
+
+inline juce::String loopLiveId (const juce::String& id, const std::vector<LoopPassRef>& passes)
+{
+    if (id.isEmpty())
+        return {};
+    for (const auto& pass : passes)
+        if (pass.id == id)
+            return id;
+    return {};
+}
+
+/** RECORD STARTS WHERE THE PRODUCER PUT THE PLAYHEAD (friends round 2). A Mac seek that
+    moves the insert marker (the ruler, a lane click, to_start, a start-marker drag) also
+    moves the loop's listening start, so the strip's Record, the phone's Put Me In and the
+    Booth all start there. Never while recording (the pass in flight owns the cursor), and
+    only once a loop pair exists (an unpaired project has no cursor to move). A playhead drag
+    while playing that keeps the marker (keepMarker) is not a marker move, so it does not
+    follow: the stop returns to the marker, and the cursor is already there. */
+inline bool loopCursorFollowsSeek (bool recording, bool engaged, bool markerMoved)
+{
+    return markerMoved && engaged && ! recording;
 }
 
 /** loop_stop's receipt: the one sentence the Booth and the phone show. It never says

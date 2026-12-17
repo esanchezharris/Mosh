@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CommandResult } from "../types";
 import {
-  BPM_SURE, bpmFromName, clampBpm, confirmTempo, detectBpm, doubleBpm, formatBpm, halveBpm, importBeat,
+  BPM_SURE, bpmFromName, clampBpm, doubleBpm, formatBpm, halveBpm, importBeat, loopBeat,
   looksLikeAudioName, MAX_BPM, MIN_BPM, proposeTempo, type Exec,
 } from "./beatImport";
 
@@ -59,7 +59,7 @@ describe("proposeTempo", () => {
   });
 
   it("takes detection alone, sure exactly at the BPM_SURE threshold and not below it", () => {
-    expect(proposeTempo({ bpm: 93.27, confidence: BPM_SURE }, "beat.wav", 120)).toEqual({ bpm: 93.3, source: "detected", sure: true });
+    expect(proposeTempo({ bpm: 93.27, confidence: BPM_SURE }, "beat.wav", 120)).toEqual({ bpm: 93.27, source: "detected", sure: true });
     expect(proposeTempo({ bpm: 93, confidence: BPM_SURE - 0.01 }, "beat.wav", 120)).toEqual({ bpm: 93, source: "detected", sure: false });
   });
 
@@ -72,12 +72,14 @@ describe("proposeTempo", () => {
 });
 
 describe("clampBpm / halve / double / format", () => {
-  it("clamps to 40..240 and rounds to one decimal", () => {
+  it("clamps to 40..240 and keeps 0.01 BPM (a detected tempo that did not snap)", () => {
     expect(clampBpm(10)).toBe(MIN_BPM);
     expect(clampBpm(500)).toBe(MAX_BPM);
     expect(clampBpm(40)).toBe(40);
     expect(clampBpm(240)).toBe(240);
-    expect(clampBpm(93.27)).toBe(93.3);
+    expect(clampBpm(93.27)).toBe(93.27);
+    expect(clampBpm(139.874)).toBe(139.87);
+    expect(clampBpm(139.876)).toBe(139.88);
   });
   it("answers 120 for NaN and infinities", () => {
     expect(clampBpm(Number.NaN)).toBe(120);
@@ -90,10 +92,17 @@ describe("clampBpm / halve / double / format", () => {
     expect(halveBpm(60)).toBe(MIN_BPM);
     expect(doubleBpm(150)).toBe(MAX_BPM);
   });
-  it("shows whole tempos whole and others with one decimal", () => {
+  it("shows whole tempos whole and others with up to two decimals", () => {
     expect(formatBpm(88)).toBe("88");
     expect(formatBpm(93.3)).toBe("93.3");
     expect(formatBpm(87.5)).toBe("87.5");
+    expect(formatBpm(139.87)).toBe("139.87");
+    expect(formatBpm(139.8700001)).toBe("139.87");
+  });
+  it("a detected 139.87 reaches the form text and back unrounded", () => {
+    const p = proposeTempo({ bpm: 139.87, confidence: 0.9 }, "beat.wav", 120);
+    expect(p.bpm).toBe(139.87);
+    expect(Number(formatBpm(p.bpm))).toBe(139.87);
   });
 });
 
@@ -136,6 +145,17 @@ describe("importBeat", () => {
     expect(await importBeat(f.exec, { kind: "path", file: "/corrupt.mp3" }, "B", "c1"))
       .toEqual({ ok: false, clipId: null, error: "invalid audio file" });
     expect(f.commands()).toEqual(["import_clip"]);   // no remove_clip: the old beat stays
+  });
+
+  it("says the Backing track went missing when the engine refuses the trackId ('no track: <id>')", async () => {
+    for (const command of ["import_clip", "import_clip_data"] as const) {
+      const f = fakeExec({ [command]: { ok: false, command, error: "no track: B" } });
+      const source = command === "import_clip" ? { kind: "path" as const, file: "/b.wav" } : { kind: "data" as const, name: "b.wav", dataBase64: "QUJD" };
+      expect(await importBeat(f.exec, source, "B", "c1")).toEqual({
+        ok: false, clipId: null, error: "The Backing track went missing, so the beat wasn't added. Start the song again.",
+      });
+      expect(f.commands()).toEqual([command]);   // nothing landed, so nothing to undo and the old beat stays
+    }
   });
 
   it("tolerates a previous beat that is already gone", async () => {
@@ -194,54 +214,19 @@ describe("importBeat", () => {
   });
 });
 
-describe("detectBpm", () => {
-  it("returns the detected tempo and confidence", async () => {
-    const f = fakeExec({ detect_clip_bpm: { ok: true, command: "detect_clip_bpm", data: { bpm: 88.2, confidence: 0.7 } } });
-    expect(await detectBpm(f.exec, "c1")).toEqual({ bpm: 88.2, confidence: 0.7 });
-    expect(f.calls).toEqual([{ command: "detect_clip_bpm", args: { clipId: "c1" } }]);
-  });
-  it("treats a missing confidence as 0", async () => {
-    const f = fakeExec({ detect_clip_bpm: { ok: true, command: "detect_clip_bpm", data: { bpm: 90 } } });
-    expect(await detectBpm(f.exec, "c1")).toEqual({ bpm: 90, confidence: 0 });
-  });
-  it("is null for a refusal, no answer, a zero or non-numeric bpm, or a throw", async () => {
-    expect(await detectBpm(fakeExec({ detect_clip_bpm: { ok: false, command: "d", data: { bpm: 90 } } }).exec, "c")).toBeNull();
-    expect(await detectBpm(fakeExec({ detect_clip_bpm: null }).exec, "c")).toBeNull();
-    expect(await detectBpm(fakeExec({ detect_clip_bpm: { ok: true, command: "d", data: { bpm: 0, confidence: 1 } } }).exec, "c"))
-      .toBeNull();
-    expect(await detectBpm(fakeExec({ detect_clip_bpm: { ok: true, command: "d", data: { bpm: "90" } } }).exec, "c")).toBeNull();
-    const throwing = fakeExec({ detect_clip_bpm: () => { throw new Error("bridge gone"); } });
-    expect(await detectBpm(throwing.exec, "c")).toBeNull();
-  });
-});
+// Listening to the beat is beatSuggest.ts's analyseBeat (detect_clip_analysis), and "Use N
+// BPM, <key>" is its acceptSuggestion; both are tested in beatSuggest.test.ts.
 
-describe("confirmTempo", () => {
-  it("sets the tempo, then loops the clip, in that order", async () => {
+describe("loopBeat", () => {
+  it("loops the clip end to end and touches nothing else", async () => {
     const f = fakeExec();
-    expect(await confirmTempo(f.exec, 88, { start: 2, length: 10.5 })).toBeNull();
-    expect(f.calls).toEqual([
-      { command: "set_tempo", args: { bpm: 88 } },
-      { command: "set_transport", args: { loop: true, loopStart: 2, loopEnd: 12.5 } },
-    ]);
+    expect(await loopBeat(f.exec, { start: 2, length: 10.5 })).toBeNull();
+    expect(f.calls).toEqual([{ command: "set_transport", args: { loop: true, loopStart: 2, loopEnd: 12.5 } }]);
   });
 
-  it("clamps the tempo it writes", async () => {
-    const f = fakeExec();
-    await confirmTempo(f.exec, 500, { start: 0, length: 4 });
-    expect(f.calls[0]).toEqual({ command: "set_tempo", args: { bpm: MAX_BPM } });
-  });
-
-  it("stops at a refused tempo without touching the loop", async () => {
-    const f = fakeExec({ set_tempo: { ok: false, command: "set_tempo", error: "tempo locked" } });
-    expect(await confirmTempo(f.exec, 88, { start: 0, length: 4 })).toBe("tempo locked");
-    expect(f.commands()).toEqual(["set_tempo"]);
-    expect(await confirmTempo(fakeExec({ set_tempo: null }).exec, 88, { start: 0, length: 4 })).toBe("Couldn't set the tempo");
-  });
-
-  it("reports a refused loop", async () => {
+  it("reports a refused loop in the engine's words, and a dead bridge in ours", async () => {
     const f = fakeExec({ set_transport: { ok: false, command: "set_transport", error: "bad range" } });
-    expect(await confirmTempo(f.exec, 88, { start: 0, length: 4 })).toBe("bad range");
-    expect(f.commands()).toEqual(["set_tempo", "set_transport"]);
-    expect(await confirmTempo(fakeExec({ set_transport: null }).exec, 88, { start: 0, length: 4 })).toBe("Couldn't loop the beat");
+    expect(await loopBeat(f.exec, { start: 0, length: 4 })).toBe("bad range");
+    expect(await loopBeat(fakeExec({ set_transport: null }).exec, { start: 0, length: 4 })).toBe("Couldn't loop the beat");
   });
 });

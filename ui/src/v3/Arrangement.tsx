@@ -1,9 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { flushSync } from "react-dom";
 import { pickFiles, pickSaveFile } from "../bridge";
 import { runAction } from "../menuActions";
 import { useStore } from "../store";
 import { isDrumClip } from "../ui/clipRenderers";
-import { commitClipDrag, type DragPos } from "../ui/clipDrag";
+import { moveClips } from "../clipGroup";
+import { commitClipDrag, rowAt, type DragPos, type RowRect } from "../ui/clipDrag";
 import { classifyClipRegion } from "../interaction/region";
 import { resolveGesture } from "../interaction/gestures";
 import { liveFeel, liveGestureTable } from "../interaction/config";
@@ -11,11 +13,15 @@ import { passedDragThreshold } from "../interaction/feel";
 import { EditorAction as EA, type Mods } from "../interaction/actions";
 import { pushEscapeHandler } from "../hooks/escapeStack";
 import { beatPx, clipBeats, clipBox, gridBeatCount, gridDensity, gridMarks, laneContentPx, secondsAtLaneX, visibleBeatWindow, type GridMark } from "./timeline";
-import { Playhead, RulerMarker } from "./Playhead";
+import { Playhead, RulerMarker, StartMarker } from "./Playhead";
 import { SectionStrip } from "./SectionStrip";
-import { lockOwnerOfTrack } from "../multiplayer/sync";
+import { isMacCtrlClick } from "../platform";
+import { SelectionBox } from "./SelectionBox";
+import { attachTimelineZoom, zoomScrollLeft } from "./timelineZoom";
+import { isTrackLockedByOther, lockOwnerOfTrack } from "../multiplayer/sync";
 import type { Clip, Snapshot, Track } from "../types";
 import { useV3 } from "./shellState";
+import { clipRowHit, type ClipRowHit } from "./clipTrackDrag";
 import { SilhouetteWave } from "./waves/SilhouetteWave";
 import { DrumsClip, MelodyClip } from "./midi/MidiClips";
 import { dropChords, dropDrumBeat } from "./beats";
@@ -23,21 +29,36 @@ import { useAgentTaskLive } from "./agentTask";
 import { IconSnap, IconZoomIn, IconZoomOut } from "./icons";
 import { SNAP_DIVISIONS, type SnapDiv } from "../time";
 import { setInputMonitor } from "./vocalSetup";
-import { speakerGuard } from "./startSong";
+import { isGuardNote, requestHearOn, speakerGuard } from "./speakerGuard";
 import { useStartMemory } from "./startMemory";
+import { LiveTake } from "./LiveTake";
 
-/** The track header's Hear switch: live mic through this track, on or off. Turning it on is
- *  the singer's own choice, so the speaker guard stands down until the output changes. */
+/** The track header's Hear switch: live mic through this track, on or off. Either way it
+ *  is the singer's own choice now, so the speaker guard will not put back what it muted
+ *  here. Turning it ON goes through requestHearOn: over speakers it first switches back to
+ *  the singer's chosen output when that is plugged in, else asks for a second click before
+ *  it feeds the speakers (friends round 2). */
 export async function toggleHearTrack(track: Pick<Track, "id" | "monitor">): Promise<void> {
   const store = useStore.getState();
-  const target = track.monitor === "off" ? "automatic" : "off";
-  if (target === "automatic") {
-    speakerGuard.markOverride();
-    useStartMemory.getState().setNote(null);   // the guard's "Hear myself is off" note is now stale
+  const set = async (trackId: string, target: "off" | "automatic") => {
+    const r = await setInputMonitor(store.exec, trackId, target);
+    if (r.deferred) store.setLastError(`Hear myself turns ${target === "off" ? "off" : "on"} when this take ends.`);
+    else if (!r.ok) store.setLastError(`Hear myself did not change: ${r.reason}`);
+  };
+  if (track.monitor !== "off") {
+    speakerGuard.userToggled(track.id, false);
+    await set(track.id, "off");
+    return;
   }
-  const r = await setInputMonitor(store.exec, track.id, target);
-  if (r.deferred) store.setLastError(`Hear myself turns ${target === "off" ? "off" : "on"} when this take ends.`);
-  else if (!r.ok) store.setLastError(`Hear myself did not change: ${r.reason}`);
+  const said = await requestHearOn(track.id, {
+    snapshot: () => useStore.getState().snapshot, exec: store.exec,
+    turnOn: async (trackId) => {
+      useStartMemory.getState().setNote(null);   // the guard's "Hear myself is off" note is now stale
+      if (isGuardNote(useStore.getState().lastError)) store.setLastError(null);
+      await set(trackId, "automatic");
+    },
+  });
+  if (said.note) store.setLastError(said.note);
 }
 
 const modsOf = (e: { shiftKey?: boolean; altKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }): Mods =>
@@ -46,6 +67,57 @@ const capturePointer = (el: Element, id: number) => { try { (el as HTMLElement).
 const releasePointer = (el: Element, id: number) => { try { (el as HTMLElement).releasePointerCapture(id); } catch { /* no-op */ } };
 const MIN_LEN = 0.05;
 type DragKind = "move" | "trim-l" | "trim-r";
+
+/** A clip being dragged over ANOTHER track's row. Lanes clip their overflow, so the clip
+ *  itself cannot be drawn outside its own lane: the destination row draws this ghost
+ *  instead and the clip dims in place. `refused` is why that row will not take it (then no
+ *  ghost is drawn and letting go moves nothing). Lives in Arrangement's own state: it is a
+ *  pointer gesture's picture, gone on pointer-up, and nothing outside the arrangement reads it. */
+interface ClipGhost {
+  clipId: string;
+  trackId: string;
+  start: number;
+  length: number;
+  name: string;
+  refused?: string;
+}
+/** Several selected clips being dragged: where each is drawn (clip id → start, seconds). Kept
+ *  until the move is in the snapshot, so a half-moved group is never seen. */
+type GroupStarts = ReadonlyMap<string, number>;
+type GroupSetter = Dispatch<SetStateAction<GroupStarts | null>>;
+
+/** The selected clips that move when one of them is dragged, or null when it is dragged
+ *  alone. Clips on a track another person holds stay where they are. */
+function dragGroup(clipId: string): GroupStarts | null {
+  const st = useStore.getState();
+  if (st.selection.size < 2 || !st.selection.has(clipId)) return null;
+  const starts = new Map<string, number>();
+  for (const t of st.snapshot?.tracks ?? [])
+    if (!isTrackLockedByOther(t, st.locksByLogicalId, st.mp.selfPeer))
+      for (const c of t.clips) if (st.selection.has(c.id)) starts.set(c.id, c.start);
+  return starts.size > 1 ? starts : null;
+}
+
+const sameGhost = (a: ClipGhost | null, b: ClipGhost | null): boolean =>
+  a === b || (!!a && !!b && a.clipId === b.clipId && a.trackId === b.trackId && a.start === b.start
+    && a.length === b.length && a.refused === b.refused);
+
+/** The row a dragged clip is over, measured now (rows move when the list scrolls), and
+ *  whether that row takes this clip. Null on the clip's own row, between rows and off the list. */
+function clipRowHitAt(clip: Clip, fromTrackId: string, clientY: number, rowsEl: Element | null): ClipRowHit | null {
+  if (!rowsEl) return null;
+  const rects: RowRect[] = [];
+  for (const el of Array.from(rowsEl.querySelectorAll('[data-testid="v3-track"]'))) {
+    const id = el.getAttribute("data-track-id");
+    if (!id) continue;
+    const r = el.getBoundingClientRect();
+    rects.push({ id, top: r.top, bottom: r.bottom });
+  }
+  const st = useStore.getState();
+  const tracks = st.snapshot?.tracks ?? [];
+  const locked = new Set(tracks.filter((t) => isTrackLockedByOther(t, st.locksByLogicalId, st.mp.selfPeer)).map((t) => t.id));
+  return clipRowHit({ clipType: clip.type, fromTrackId, overTrackId: rowAt(clientY, rects), tracks, lockedTrackIds: locked });
+}
 
 /** requestAnimationFrame, falling back to a macrotask where it doesn't exist (matches
  *  protools/proToolsZoom.ts's deferScroll) — returns a canceller. Used to throttle the
@@ -103,10 +175,10 @@ function TimelineCorner() {
         {SNAP_DIVISIONS.map((d) => <option key={d} value={d}>{DIV_LABEL[d]}</option>)}
       </select>
       <span className="tl-sp" />
-      <button type="button" className="ibtn" title="Zoom out (⌘−)" aria-label="Zoom out" data-testid="v3-zoom-out" onClick={() => zoom("zoom_out")}>
+      <button type="button" className="ibtn" title="Zoom out (⌘−, or pinch)" aria-label="Zoom out" data-testid="v3-zoom-out" onClick={() => zoom("zoom_out")}>
         <IconZoomOut />
       </button>
-      <button type="button" className="ibtn" title="Zoom in (⌘+)" aria-label="Zoom in" data-testid="v3-zoom-in" onClick={() => zoom("zoom_in")}>
+      <button type="button" className="ibtn" title="Zoom in (⌘+, or pinch)" aria-label="Zoom in" data-testid="v3-zoom-in" onClick={() => zoom("zoom_in")}>
         <IconZoomIn />
       </button>
     </div>
@@ -121,10 +193,16 @@ function LaneGrid({ marks }: { marks: GridMark[] }) {
   );
 }
 
-function TrackRow({ track, snapshot, marks, lanePx, pxPerSec }: { track: Track; snapshot: Snapshot; marks: GridMark[]; lanePx: number; pxPerSec: number }) {
+function TrackRow({ track, snapshot, marks, lanePx, pxPerSec, ghost, onGhost, group, onGroup }: {
+  track: Track; snapshot: Snapshot; marks: GridMark[]; lanePx: number; pxPerSec: number;
+  ghost: ClipGhost | null; onGhost: (ghost: ClipGhost | null) => void;
+  group: GroupStarts | null; onGroup: GroupSetter;
+}) {
   const exec = useStore((s) => s.exec);
   const selectedTrackId = useStore((s) => s.selectedTrackId);
-  const recording = useStore((s) => s.transport.recording);
+  // Is a take being recorded onto THIS lane? A boolean on purpose: the take's bins arrive 30
+  // times a second and must re-render only LiveTake, never this row.
+  const recordingHere = useStore((s) => s.transport.recording && (track.armed || !!s.recWave[track.id]));
   const ensurePeaks = useStore((s) => s.ensurePeaks);
   const peaks = useStore((s) => s.peaks);
   const selection = useStore((s) => s.selection);
@@ -132,28 +210,45 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec }: { track: Track; 
   const selfPeer = useStore((s) => s.mp.selfPeer);
   const peers = useStore((s) => s.peers);
   const setContext = useV3((s) => s.setContext);
+  // A file dragged over the window lands HERE if it were dropped now (fileDrop.ts).
+  const dropTarget = useV3((s) => s.dropHover?.target === track.id);
   // Multiplayer: a track a PEER holds is read-only here (the backend lock guard is the
   // authority; this is the badge and the disabled controls, same as ui/Arrange.tsx).
   const lockOwner = lockOwnerOfTrack(track, locks);
   const lockedByOther = lockOwner !== null && lockOwner !== selfPeer;
   const lockName = lockedByOther ? (peers[lockOwner]?.name || lockOwner) : null;
-  const sel = selectedTrackId === track.id;
+  // While the Master row is selected no track shows as selected (store.masterSelected).
+  const sel = useStore((s) => !s.masterSelected) && selectedTrackId === track.id;
   const tempo = snapshot.session.tempo;
   const clips = track.clips.filter((c) => !c.hidden);
   const isMidiTrack = track.type === "midi" || track.type === "drum" || clips.some((c) => c.type === "midi");
+  // A clip dragged here from another row: its ghost, or a refusal mark. Once the snapshot
+  // shows the clip on this track the real clip is drawn and the ghost stands down.
+  const ghostHere = ghost && ghost.trackId === track.id && !clips.some((c) => c.id === ghost.clipId) ? ghost : null;
+  const ghostBox = ghostHere && !ghostHere.refused ? clipBox(ghostHere, pxPerSec) : null;
 
   useEffect(() => {
     for (const c of clips) if (c.type === "wave") ensurePeaks(c.id);
   }, [clips, ensurePeaks]);
 
   return (
-    <div className={`trk${sel ? " sel" : ""}`} data-testid="v3-track" data-track-id={track.id}
-      data-locked-by={lockedByOther ? lockOwner : undefined} data-mute={track.mute || undefined}>
-      <div className="hd">
+    <div className={`trk${sel ? " sel" : ""}${recordingHere ? " recording" : ""}`} data-testid="v3-track" data-track-id={track.id}
+      data-locked-by={lockedByOther ? lockOwner : undefined} data-mute={track.mute || undefined}
+      data-drop-target={dropTarget || undefined}
+      data-clip-drop={ghostHere ? (ghostHere.refused ? "refused" : "ok") : undefined}>
+      {/* The whole header box selects the track, not just the name: the name is a small
+          target and the padding around it looked clickable. The buttons inside (the name, R,
+          HEAR, M, S) keep their own action and nothing else. */}
+      <div className="hd" data-testid="v3-track-header" onClick={(e) => {
+        if ((e.target as Element).closest("button")) return;
+        useStore.getState().setSelectedTrack(track.id);
+        useStore.getState().clearSelection();
+      }}>
         <button type="button" className="track-name" aria-label={`Select track ${track.name}`} aria-pressed={sel}
           onClick={() => { useStore.getState().setSelectedTrack(track.id); useStore.getState().clearSelection(); }}><b>{track.name}</b></button>
         {isMidiTrack ? <span className="midi-tag">MIDI</span> : null}
         {lockName ? <span className="lock" data-testid="v3-track-lock" title={`Locked by ${lockName}`}>{lockName}</span> : null}
+        {recordingHere ? <span className="rec-tag" data-testid="v3-track-rec" title="Recording onto this track"><i className="rec-dot" aria-hidden="true" />REC</span> : null}
         <div className="ctl">
           <button type="button" className={track.armed ? "arm" : ""} aria-label="Arm" disabled={lockedByOther}
             onClick={() => void exec("arm_track", { trackId: track.id, armed: !track.armed })}>R</button>
@@ -171,37 +266,64 @@ function TrackRow({ track, snapshot, marks, lanePx, pxPerSec }: { track: Track; 
             onClick={() => void exec("set_track_solo", { trackId: track.id, solo: !track.solo })}>S</button>
         </div>
       </div>
-      <div className="lane" style={{ width: lanePx }} onClick={() => {
+      <div className="lane" style={{ width: lanePx }} onClick={(e) => {
         useStore.getState().setSelectedTrack(track.id);
         useStore.getState().clearSelection();
+        // A plain click on empty lane also moves the playhead there, snapped like the ruler
+        // (friends round 2: Record then starts where you clicked). Clips stop their own
+        // clicks; nothing moves mid-take or on a modified click.
+        const st = useStore.getState();
+        if (st.transport.recording || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+        const x = e.clientX - e.currentTarget.getBoundingClientRect().left - e.currentTarget.clientLeft;
+        void st.exec("set_transport", { position: st.snapTime(secondsAtLaneX(x, pxPerSec)) });
       }}>
         <LaneGrid marks={marks} />
         {clips.map((clip) => (
           <ClipBody key={clip.id} clip={clip} pxPerSec={pxPerSec} tempo={tempo}
             selected={selection.has(clip.id)}
-            live={!!(recording && track.armed && clip.type === "wave")}
             peaks={peaks[clip.id]}
             editable={!lockedByOther}
+            trackId={track.id}
+            lifted={!!ghost && ghost.clipId === clip.id && !ghost.refused}
+            onGhost={onGhost}
+            groupStart={group?.get(clip.id)}
+            onGroup={onGroup}
             onSelect={() => {
               useStore.getState().setSelectedTrack(track.id);
               useStore.getState().select([clip.id]);
             }}
-            onContext={(x, y, time) => setContext({ x, y, clipId: clip.id, trackId: track.id, time })}
+            onContext={(x, y, time) => setContext({ kind: "clip", x, y, clipId: clip.id, trackId: track.id, time })}
           />
         ))}
+        {/* The take being recorded here, growing. Clips already on an armed lane keep their
+            own colour: only this is drawn live. */}
+        <LiveTake trackId={track.id} armed={!!track.armed} pxPerSec={pxPerSec} />
+        {ghostHere && ghostBox ? (
+          <div className="clip ghost" aria-hidden="true" data-testid="v3-clip-ghost" data-clip-id={ghostHere.clipId}
+            data-clip-start={ghostHere.start} style={{ left: ghostBox.left, width: ghostBox.width }}>
+            <span className="clip-name">{ghostHere.name}</span>
+          </div>
+        ) : null}
       </div>
     </div>
   );
 }
 
 function ClipBody({
-  clip, pxPerSec, tempo, selected, live, peaks, editable = true, onSelect, onContext,
+  clip, pxPerSec, tempo, selected, peaks, editable = true, trackId, lifted = false, onGhost, groupStart, onGroup, onSelect, onContext,
 }: {
   clip: Clip;
+  /** The track this clip is on. */
+  trackId: string;
+  /** Dimmed in place while its ghost sits in another row. */
+  lifted?: boolean;
+  onGhost: (ghost: ClipGhost | null) => void;
+  /** Where this clip is drawn while the group it is in is dragged. */
+  groupStart?: number;
+  onGroup: GroupSetter;
   pxPerSec: number;
   tempo: number | undefined;
   selected: boolean;
-  live: boolean;
   peaks?: [number, number][];
   editable?: boolean;
   onSelect: () => void;
@@ -214,9 +336,13 @@ function ClipBody({
   // (ui/clipDrag.ts): the preview stays until the snapshot lands, or reverts on refusal.
   const [preview, setPreview] = useState<DragPos | null>(null);
   useEffect(() => { setPreview(null); }, [clip.start, clip.length, clip.offset]);
-  const drag = useRef<{ kind: DragKind; startX: number; startY: number; engaged: boolean; orig: DragPos; epoch: number } | null>(null);
+  const drag = useRef<{ kind: DragKind; startX: number; startY: number; engaged: boolean; orig: DragPos; epoch: number; row: ClipRowHit | null;
+    /** Set when a selected clip of several is pressed: a drag moves them all, a click picks this one. */
+    group: GroupStarts | null; groupTo: GroupStarts | null;
+    /** Shift or ⌘ held: the press added this clip, and letting go keeps the rest selected. */
+    additive: boolean } | null>(null);
   const escDispose = useRef<(() => void) | null>(null);
-  const shown = preview ?? { start: clip.start, length: clip.length, offset: clip.offset };
+  const shown = preview ?? { start: groupStart ?? clip.start, length: clip.length, offset: clip.offset };
   const { left, width } = clipBox(shown, pxPerSec);
   // Notes are laid out on the clip's exact beat length (it follows the drag preview too).
   const { lengthBeats } = clipBeats(shown, tempo);
@@ -227,28 +353,37 @@ function ClipBody({
     const rect = e.currentTarget.getBoundingClientRect();
     return Math.max(0, shown.start + (e.clientX - rect.left) / pxPerSec);
   };
-  const cancelDrag = () => { drag.current = null; setPreview(null); escDispose.current?.(); escDispose.current = null; };
+  const cancelDrag = () => { drag.current = null; setPreview(null); onGhost(null); onGroup(null); escDispose.current?.(); escDispose.current = null; };
+
+  // The clip can go away under the drag (Delete, undo, a friend, another song): no
+  // pointer-up reaches it then, and what it was showing for the others must go with it.
+  useEffect(() => () => { if (drag.current) cancelDrag(); }, []);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const onDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    if (e.button !== 0 || !editable) return;
+    if (e.button !== 0 || !editable || isMacCtrlClick(e)) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const localX = e.clientX - rect.left;
-    const edgePx = liveFeel().edgeGrabPx;
+    // A clip drawn narrow (a whole song zoomed into the window) keeps a middle to move it by:
+    // the trim zones never take more than a quarter each.
+    const edgePx = Math.min(liveFeel().edgeGrabPx, rect.width / 4);
     const region = classifyClipRegion({ x: localX, y: e.clientY - rect.top, width: rect.width, height: rect.height, edgeGrabPx: edgePx, headerPx: 0 });
     const mods = modsOf(e);
     const table = liveGestureTable();
     const clickAction = resolveGesture(table, { region, gesture: "click", mods, tool: "move" });
     const dragAction = resolveGesture(table, { region, gesture: "drag", mods, tool: "move" });
-    if (clickAction === EA.SELECT) onSelect();
-    else if (clickAction === EA.ADDITIVE_SELECT) useStore.getState().select([clip.id], true);
+    const additive = clickAction === EA.ADDITIVE_SELECT;
+    if (additive) useStore.getState().select([clip.id], true);
+    const group = additive || clickAction === EA.SELECT ? dragGroup(clip.id) : null;
+    if (clickAction === EA.SELECT && !group) onSelect();
     let kind: DragKind | null = null;
     if (dragAction === EA.MOVE) kind = "move";
     else if (dragAction === EA.TRIM || dragAction === EA.STRETCH) kind = localX <= edgePx ? "trim-l" : "trim-r";
+    if (!kind && group && !additive) onSelect();
     if (!kind) return;            // e.g. a table whose body drag is a time selection — V3 has no range band
     capturePointer(e.currentTarget, e.pointerId);
     drag.current = { kind, startX: e.clientX, startY: e.clientY, engaged: false,
-      orig: { start: clip.start, length: clip.length, offset: clip.offset }, epoch: useStore.getState().projectEpoch };
+      orig: { start: clip.start, length: clip.length, offset: clip.offset }, epoch: useStore.getState().projectEpoch, row: null, group, groupTo: null, additive };
     escDispose.current?.();
     escDispose.current = pushEscapeHandler(cancelDrag);
   };
@@ -257,11 +392,31 @@ function ClipBody({
     const dx = e.clientX - d.startX, dy = e.clientY - d.startY;
     const threshold = liveFeel().dragThreshold;
     if (!d.engaged) { if (!passedDragThreshold(dx, dy, threshold)) return; d.engaged = true; }
-    if (Math.abs(dx) <= threshold) { setPreview(null); return; }
     const delta = dx / pxPerSec, o = d.orig;
     const t = (raw: number) => e.altKey ? raw : snapTime(raw);   // Option bypasses snap for this gesture
-    if (d.kind === "move") setPreview({ ...o, start: Math.max(0, t(o.start + delta)) });
-    else if (d.kind === "trim-r") setPreview({ ...o, length: Math.max(MIN_LEN, t(o.start + o.length + delta) - o.start) });
+    if (d.kind === "move" && d.group) {
+      // Every selected clip goes the same distance in time and stays on its track. The
+      // earliest one stops at 0 and the rest stop with it. The pressed clip is the one snapped.
+      const delta = Math.abs(dx) <= threshold ? 0 : Math.max(-Math.min(...d.group.values()), t(o.start + dx / pxPerSec) - o.start);
+      d.groupTo = delta === 0 ? null : new Map([...d.group].map(([id, start]) => [id, start + delta]));
+      onGroup(d.groupTo);
+      return;
+    }
+    if (d.kind === "move") {
+      // Sideways is time, up and down is the track; a drag can do both. A drag that has not
+      // gone sideways keeps the clip's own start (no preview), so straight up or down moves
+      // the clip to the other track at the same time. With ripple on the clip stays on its
+      // track: ripple carries this track's later clips, which means nothing on another one.
+      const start = Math.abs(dx) <= threshold ? null : Math.max(0, t(o.start + delta));
+      const row = ripple ? null : clipRowHitAt(clip, trackId, e.clientY, e.currentTarget.closest(".rows"));
+      d.row = row;
+      setPreview(start === null ? null : { ...o, start });
+      onGhost(row ? { clipId: clip.id, trackId: row.trackId, start: start ?? o.start, length: o.length, name: clip.name,
+        refused: row.kind === "refused" ? row.reason : undefined } : null);
+      return;
+    }
+    if (Math.abs(dx) <= threshold) { setPreview(null); return; }
+    if (d.kind === "trim-r") setPreview({ ...o, length: Math.max(MIN_LEN, t(o.start + o.length + delta) - o.start) });
     else {
       const start = Math.max(0, Math.min(o.start + o.length - MIN_LEN, t(o.start + delta)));
       const used = start - o.start;
@@ -272,12 +427,34 @@ function ClipBody({
     const d = drag.current; drag.current = null;
     escDispose.current?.(); escDispose.current = null;
     releasePointer(e.currentTarget, e.pointerId);
-    if (!d || !d.engaged) return;
-    if (useStore.getState().projectEpoch !== d.epoch) { setPreview(null); return; }
-    commitClipDrag(d.kind, preview, d.orig.start, clip.id, exec, setPreview, ripple);
+    if (!d) return;
+    if (!d.engaged) { if (d.group && !d.additive) onSelect(); return; }
+    if (useStore.getState().projectEpoch !== d.epoch) { setPreview(null); onGhost(null); onGroup(null); return; }
+    if (d.kind === "move" && d.group) {
+      const to = d.groupTo;
+      if (!to) return;                 // brought back to where it was: nothing to send
+      const store = useStore.getState();
+      // Drawn where they were let go until the snapshot has them there (or has refused them).
+      void moveClips(store, to).then(() => store.refresh()).finally(() => onGroup((now) => (now === to ? null : now)));
+      return;
+    }
+    const row = d.kind === "move" ? d.row : null;
+    if (row?.kind === "refused") {
+      // Let go over a row that will not take this clip: nothing moves, not even in time.
+      setPreview(null); onGhost(null);
+      useStore.getState().setLastError(row.reason);
+      return;
+    }
+    if (!row) { onGhost(null); commitClipDrag(d.kind, preview, d.orig.start, clip.id, exec, setPreview, ripple); return; }
+    // Another row: one move_clip carries the track and the time. The ghost stays until the
+    // snapshot shows the clip there; a refusal clears the ghost and the preview together.
+    const to = row.trackId;
+    commitClipDrag("move", preview, d.orig.start, clip.id,
+      (command, args) => exec(command, args).then((r) => { if (r.ok) useStore.getState().setSelectedTrack(to); return r; }),
+      (p) => { setPreview(p); if (p === null) onGhost(null); }, false, to);
   };
   return (
-    <div className={`clip${selected ? " hl" : ""}${drag.current?.engaged ? " dragging" : ""}`} style={{ left, width }}
+    <div className={`clip${selected ? " hl" : ""}${drag.current?.engaged ? " dragging" : ""}${lifted ? " lifted" : ""}`} style={{ left, width }}
       data-testid="v3-clip" data-clip-id={clip.id} data-clip-start={shown.start} data-clip-length={shown.length}
       role="button" tabIndex={0}
       title={midi ? "Double-click or press Enter to edit MIDI" : clip.name}
@@ -289,18 +466,34 @@ function ClipBody({
       onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={cancelDrag}
       onDoubleClick={(e) => { e.stopPropagation(); edit(); }}
       onClick={(e) => { e.stopPropagation(); }}
-      onContextMenu={(e) => { e.preventDefault(); onSelect(); onContext(e.clientX, e.clientY, snapTime(timeAt(e))); }}>
+      onContextMenu={(e) => { e.preventDefault(); if (!dragGroup(clip.id)) onSelect(); onContext(e.clientX, e.clientY, snapTime(timeAt(e))); }}>
       <span className="clip-name" title={clip.name}>{clip.name}</span>
       {drums ? <DrumsClip notes={clip.notes} beats={lengthBeats} />
         : midi ? <MelodyClip notes={clip.notes} beats={lengthBeats} />
-        : <SilhouetteWave peaks={peaks} selected={selected} live={live} />}
+        : <SilhouetteWave peaks={peaks} selected={selected} />}
+    </div>
+  );
+}
+
+/** The Master row, under the tracks: the one way to the master bus. Selecting it turns the
+ *  inspector and the plugin browser to the master (store.masterSelected); selecting any
+ *  track turns them back. It has no lane, takes no clip and no dropped file. */
+function MasterRow() {
+  const sel = useStore((s) => s.masterSelected);
+  const pick = () => { useStore.getState().selectMaster(); useStore.getState().clearSelection(); };
+  return (
+    <div className={`master-row${sel ? " sel" : ""}`} data-testid="v3-master-row"
+      onClick={(e) => { if (!(e.target as Element).closest("button")) pick(); }}>
+      <button type="button" className="track-name" aria-label="Select master" aria-pressed={sel} onClick={pick}><b>Master</b></button>
     </div>
   );
 }
 
 export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
   const selectedTrackId = useStore((s) => s.selectedTrackId);
-  const selectedTrack = snapshot.tracks.find((track) => track.id === selectedTrackId);
+  const masterSelected = useStore((s) => s.masterSelected);
+  // With the Master row selected no track is the target of "+ MIDI clip".
+  const selectedTrack = masterSelected ? undefined : snapshot.tracks.find((track) => track.id === selectedTrackId);
   const canAddMidi = !!selectedTrack && (selectedTrack.type === "midi" || selectedTrack.type === "drum"
     || selectedTrack.clips.some((clip) => clip.type === "midi")
     || selectedTrack.plugins?.some((plugin) => plugin.isInstrument));
@@ -313,6 +506,17 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
   const taskLive = useAgentTaskLive();
   const agentBusy = useStore((s) => s.agentBusy);
   const editLocked = taskLive || agentBusy;
+  // A dragged file would make a new audio track if dropped now (fileDrop.ts).
+  const dropNew = useV3((s) => s.dropHover?.target === "new");
+  // The clip being dragged to another row, if any (see ClipGhost). Written on every pointer
+  // move of that drag, so an unchanged answer keeps the same object and renders nothing.
+  const [clipGhost, setClipGhostState] = useState<ClipGhost | null>(null);
+  const setClipGhost = useCallback((next: ClipGhost | null) => setClipGhostState((now) => (sameGhost(now, next) ? now : next)), []);
+  // A new snapshot is the answer to the move (or anything else that changed the session):
+  // whatever the ghost was promising is now either real or stale.
+  useEffect(() => { setClipGhostState(null); }, [snapshot]);
+  // Several selected clips being dragged together (GroupStarts).
+  const [group, setGroup] = useState<GroupStarts | null>(null);
   const locked = (what: string) => `Moshi is working — ${what} when it finishes`;
   const beatWidth = beatPx(snapshot.session.tempo, pxPerSec);
   const tracks = snapshot.tracks.filter((t) => !t.isReturn && t.active !== false);
@@ -355,6 +559,49 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
       setScrollLeftPx(scrollerRef.current?.scrollLeft ?? 0);
     });
   };
+  // Two-finger (pinch) zoom and ⌘-scroll over the ruler and the lanes: timelineZoom.ts. The
+  // zoom and the scroll that keeps the pointed-at time in place are one commit: the grid
+  // window is rendered for the NEW scroll, then, once the new content width is laid out and
+  // before anything is painted, the scroll itself and the ruler with it.
+  const headRef = useRef<HTMLDivElement>(null);
+  const zoomTo = useRef<number | null>(null);
+  const viewportRef = useRef(viewportPx);
+  viewportRef.current = viewportPx;
+  useLayoutEffect(() => {
+    const el = scrollerRef.current;
+    if (zoomTo.current === null || !el) return;
+    el.scrollLeft = zoomTo.current;
+    zoomTo.current = null;
+    if (rulerRef.current) rulerRef.current.style.transform = `translateX(${-el.scrollLeft}px)`;
+  });
+  useEffect(() => {
+    const scroller = scrollerRef.current, head = headRef.current;
+    if (!scroller || !head) return;
+    return attachTimelineZoom([head, scroller], {
+      pxPerSec: () => useStore.getState().pxPerSec,
+      // The ruler row does not scroll, and its left edge is the lanes' (LANE_LEFT_PX). The
+      // ruler strip is a whole number of CSS px wide (lanePx), so how wide it is drawn says
+      // exactly what the "UI scale" setting makes of one.
+      view: () => {
+        const ruler = rulerRef.current;
+        const drawn = ruler ? ruler.getBoundingClientRect().width / ruler.offsetWidth : 1;
+        return {
+          laneLeft: ruler?.parentElement?.getBoundingClientRect().left ?? 0,
+          scrollLeft: scroller.scrollLeft,
+          scale: Number.isFinite(drawn) && drawn > 0 ? drawn : 1,
+        };
+      },
+      apply: (z) => {
+        const { snapshot: song, setPxPerSec } = useStore.getState();
+        if (!song) return;
+        const left = zoomScrollLeft(z, laneContentPx(song.session, z.px, viewportRef.current), viewportRef.current);
+        zoomTo.current = left;
+        flushSync(() => { setScrollLeftPx(left); setPxPerSec(z.px); });
+      },
+      sensitivity: () => liveFeel().zoomSensitivity,
+      frame: scheduleFrame,
+    });
+  }, []);
   return (
     <div className="main" data-testid="v3-arrangement" data-px-per-sec={pxPerSec}>
       <div className="workspace-head" role="toolbar" aria-label="Tracks">
@@ -377,22 +624,37 @@ export function Arrangement({ snapshot }: { snapshot: Snapshot }) {
           onClick={() => run("insert_midi_clip")}>+ MIDI clip</button>
         <button type="button" className="btn sm" data-testid="v3-import-audio" onClick={() => { useV3.getState().setPane("browser"); useV3.getState().setBrowserTab("files"); }}>Import audio…</button>
       </div>
-      <div className="arr-head">
+      <div className="arr-head" ref={headRef}>
         <TimelineCorner />
         <div className="ruler-clip">
           <div className="ruler-scroll" ref={rulerRef} style={{ width: lanePx }}>
             <SectionStrip sections={snapshot.sections} tempo={snapshot.session.tempo} pxPerSec={pxPerSec} />
             <Ruler marks={marks} widthPx={lanePx} pxPerSec={pxPerSec} beatLabels={beatLabels} />
+            {tracks.length > 0 && <StartMarker />}
             {tracks.length > 0 && <RulerMarker />}
           </div>
         </div>
       </div>
-      <div className="tracks" ref={scrollerRef} onScroll={onScroll}>
+      {/* ONE contextmenu handler for the whole arrangement body: track headers, lanes and the
+          empty space under the rows. A clip opens its own menu and prevents the event first,
+          so this stands down for it. */}
+      <div className="tracks" ref={scrollerRef} onScroll={onScroll} data-drop-target={dropNew ? "new" : undefined} onContextMenu={(e) => {
+        const target = e.target as Element;
+        if (e.defaultPrevented || target.closest('[data-testid="v3-clip"]')) return;
+        e.preventDefault();
+        // On a row (header or lane), the menu names that track and selects it, so the row
+        // reads as the one Delete track acts on. The Master row and the empty space are no row.
+        const trackId = target.closest('[data-testid="v3-track"]')?.getAttribute("data-track-id") ?? undefined;
+        if (trackId) useStore.getState().setSelectedTrack(trackId);
+        useV3.getState().setContext({ kind: "arrange", x: e.clientX, y: e.clientY, ...(trackId ? { trackId } : {}) });
+      }}>
         {tracks.length === 0 && <div className="workspace-empty"><b>Start your session</b><p>Add an audio track to record, a MIDI track to write notes, drop in a drum beat or a chord progression, or import audio from the browser.</p></div>}
         <div className="rows">
-          {tracks.map((t) => <TrackRow key={t.id} track={t} snapshot={snapshot} marks={marks} lanePx={lanePx} pxPerSec={pxPerSec} />)}
+          {tracks.map((t) => <TrackRow key={t.id} track={t} snapshot={snapshot} marks={marks} lanePx={lanePx} pxPerSec={pxPerSec} ghost={clipGhost} onGhost={setClipGhost} group={group} onGroup={setGroup} />)}
           {tracks.length > 0 && <Playhead />}
+          <SelectionBox scrollerRef={scrollerRef} frame={scheduleFrame} />
         </div>
+        <MasterRow />
       </div>
     </div>
   );

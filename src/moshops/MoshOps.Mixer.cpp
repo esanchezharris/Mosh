@@ -676,6 +676,7 @@ juce::var MoshOps::cmdRemoveBus (const juce::var& args)
                 s->deleteFromParent();
     eng.edit().setAuxBusName (bus, {});
     eng.edit().deleteTrack (returnTrack);
+    closeEditorsAfterTrackRemoval();   // the return track's plugins went with it
     logLine ("remove_bus", args, true, {}, true);
     emitSnapshotInvalidated();
     return okResult ("remove_bus");

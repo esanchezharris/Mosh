@@ -15,7 +15,7 @@ import { useSettings } from "../settings/store";
 import { useElementHeight } from "../hooks/useElementHeight";
 import {
   builtinEntry, installedEntry, visibleRange,
-  loadFavorites, toggleFavorite, loadPluginRecents, loadPluginEntry,
+  loadFavorites, toggleFavorite, loadPluginRecents, loadPluginEntry, loadMasterPluginEntry,
   type PluginEntry,
 } from "../ui/pluginBrowserUtil";
 import { buildCollections, rowsForCollection, type CollectionGroup, type CollectionId } from "./pluginPicker";
@@ -29,6 +29,8 @@ const collectionGroupLabel: Record<CollectionGroup, string> = {
 };
 
 type Rows = ReturnType<typeof rowsForCollection>;
+/** Where a picked plugin goes: the selected track, the master bus, or nowhere yet. */
+type PluginTarget = "track" | "master" | null;
 
 // Shared state/logic — collections, search, rows, favorites, loading. The modal + the dock
 // each get their own instance (separate surfaces) but identical behavior.
@@ -36,6 +38,9 @@ function usePluginPicker(onLoaded?: () => void) {
   const plugins = useStore((s) => s.availablePlugins);
   const builtins = useStore((s) => s.availableBuiltins);
   const selectedTrackId = useStore((s) => s.selectedTrackId);
+  // The Master row is selected: plugins load onto the master bus, and instruments (which
+  // have no place there) are not offered.
+  const onMaster = useStore((s) => s.masterSelected);
   const exec = useStore((s) => s.exec);
   const ensureCatalog = useStore((s) => s.ensurePluginCatalog);
 
@@ -48,8 +53,10 @@ function usePluginPicker(onLoaded?: () => void) {
 
   // Built-ins ship their category as "vendor"; collapse them under one "Built-in" maker so
   // they don't collide with the Instruments/Effects kind collections.
-  const bEntries = useMemo(() => builtins.map((b) => ({ ...builtinEntry(b), vendor: "Built-in" })), [builtins]);
-  const iEntries = useMemo(() => plugins.map(installedEntry), [plugins]);
+  const bEntries = useMemo(() => builtins.map((b) => ({ ...builtinEntry(b), vendor: "Built-in" }))
+    .filter((e) => !onMaster || !e.isInstrument), [builtins, onMaster]);
+  const iEntries = useMemo(() => plugins.map(installedEntry)
+    .filter((e) => !onMaster || !e.isInstrument), [plugins, onMaster]);
   const collections = useMemo(
     () => buildCollections({ builtins: bEntries, installed: iEntries, favorites, recents }),
     [bEntries, iEntries, favorites, recents],
@@ -63,19 +70,20 @@ function usePluginPicker(onLoaded?: () => void) {
   const activeLabel = collections.find((c) => c.id === activeId)?.label ?? "All Plugins";
 
   const load = (e: PluginEntry) => {
-    if (!loadPluginEntry(e, selectedTrackId, exec)) return;
+    if (!(onMaster ? loadMasterPluginEntry(e, exec) : loadPluginEntry(e, selectedTrackId, exec))) return;
     setRecents(loadPluginRecents());
     onLoaded?.();
   };
   const toggleFav = (uid: string) => setFavorites(toggleFavorite(uid));
 
-  return { q, setQ, collection: activeId, setCollection, collections, rows, favSet, activeLabel, load, toggleFav, selectedTrackId };
+  const target: PluginTarget = onMaster ? "master" : selectedTrackId ? "track" : null;
+  return { q, setQ, collection: activeId, setCollection, collections, rows, favSet, activeLabel, load, toggleFav, target };
 }
 
 // The windowed, vendor-grouped list — shared verbatim by the modal + the dock.
-function PluginList({ rows, favSet, activeLabel, emptyLabel, selectedTrackId, onLoad, onToggleFav, resetKey }: {
+function PluginList({ rows, favSet, activeLabel, emptyLabel, target, onLoad, onToggleFav, resetKey }: {
   rows: Rows; favSet: Set<string>; activeLabel: string; emptyLabel: string;
-  selectedTrackId: string | null; onLoad: (e: PluginEntry) => void; onToggleFav: (uid: string) => void; resetKey: string;
+  target: PluginTarget; onLoad: (e: PluginEntry) => void; onToggleFav: (uid: string) => void; resetKey: string;
 }) {
   const [scrollTop, setScrollTop] = useState(0);
   // Scroll-viewport height, tracked so the window math stays accurate on resize.
@@ -90,7 +98,7 @@ function PluginList({ rows, favSet, activeLabel, emptyLabel, selectedTrackId, on
         <div className="v2-pb-listhead-copy" style={{ display: "flex", flex: "1 1 auto", flexDirection: "column", minWidth: 0, gap: 2 }}>
           <strong className="v2-pb-listhead-label">{activeLabel}</strong>
           <span className="v2-pb-listhead-note">
-            {selectedTrackId ? "Load onto the selected track." : "Select a track to load a plugin."}
+            {target === "master" ? "Load onto the master." : target ? "Load onto the selected track." : "Select a track to load a plugin."}
           </span>
         </div>
         <span className="v2-pb-listhead-count">{rows.filter((r) => r.kind === "plugin").length} results</span>
@@ -120,15 +128,15 @@ function PluginList({ rows, favSet, activeLabel, emptyLabel, selectedTrackId, on
                   // its second click (detail 2, 3…) must not insert a second plugin. A key
                   // press (detail 0) or a separate later click still loads.
                   onClick={(ev) => { if (ev.detail <= 1) onLoad(e); }}
-                  disabled={!selectedTrackId}
-                  title={selectedTrackId ? `Add ${e.name}` : "Select a track first"}
+                  disabled={!target}
+                  title={target ? `Add ${e.name}` : "Select a track first"}
                 >
                   <span className={`v2-pb-kind ${e.isInstrument ? "inst" : "fx"}`}>{e.isInstrument ? "INST" : "FX"}</span>
                   <span className="v2-pb-copy" style={{ display: "flex", flex: "1 1 auto", flexDirection: "column", minWidth: 0, gap: 2 }}>
                     <span className="v2-pb-name">{e.name}</span>
                     <span className="v2-pb-meta">{e.meta}</span>
                   </span>
-                  <span className="v2-pb-action-label">{selectedTrackId ? "Load" : "Track first"}</span>
+                  <span className="v2-pb-action-label">{target ? "Load" : "Track first"}</span>
                 </button>
                 <button
                   className={`v2-pb-star${fav ? " on" : ""}`}
@@ -178,7 +186,8 @@ export function PluginDock() {
       <div className="v2-pdock-intro">
         <div className="v2-pdock-copy">
           <strong className="v2-pdock-title">Plugins</strong>
-          <span className="v2-pdock-subtitle">Search collections and load onto the selected track.</span>
+          <span className="v2-pdock-subtitle">{pk.target === "master"
+            ? "Search collections and load onto the master." : "Search collections and load onto the selected track."}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flex: "0 0 auto" }}>
           <label className="v2-pdock-au" title="Include AudioUnit plugins in the scan. Slower than VST3; a hung component is killed and quarantined automatically.">
@@ -202,7 +211,8 @@ export function PluginDock() {
           >
             {scanProgress ? "Scanning…" : "Rescan"}
           </button>
-          <span className="v2-pdock-selected">{pk.selectedTrackId ? "Track ready" : "Select a track first"}</span>
+          <span className="v2-pdock-selected" data-testid="v3-plugin-target" data-target={pk.target ?? undefined}>
+            {pk.target === "master" ? "Master ready" : pk.target ? "Track ready" : "Select a track first"}</span>
         </div>
       </div>
       {scanProgress && (
@@ -245,7 +255,7 @@ export function PluginDock() {
       </div>
       <PluginList rows={pk.rows} favSet={pk.favSet} activeLabel={pk.activeLabel}
         emptyLabel={pk.q ? `Nothing matches "${pk.q}".` : "No plugins here yet."}
-        selectedTrackId={pk.selectedTrackId} onLoad={pk.load} onToggleFav={pk.toggleFav}
+        target={pk.target} onLoad={pk.load} onToggleFav={pk.toggleFav}
         resetKey={`${pk.collection}:${pk.q}`} />
     </div>
   );

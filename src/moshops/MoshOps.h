@@ -10,8 +10,10 @@
 #include <vector>
 #include "engine/MoshEngine.h"
 #include "audio/LatencyCalibrationSession.h"
+#include "audio/MacOutputRouteWatcher.h"
 #include "moshops/AgentTxn.h"
 #include "moshops/AgentRequest.h"
+#include "moshops/RecWave.h"
 #include "moshops/TransactionSafe.h"
 #include "plugins/hosting/PluginHost.h"
 #include "plugins/mixer/TrackMutePlugin.h"
@@ -80,7 +82,8 @@ public:
     /** Live meters of the native plugins that publish them, for the 30 Hz
         "plugin_meters" rail: `{plugins:[{trackId, index, itemId, type, seq, ...fields}]}`.
         compressor/softclip: {grDb, inDb, outDb}; moshOTT: {bands:[{levelDb, gainDb}] x3,
-        clipped}; moshXFeedback: {candidates:[{hz, score}], cuts:[{hz, score, depthDb}]};
+        clipped}; moshGate: {levelDb, gainDb, open};
+        moshXFeedback: {candidates:[{hz, score}], cuts:[{hz, score, depthDb}]};
         4osc: {outDb, held:[notes], struck:[notes]}, only while not rendering offline and
         not idle (docs/02_MOSHOPS_CONTRACT.md). `seq` counts each plugin's reported frames. Only track plugins that are enabled AND were run by
         the audio thread since the previous call appear; peaks and gain reduction are the
@@ -91,6 +94,34 @@ public:
         timerCallback, which a headless run never pumps. One caller at a time: each call
         consumes the readings, including those of plugins it does not report. */
     juce::var pluginMeters();
+
+    /** The next frame of the "rec_wave" rail -- the waveform of each take being recorded
+        right now, as 40 ms (min, max) bins sent once each -- or void when there is nothing
+        to say. `{takes:[{trackId, key, file, startSec, punchInSec, secPerBin, from, bins}],
+        ended?}`; see MoshOps.RecWave.cpp. While nothing records it returns void and touches
+        nothing (it must not ask Tracktion for a recording thumbnail then: asking creates
+        one); the one exception is the tick after the transport leaves record, which
+        returns `{takes:[], ended:true}` once.
+
+        Public for the same reason as tunerReadings: the rail is emitted from
+        timerCallback, which a headless run never pumps. One caller at a time: each call
+        advances the per-lane cursors. */
+    juce::var recWaveFrame();
+
+    /** Selftest probe: the CoreAudio output-route watcher exists. It must not headless
+        (MoshOps.AudioRoute.cpp builds it only for a session that asked for audio). */
+    bool outputRouteWatcherActiveForTest() const noexcept { return outputRouteWatcher_ != nullptr; }
+
+    /** Selftest seam for the lost-output adoption: runs the same decision outputRouteChanged
+        runs, on facts the caller supplies (no CoreAudio, no device change). Returns the
+        adopted output name, or "". */
+    juce::String adoptLostOutputForTest (const juce::String& previous, const juce::String& current,
+                                         const juce::StringArray& listedOutputs)
+    {
+        return adoptLostOutputIfDue (previous, current, listedOutputs);
+    }
+    /** Selftest cleanup: forget the intended output (deletes audio-output-intent.json). */
+    void forgetIntendedOutputForTest() { rememberIntendedOutput ({}, {}); }
 
     /** The render-layer cache's source signature for a non-wave clip, exactly as
         render_layer folds it into the fingerprint: the clip's notes plus its track's
@@ -141,6 +172,9 @@ public:
 
     /** Full session snapshot — bound to the WebView's get_snapshot. */
     juce::var snapshot();
+    /** The audio-stall notice's "Reveal report": shows the pending report in Finder. Not a
+        command (it changes nothing); reached through a WebBridge native function. */
+    juce::var revealAudioStallReport();
 
     /** True while any Direct Re-Imagine work could still land: MoshOps holds a request
         (generation or decision validation) or a worker is still running, including one whose
@@ -152,8 +186,10 @@ public:
 
     /** apply_track_preset's two selftest inputs. `faultPoint` makes the next apply fail
         at that point (1 = stages created, nothing inserted yet; 2 = first stage
-        inserted) so the rollback can be proven — the preflight makes both unreachable in
-        real use. `pretendRecording` stands in for a rolling record, which a headless
+        inserted; 3 = kept AutoTune written) so the rollback can be proven — the preflight makes
+        these unreachable in real use. 4 and 5 do not fail by themselves: just before the
+        readback they move the kept AutoTune's Detune, 4 along its automation curve as a
+        playing transport does, 5 outright. `pretendRecording` stands in for a rolling record, which a headless
         --selftest has no device to start; the guard that reads it is the real one.
         Neither is reachable from the command surface. */
     void setTrackPresetHooksForSelfTest (int faultPoint, bool pretendRecording)
@@ -161,6 +197,51 @@ public:
         trackPresetFaultPoint_ = faultPoint;
         trackPresetPretendRecording_ = pretendRecording;
     }
+
+    /** remove_track's recording guard (cmdRemoveTrack): a headless --selftest has no device
+        to record with, so this names the track "being recorded onto" instead. It replaces the
+        whole isRecordingOnto predicate (transport and input-device scan are skipped), so a
+        selftest using it proves the refusal wiring only; the real predicate is checked by
+        VERIFICATION.md WS-delete-track. Empty = the real check. Not reachable from the
+        command surface. */
+    void setRemoveTrackRecordingForSelfTest (const juce::String& trackId) { removeTrackPretendRecordingOnto_ = trackId; }
+
+    /** rename_project sends the old file to the Trash. A selftest must not fill the owner's
+        real Trash (JUCE ignores $HOME), so it swaps in a mover that keeps the file inside the
+        session dir. Empty = File::moveToTrash. Not reachable from the command surface. */
+    void setRenameTrashForSelfTest (std::function<bool (const juce::File&)> mover) { renameTrash_ = std::move (mover); }
+
+    /** Friends round 2: attach the master editor's parameter mirror to master plugin
+        `index` without a window (PluginHost::attachParameterMirrorForTests), so a headless
+        selftest can leave a gesture in flight and prove remove_master_plugin discards it.
+        False when there is no such plugin. */
+    bool attachMasterEditorMirrorForSelfTest (int index)
+    {
+        auto* plugin = findMasterPlugin (index);
+        if (plugin == nullptr) return false;
+        pluginHost.attachParameterMirrorForTests (*plugin, [this] (te::AutomatableParameter& p, float before, float after)
+                                                  { return mirrorMasterEditorParameter (p, before, after); });
+        return true;
+    }
+    /** The track-side twin: the mirror open_plugin_editor would attach to plugin `index` on
+        `trackId` (remove_track and an Edit swap must close it). False when there is none. */
+    bool attachTrackEditorMirrorForSelfTest (const juce::String& trackId, int index)
+    {
+        auto* plugin = findPlugin (trackId, index);
+        if (plugin == nullptr) return false;
+        pluginHost.attachParameterMirrorForTests (*plugin, [this, trackId] (te::AutomatableParameter& p, float before, float after)
+                                                  { return mirrorTrackEditorParameter (trackId, p, before, after); });
+        return true;
+    }
+    /** Callbacks the audio thread ran between the last plugin removal's graph rebuild and
+        its editor closing (-1 headless or without a watchdog). */
+    int lastRemovalCallbacksForSelfTest() const noexcept { return lastRemovalCallbacks_; }
+
+    /** rename_project's recording guard: a headless --selftest has no device to record with,
+        so this stands in for a rolling record (OR-ed with the transport's isRecording() in
+        cmdRenameProject: the selftest proves the refusal and that nothing is written, not the
+        transport read). Not reachable from the command surface. */
+    void setRenamePretendRecordingForSelfTest (bool on) { renamePretendRecording_ = on; }
 
     /** The playback timer's spectrum step (timerCallback → emitSpectrum), which headless
         runs never reach because it is gated on a live playback context. Lets --selftest
@@ -187,6 +268,14 @@ public:
         the sync path. Serialized against itself (not against unrelated
         message-thread jobManager reads, whose posture is unchanged). */
     juce::var fetchBeatRecipeProgram (const juce::var& cmdArgs);
+
+    /** The engine-free half of detect_clip_analysis: decodes `file` once and answers
+        with the command's own result envelope ({clipId, bpm, bpmConfidence, key|null},
+        or "cannot read the audio file"). Static and safe on any thread: it touches no
+        Edit. The WebView bridge resolves the clip through the ordinary command seam
+        (args.__resolveOnly) and then runs this on a worker, because it takes about
+        0.2 s; every other caller gets it inline from cmdDetectClipAnalysis. */
+    static juce::var clipAnalysisResult (const juce::String& clipId, const juce::File& file);
 
     /** The GUI auto-save timer's entry point (Main.cpp, every 30 s). Every save runs
         beforePersist → restoreDirectAuditions, so a plain saveIfDirty on the timer ends a
@@ -372,6 +461,8 @@ private:
     // loop BPM offline (read-only) so enabling warp can lock a loop to the grid.
     juce::var cmdStretchClip    (const juce::var& args);
     juce::var cmdDetectClipBpm  (const juce::var& args);
+    // Read-only tempo AND key of a wave clip's file, for the first-beat dialog.
+    juce::var cmdDetectClipAnalysis (const juce::var& args);
     juce::var cmdDuplicateClip  (const juce::var& args);
     juce::var cmdPasteClip      (const juce::var& args);
     // Wave C — ARR-010: time-range as a true delete target. One undoable
@@ -481,6 +572,15 @@ private:
     // A track-chain preset ("Mosh Clean Lead v0"): an ordered group of built-in effects
     // applied to ONE explicitly named audio track as ONE undo step. UI-only by design.
     juce::var cmdApplyTrackPreset (const juce::var& args);
+    // The user's own track-chain presets: write the track's visible effect chain to the
+    // user library, and remove a file from it. File I/O only: no Edit state, no
+    // transaction, undoable:false. UI-only.
+    juce::var cmdSaveTrackPreset   (const juce::var& args);
+    juce::var cmdDeleteTrackPreset (const juce::var& args);
+    // This Mac's default chain for a new recording song's Lead vocal or Ad-libs
+    // (<presetsUserRoot>/defaults.json). A machine preference: no Edit state, no
+    // transaction, undoable:false. UI-only.
+    juce::var cmdSetDefaultTrackPreset (const juce::var& args);
     juce::var cmdAssignSample   (const juce::var& args);
     juce::var cmdSetDrumLane    (const juce::var& args);
     // Drum-rack pads: per-pad mixer/identity/choke, and the inverse of assign_sample.
@@ -521,6 +621,13 @@ private:
     juce::var cmdSetTrackAutomationMode (const juce::var& args);
     juce::var cmdWriteAutomationCurve   (const juce::var& args);
     juce::var cmdOpenPluginEditor (const juce::var& args);
+    // Out-of-process hosting, S1 (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md): undoable:false.
+    juce::var cmdRestartPlugin       (const juce::var& args);
+    juce::var cmdRestartMasterPlugin (const juce::var& args);
+    juce::var cmdSetPluginHosting    (const juce::var& args);
+    juce::var restartSandboxedPlugin (const juce::String& name, te::Plugin*, const juce::var& args);
+    juce::var pluginHostingToVar();
+    void onSandboxStateChanged (juce::AudioPluginInstance&);
     juce::var cmdAddMidiClip    (const juce::var& args);
     juce::var cmdAddDrumPattern (const juce::var& args);  // DRM-002: whole grid, one command
     juce::var cmdTranscribeClip (const juce::var& args);  // audio->MIDI (Basic Pitch)
@@ -628,6 +735,7 @@ private:
     // pre-validates the file exists; commandName tags the log + result envelope.
     juce::var openProjectFile     (const juce::File& file, const juce::var& args, const char* commandName);
     juce::var cmdSaveAs           (const juce::var& args);   // persists + re-points (undoable:false)
+    juce::var cmdRenameProject    (const juce::var& args);   // the song title: save under a new sibling name, old file to the Trash (undoable:false)
     // PRJ-008 — per-project format / time-base intent (undoable:false preference,
     // stored on a MOSH_PROJECT child of the Edit tree; saves/reloads with the edit).
     juce::var cmdSetProjectSettings (const juce::var& args);
@@ -758,14 +866,34 @@ private:
     te::Clip* loopFindContribution (const juce::String& passId);
     te::AudioTrack* loopLeadTrack();
     te::AudioTrack* loopTakesTrack();
+    /** What a loop start did to the record targets: where the pass records (`trackId` is
+        the Takes lane, `deviceID` its wave input) and which tracks lost their wave arm to
+        make Takes the only one. `trackId` is empty when nothing was claimed. */
+    struct LoopClaim { juce::String trackId, deviceID; juce::StringArray disarmed; };
+    /** Makes the Takes lane the SOLE wave record target (recording::planLoopClaim): every
+        other wave arm comes off, Takes is targeted and armed on the planned input, and the
+        monitor mode follows a retarget. MIDI arms are left alone. A strict no-op -- no
+        writes, no log lines -- when Takes already is the sole target, which is what every
+        Keep / Again restart sees. Returns false with `reason` when Takes has no usable
+        input; nothing is changed in that case. */
+    bool loopClaimRecordTarget (LoopClaim& claim, juce::String& reason);
     /** Starts a capture at startQn. `bypassCountIn` is what makes Keep and Again feel
         continuous: the producer is already playing, so the pre-roll would be an
-        interruption. Returns false (with `reason` filled) when nothing could roll — no
-        audio device, no record-active input — and mints NO pass in that case. */
-    bool loopStartCapture (double startQn, bool bypassCountIn, juce::String& reason);
+        interruption. Claims the Takes lane first (loopClaimRecordTarget), then VERIFIES the
+        start: the transport is recording and the Takes input is recording. Returns false
+        (with `reason` filled) when nothing could roll — no audio device, no usable input,
+        a start that did not take — and mints NO pass in that case. */
+    bool loopStartCapture (double startQn, bool bypassCountIn, juce::String& reason, LoopClaim& claim);
+    /** Stamps a loop result with what the start did: data.recordTarget {trackId, deviceID}
+        when it is rolling, data.disarmed [trackId...] when the claim disarmed anything. */
+    void loopStampClaim (juce::DynamicObject& data, const LoopClaim& claim, bool rolling);
     /** Plays (never records) from startQn. Same graceful-false contract as above. */
     bool loopStartPlayback (double startQn, juce::String& reason);
-    struct LoopFinalized { bool landed = false; juce::String passId; juce::String clipId; juce::var stopResult; };
+    /** `strayTrackName`: a take landed, but on this track instead of Takes (landed stays
+        false). Unreachable while the claim holds; Keep / Again name it instead of saying
+        "Nothing was captured" (recording::loopLandingError). */
+    struct LoopFinalized { bool landed = false; juce::String passId; juce::String clipId; juce::var stopResult;
+                           juce::String strayTrackName; };
     /** Lands the current capture: a FRESH transaction, then the stop (stopRecordingAndLand
         with `stopArgs`, whose result is returned as stopResult), then identity on whatever
         landed and the "only the newest unkept take is audible" mute pass. */
@@ -811,6 +939,12 @@ private:
         preference write, markDirty, undoable:false log, emit — the cmdSetCountIn template. */
     juce::var loopWriteCursor (const juce::String& command, const juce::var& args,
                                const juce::var& listeningQn, const juce::var& leadQn);
+    /** Friends round 2: a Mac seek that moved the insert marker also moves the loop's
+        listening start (and entry), so Record starts where the producer put the playhead.
+        Null UndoManager, no transaction (a preference, the loopWriteCursor posture);
+        markDirty + snapshot_invalidated + "loop" only when the value changed. A no-op
+        while recording or with no loop pair (recording::loopCursorFollowsSeek). */
+    void loopFollowSeek (double seconds);
     /** One recorded pass, in flight. Cleared by finalize and by a project replacement. */
     struct LoopCapture { juce::String passId; double entryQn = 0; bool active = false; };
     LoopCapture  loopCurrent_;
@@ -825,7 +959,41 @@ private:
         replacement, same as loopCurrent_ above: it was tied to a recording in an Edit that
         is now gone. */
     juce::HashMap<juce::String, int> pendingMonitorModes_;
+    /** A set_input_monitor for a track NO input feeds yet (a reopened project before the
+        first arm; an output fallback that closed the input): track itemID -> the requested
+        MonitorMode, as int. Monitor mode belongs to the input DEVICE, and there is none to
+        write it on, so the request is kept and written the moment an input lands on the
+        track (arm_track, set_track_input, the loop's claim -- before anything rolls). Until
+        then the snapshot reports it as the track's monitor mode. Without this the speaker
+        guard's "off" was dropped with "no input device", and the next arm or loop start
+        opened a live microphone into the loudspeakers. Cleared on a project replacement. */
+    juce::HashMap<juce::String, int> queuedMonitorModes_;
+    /** The queued mode for `track` (or, on the vocal loop's pair, for its partner lane: one
+        microphone), if any. */
+    std::optional<int> queuedMonitorModeFor (te::AudioTrack& track);
+    /** Writes the queued mode for `track` onto `instance`'s device and forgets it. Deferred
+        like any other monitor change while a take rolls. A MIDI input has no monitoring. */
+    void applyQueuedMonitorMode (te::AudioTrack& track, te::InputDeviceInstance& instance);
+    /** Writes every queued mode whose track (or pair partner) has a wave input by now.
+        The three commands that put an input on a track apply their own; this catches an
+        input that arrived another way -- a playback context rebuilt from the Edit's saved,
+        still-armed destinations (Play or Record on a reopened project). Called after every
+        outermost command, before set_transport record rolls, and from the idle timer.
+        True when anything was written or deferred. */
+    bool flushQueuedMonitorModes();
+    /** The other lane of the vocal loop's Lead / Takes pair, or nullptr. */
+    te::AudioTrack* loopPairPartner (te::AudioTrack& track);
+    /** The AutoTune on the pair's other lane that a Detune written on `plugin` is written to
+        as well, or nullptr (MoshOps.Plugins.cpp). */
+    te::Plugin* linkedDetuneTuner (te::AudioTrack& track, te::Plugin& plugin, const te::AutomatableParameter& param);
+    /** The Detune (cents) a NEW AutoTune on `track` starts at: the one on the pair's other
+        lane. Empty when that lane has no AutoTune or its Detune is automated. */
+    std::optional<float> pairDetune (te::AudioTrack& track);
+    /** "blocked: locked by ..." when a multiplayer peer holds `track`'s lock, else empty.
+        For Unguarded commands that reach a track they were not named with. */
+    juce::String peerLockRefusal (te::Track* track);
     juce::String loopAuditionedId_;                              // the pass Review is soloing, if any
+    bool loopCountingInLastTick_ = false;                        // timerCallback: the count-in's falling edge
     /** Per-PROCESS identity: a reload or a relaunch means the phone's authority is stale
         even when the project id is unchanged. */
     juce::String loopHostEpoch_ { juce::Uuid().toString() };
@@ -986,7 +1154,12 @@ private:
                                            const juce::String& clipName,
                                            const juce::String& trackId,
                                            double startSeconds,
-                                           const juce::var& logArgs);
+                                           const juce::var& logArgs,
+                                           bool newTrack = false);
+    // Strict target check for import_clip / import_clip_data, run before any file write and
+    // before beginTxn: an unresolved trackId, or newTrack together with a trackId, is an
+    // error. Returns the error text, or empty when the target is fine.
+    juce::String    importTargetError (const juce::String& trackId, bool newTrack);
     te::VolumeAndPanPlugin* ensureVolumePlugin (te::AudioTrack&);
     te::AudioTrack* findTrack (const juce::String& id);
     // MP-003 — cross-peer lookup: scans for the track carrying this moshLogicalId
@@ -1014,11 +1187,34 @@ private:
     juce::File           drumKitDir (const juce::String& kitId) const;
     // Preset library roots (P1 preset seam). Bundled mirrors drumKitsRoot's resolution
     // (env MOSH_PRESETS_DIR → app bundle Resources/presets → exe-sibling presets);
-    // user is ~/Library/Mosh/presets/<pluginKey>/ and wins on name collisions.
+    // user is <user root>/<pluginKey>/ and wins on name collisions (list_presets drops
+    // the bundled entry of the same plugin and file stem). The user root resolves:
+    // env MOSH_PRESETS_USER_DIR (absolute) → <session dir>/presets-user for every engine
+    // that is not the owner's GUI session → ~/Library/Mosh/presets. An override naming
+    // the owner's library (or a folder inside it) is ignored outside the owner's session
+    // (trackpreset::resolveUserPresetRoot). JUCE ignores $HOME,
+    // so without the middle rule a selftest or script would read (and, once presets can
+    // be saved, write) the owner's real library.
     juce::File           presetsBundledRoot() const;
     juce::File           presetsUserRoot() const;
+    // What defaults.json names for `role` ("lead" | "adlibs"). `stem` is empty when no
+    // default is set; `file` is empty when the stem names nothing in the user or bundled
+    // track-chain folder (user first); `valid` says the file parses as a track preset.
+    struct DefaultTrackChain
+    {
+        juce::String stem, title, source;   // source: "user" | "bundled"
+        juce::File file;
+        bool valid = false;
+    };
+    DefaultTrackChain    defaultTrackChain (const juce::String& role) const;
     int                  trackPresetFaultPoint_ = 0;          // selftest only; see setTrackPresetHooksForSelfTest
     bool                 trackPresetPretendRecording_ = false;
+    juce::String         removeTrackPretendRecordingOnto_;     // selftest only; see setRemoveTrackRecordingForSelfTest
+    std::function<bool (const juce::File&)> renameTrash_;      // selftest only; see setRenameTrashForSelfTest
+    bool                 renamePretendRecording_ = false;      // selftest only; see setRenamePretendRecordingForSelfTest
+    /** True while the transport records onto `track` (an input device has it as a target and
+        is recording or record-active for it). remove_track refuses then. */
+    bool                 isRecordingOnto (te::AudioTrack& track);
     // True when at least one bundled pad is resolvable — guard mutations that load
     // the kit so a missing/broken kit is a clean no-op, not a partial insert/wipe.
     bool                 drumKitAvailable (const juce::String& kitId = {}) const;
@@ -1158,7 +1354,24 @@ private:
     // master signal.
     int              masterVisibleBoundary();
     te::Plugin*      findMasterPlugin (int index);
+    bool             masterBusFull();   // no room for another VISIBLE master plugin
     bool             mirrorMasterEditorParameter (te::AutomatableParameter&, float before, float after);
+    // Friends round 2 — a plugin leaves the Edit and the playback graph before its editor
+    // closes (pending gestures discarded); see MoshOps.Plugins.cpp.
+    void             removeThenCloseEditor (te::Plugin&);
+    int              waitForAudioCallbacks (int count, double timeoutMs);
+    void             closeEditorsWhosePluginLeft();
+    // A command that deleted a track (remove_track, remove_bus, ungroup_track) took that
+    // track's plugins out with it: rebuild the graph without them, then close their
+    // editors exactly as an undo does (closeEditorsWhosePluginLeft). An editor holds its
+    // plugin (PluginHost::EditorWindow), so without this it would outlive its place.
+    void             closeEditorsAfterTrackRemoval() { synchronisePlaybackGraph(); closeEditorsWhosePluginLeft(); }
+    // Before the Edit is REPLACED (new_project, open_project/open_recent, reload,
+    // open_without_plugins): close every editor, pending gestures discarded, while the old
+    // Edit still exists. An editor holds its plugin, and a plugin released after its Edit
+    // is gone unregisters itself from that freed Edit in its destructor.
+    void             closeEditorsForEditSwap() { pluginHost.closeAllEditors(); }
+    int              lastRemovalCallbacks_ = -1;
     void  emitSpectrum (bool playing);                    // drain tap → Goertzel bands → emit
     std::array<float, 1024> spectralRing {};              // rolling mono history
     int   spectralRingPos = 0;
@@ -1220,7 +1433,7 @@ private:
         ++undoTxnSerial_;
     }
 
-    // ── Gesture coalescing (set_plugin_param / set_plugin_state) ─────────────────
+    // ── Gesture coalescing (set_plugin_param / set_plugin_state / set_master_plugin_param) ──
     // A drag sends many commands carrying one `gesture` id. The first opens a normal
     // transaction; each later call with the SAME id joins it instead of opening a new
     // one, as long as that transaction is still the current one and nothing else has
@@ -1279,6 +1492,58 @@ private:
     // logging — callers log once under their own command name (one JSONL line / action).
     juce::String applyAudioDeviceSetup (const juce::var& args);
 
+    // ── Output route + the intended output (MoshOps.AudioRoute.cpp) ──────────────────
+    // Speakers or headphones, as "audio_route" {outputRoute, outputDevice} and
+    // snapshot.audio.outputRoute; and the output the user last chose by hand, put back at
+    // launch and when it reappears. Nothing here exists headless.
+    // The JUCE device manager broadcasts after it has rescanned and, if the open device
+    // went away, after it has fallen back -- which is when the setup's output name changed.
+    struct AudioDeviceChangeRelay final : private juce::ChangeListener
+    {
+        AudioDeviceChangeRelay (MoshOps& o, juce::AudioDeviceManager& m) : owner (o), manager (m) { manager.addChangeListener (this); }
+        ~AudioDeviceChangeRelay() override { manager.removeChangeListener (this); }
+        void changeListenerCallback (juce::ChangeBroadcaster*) override { owner.outputRouteChanged(); }
+        MoshOps& owner;
+        juce::AudioDeviceManager& manager;
+    };
+    struct IntendedOutput { juce::String type, output; };
+    /** Builds the watcher once this session has asked for audio. Idempotent. */
+    void ensureOutputRouteWatcher();
+    /** Before the engine's device manager goes: called from the destructor. */
+    void destroyOutputRouteWatcher();
+    /** The hardware or the open device changed (message thread): publish, then restore. */
+    void outputRouteChanged();
+    /** Re-reads the route; emits "audio_route" and returns true when it or the name moved. */
+    bool publishOutputRoute();
+    /** Re-opens the intended output when audio/OutputRoute.h planOutputRestore says so. */
+    void restoreIntendedOutputIfDue();
+    /** What planOutputRestore decides from, read now (OutputRoute.h). */
+    audio::OutputRestoreFacts outputRestoreFacts();
+    /** set_audio_device {restoreIntended:true} (a HEAR click over the speakers): why the
+        intended output may not be re-opened now, or empty. The automatic restore's rules
+        (never mid-take, never a stalled or failed device) plus its bounded probe. */
+    juce::String restoreOnRequestRefusal();
+    IntendedOutput intendedOutput();
+    /** An explicit set_audio_device {outputDevice}: the new intention ("" forgets it). */
+    void rememberIntendedOutput (const juce::String& type, const juce::String& output);
+    /** Friends round 2: when the open output was LOST (JUCE fell back) and no intention is on
+        file, the lost output becomes the intention (audio/OutputRoute.h lostOutputToAdopt),
+        so a replug puts it back. Returns the adopted name, or "". No CoreAudio here: the
+        caller passes the facts, so --selftest drives it through adoptLostOutputForTest. */
+    juce::String adoptLostOutputIfDue (const juce::String& previous, const juce::String& current,
+                                       const juce::StringArray& listedOutputs);
+
+    std::unique_ptr<audio::OutputRouteWatcher> outputRouteWatcher_;
+    std::unique_ptr<AudioDeviceChangeRelay>    audioDeviceChangeRelay_;
+    juce::String   outputRoute_ { "unknown" };   // what the last audio_route said
+    juce::String   outputRouteDevice_;
+    IntendedOutput intendedOutput_;
+    bool intendedOutputLoaded_ = false;
+    bool outputPinnedByEnvironment_ = false;
+    bool outputRestorePending_ = false;      // due, but a take or a command was in the way
+    bool outputRestoreFailed_ = false;       // tried since it appeared; not again until it reappears
+    bool restoringIntendedOutput_ = false;
+
     // ── Standalone audition (file preview): plays an arbitrary audio file through the
     //    device, independent of the Edit (no undo, no log). Wired to the device manager
     //    lazily on first audition; torn down in stopAudition()/the destructor. ──
@@ -1289,6 +1554,24 @@ private:
     std::unique_ptr<juce::AudioFormatReaderSource> previewReader;
     bool previewWired = false;
     void stopAudition();
+
+    // ── "Hear the scale" (preview_scale, MoshOps.ScalePreview.cpp): the chosen key's scale,
+    //    one note a beat, played over the beat in time through its own device callback
+    //    beside the Edit's. Transient like the audition above: no undo, no log line, no
+    //    snapshot event. The 30 Hz timer stops it when the transport stops or jumps. ──
+    struct ScalePreviewPlayer;
+    struct ScalePreviewPlayerDeleter { void operator() (ScalePreviewPlayer*) const; };
+    std::unique_ptr<ScalePreviewPlayer, ScalePreviewPlayerDeleter> scalePreview_;
+    bool   scalePreviewWired_ = false;
+    bool   scalePreviewActive_ = false;
+    bool   scalePreviewArmed_ = false;  // false: waiting for a posted play/seek to land
+    double scalePreviewOffset_ = 0.0;   // edit time (unlooped) minus Tracktion's stream time
+    double scalePreviewEndUnlooped_ = 0.0;
+    juce::var cmdPreviewScale (const juce::var& args);
+    void stopScalePreview();
+    void armScalePreview();              // latch the offset and hand the waiting notes to the device
+    void tickScalePreview();             // timer: arm once a posted play/seek lands; stop on stop / jump / end
+    void unwireScalePreview();           // destructor: off the device before anything goes
 
     // ── Live note audition (MoshOps.Live.cpp): play a pitch through a track's REAL
     //    instrument on demand — the piano roll's "hear it as you drag", the drum pad
@@ -1421,7 +1704,10 @@ private:
     // Live 12's Space vs ⇧Space (Continue Playback) — cmdSetTransport's insert
     // marker (the position a normal stop returns to) and whether the current play
     // was started via continue (its stop leaves the playhead where it halted).
-    // Playback machine state: NOT undoable, never in the snapshot.
+    // Playback machine state: NOT undoable. Shown (friends round 2) as the derived
+    // transport.startMarker: this value while playing/recording, the playhead when stopped
+    // (play starts at the playhead). set_transport {marker} moves it alone, {position,
+    // keepMarker} seeks without it. Reset when the Edit is replaced.
     double insertMarkerSec = 0.0;
     bool   playStartedViaContinue = false;
 
@@ -1495,6 +1781,15 @@ private:
     juce::var  substituteRecoveryIds (const juce::var& args, const juce::HashMap<juce::String, juce::String>& idMap);
     juce::var  cmdRecoverSession (const juce::var& args);
     juce::var  cmdDiscardRecovery (const juce::var& args);
+    // Friends round 2 — the audio-stall watchdog's notice (MoshOps.AudioStall.cpp).
+    juce::var  cmdDismissAudioStall (const juce::var& args);
+    void       wireAudioStallWatchdog();
+    void       unwireAudioStallWatchdog();
+    juce::var  pendingAudioStall();   // snapshot.session.lastAudioStall (cached per file stat)
+    juce::File stallJsonlFile_;
+    juce::int64 stallJsonlSize_ = -2;
+    juce::int64 stallJsonlModified_ = 0;
+    juce::var  stallPending_;
     juce::var  cmdOpenWithoutPlugins (const juce::var& args);   // FS-T2 — plugin-crash safe mode
     bool        wasPlaying = false;
     // CAP-AUT-006 — did last tick's "mute_automation" rail carry anything? Drives the
@@ -1505,6 +1800,12 @@ private:
     bool        hadTunerReadings = false;
     // Did last tick's "plugin_meters" rail carry a reading? Same falling-edge rule.
     bool        hadPluginMeters = false;
+    // The "rec_wave" rail (MoshOps.RecWave.cpp): one cursor per recording lane, the key
+    // counter new takes draw from, and whether the last tick saw the transport recording
+    // (drives the single `ended` frame).
+    std::map<juce::String, recording::RecWaveCursor> recWaveCursors_;
+    int         recWaveNextKey_ = 0;
+    bool        recWaveRolling_ = false;
     // EditItemIDs (raw) of the metered plugins pluginMeters() saw on its previous call. A
     // plugin not in it (new, or back from an undone removal) has its reading consumed
     // and not reported, so data from before it left the chain can never surface.

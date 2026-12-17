@@ -20,6 +20,10 @@ LockManager::Scope LockManager::classify (const juce::String& command)
         "list_wave_inputs", "list_track_outputs", "list_takes", "list_colors", "list_loras",
         "list_directory", "list_training_sources", "list_drum_kits", "list_presets", "list_palette",
         "get_clip_peaks", "file_peaks", "get_command_log", "audition_file", "detect_clip_bpm",
+        "detect_clip_analysis",
+        // The user's preset library: files on this Mac, no track or clip is changed
+        // (save only reads the track's chain; the default is a machine preference).
+        "save_track_preset", "delete_track_preset", "set_default_track_preset",
         "list_transform_targets", "list_rave_models", "list_loras", "get_rhymes", "get_lyric_corpus_stats",
         // LoRA Lab audition. Renders a candidate adapter stack to a wav under the
         // session's lab/ dir and touches NO track, clip or render layer — it is
@@ -40,9 +44,14 @@ LockManager::Scope LockManager::classify (const juce::String& command)
         // playing notes on the same track can never conflict (nor can a peer's keypress
         // be blocked by someone else's lock on the track they are auditioning).
         "audition_note", "all_notes_off",
-        "stop_audition", "export_audio", "export_stems", "export_clip_consolidated", "save", "reload", "save_as", "new_project",
+        // "Hear the scale": a sound through this Mac's device only, no Edit state.
+        "preview_scale",
+        "stop_audition", "export_audio", "export_stems", "export_clip_consolidated", "save", "reload", "save_as", "rename_project", "new_project",
         // CAP-001 — local file recovery: reads/renames under the project dir, never a track edit.
         "list_recording_residue", "adopt_recording_residue", "quarantine_recording_residue",
+        // Friends round 2 — acknowledging this Mac's audio-stall notice: a line in the local
+        // logs, no Edit state, nothing a peer could hold.
+        "dismiss_audio_stall",
         "open_project", "set_transport", "stop_recording", "undo", "redo",
         // MOSHI-LOOP — the phone-pad / Booth recording loop. Same posture as
         // set_transport/stop_recording directly above: these drive the LOCAL transport
@@ -84,6 +93,9 @@ LockManager::Scope LockManager::classify (const juce::String& command)
         // Master-bus plugins — popping a native editor window is viewer-local (no state
         // to sync), same posture as open_plugin_editor above.
         "open_master_plugin_editor",
+        // Out-of-process hosting: a restart replaces this machine's helper process (no
+        // song state changes) and the hosting mode is a machine preference.
+        "restart_plugin", "restart_master_plugin", "set_plugin_hosting",
         "mp_serialize_track", "apply_remote_track", "mp_sync_locks",
         "mp_create_session", "mp_join_session", "mp_leave_session",
         "mp_claim_track", "mp_commit_track", "mp_broadcast_selection",
@@ -170,6 +182,13 @@ juce::String LockManager::ownerOf (const juce::String& key) const
 {
     auto it = locks_.find (key);
     return it != locks_.end() ? it->second : juce::String();
+}
+
+bool LockManager::createsTrack (const juce::String& command, const juce::var& args)
+{
+    if (command != "import_clip" && command != "import_clip_data")
+        return false;
+    return (bool) args.getProperty ("newTrack", false);
 }
 
 LockManager::Decision LockManager::decide (Scope scope, const juce::String& resolvedKey) const

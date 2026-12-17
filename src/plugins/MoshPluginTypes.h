@@ -32,6 +32,7 @@ inline void registerMoshPluginTypes (tracktion::engine::PluginManager& plugins)
     plugins.createBuiltInType<MoshOTTPlugin>();
     plugins.createBuiltInType<MoshSoftClipPlugin>();
     plugins.createBuiltInType<MoshXFeedbackPlugin>();
+    plugins.createBuiltInType<MoshGatePlugin>();
    #if MOSH_HAVE_ANIRA
     plugins.createBuiltInType<RaveInsertPlugin>();           // Route C.2, anira build only
    #endif
@@ -42,7 +43,8 @@ inline juce::StringArray moshPluginTypeNames()
 {
     juce::StringArray names { TrackMutePlugin::xmlTypeName, MasterSpectralTapPlugin::xmlTypeName,
                               MoshAutoTunePlugin::xmlTypeName, MoshOTTPlugin::xmlTypeName,
-                              MoshSoftClipPlugin::xmlTypeName, MoshXFeedbackPlugin::xmlTypeName };
+                              MoshSoftClipPlugin::xmlTypeName, MoshXFeedbackPlugin::xmlTypeName,
+                              MoshGatePlugin::xmlTypeName };
    #if MOSH_HAVE_ANIRA
     names.add (RaveInsertPlugin::xmlTypeName);
    #endif

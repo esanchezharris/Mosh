@@ -15,9 +15,11 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
   open_project: "replaces the open project — project-lifecycle decisions stay with the producer",
   open_recent: "replaces the open project — project-lifecycle decisions stay with the producer",
   save_as: "picks a filesystem destination — a file-picker decision, not a musical move (plain save IS agent-callable)",
+  rename_project: "renames the song's file on disk and trashes the old one — the song's name is the producer's call, from the V3 title",
   reload: "discards unsaved changes back to the last save — a data-loss gate that stays human",
   recover_session: "crash-recovery acceptance is an explicit human decision",
   discard_recovery: "throwing away a recovery point is an explicit human decision",
+  dismiss_audio_stall: "acknowledging the audio-stopped notice is the producer's own reading of a report about this Mac; it edits nothing in the song",
   list_recording_residue: "CAP-001 — read-only feed for the recovery notice's orphan-take list",
   adopt_recording_residue: "CAP-001 — landing a take the crash left on disk is an explicit human decision from the recovery notice",
   quarantine_recording_residue: "CAP-001 — setting a torn take aside (renamed, never deleted) is an explicit human decision from the recovery notice",
@@ -37,7 +39,13 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
   set_track_input: "physical input routing is set from the track's input picker with the device list in view",
   rescan_plugins: "the plugin scan is a slow, blocking maintenance op driven from the settings UI",
   apply_track_preset: "a vocal-chain preset is a manual producer choice from the inspector's Plugins group — agentic mixing is postponed, so Moshi inserting and tuning a dynamics chain is exactly what stays human for now",
+  save_track_preset: "saving the track's chain as a named preset is the producer's own choice from the inspector's Preset menu, and it writes a file on this Mac rather than editing the song",
+  delete_track_preset: "permanently removes one of the producer's own preset files from this Mac, behind a confirm in the Preset menu; never something Moshi does",
+  set_default_track_preset: "which chain a new recording song starts with on this Mac is the producer's own standing choice from the Preset menu; a machine preference, not an edit to the song",
   block_plugin: "the crash-blacklist is a safety console the producer manages",
+  restart_plugin: "restarts a sandboxed plug-in's helper process after it crashed or stopped — a recovery action the producer takes from the plug-in's badge, not a musical move",
+  restart_master_plugin: "restarts a sandboxed master-bus plug-in's helper process — a recovery action the producer takes from the Master row, not a musical move",
+  set_plugin_hosting: "whether third-party effects run in their own process is a machine setting the producer chooses in Settings",
   unblock_plugin: "retrying one quarantined plugin is a safety decision the producer makes from the insert dialog",
   clear_plugin_blocklist: "the crash-blacklist is a safety console the producer manages",
   get_plugin_blocklist: "read-only feed for the blacklist settings panel",
@@ -110,12 +118,15 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
 
   // ── read-only media plumbing — presentation data the model can't use ──────────
   get_clip_peaks: "waveform peak arrays for canvas drawing — meaningless to the model",
+  detect_clip_analysis:
+    "read-only tempo and key of a dropped beat, for the first-beat dialog that offers them; the agent keeps detect_clip_bpm (no AI feature in the friends build)",
   file_peaks: "waveform peak arrays for the file browser — meaningless to the model",
   audition_file: "pre-import audition is a listening affordance; the agent can't hear it",
   promote_lora_checkpoint: "the LoRA Lab's Keep verb — it makes one auditioned checkpoint permanent. The decision it records is a listening judgement the agent cannot make (the round that motivated the Lab found a 25-epoch adapter with better character than a 44-epoch one scoring 0.14 higher), and it is the one action in the Lab that is NOT disposable: it writes into the producer's library, outside the edit, where undo does not reach",
   render_lora_take: "the LoRA Lab's audition render. It exists BECAUSE the numbers disagree with the ears — a 25-epoch adapter beat a 44-epoch one that scored 0.14 higher — so the whole verb is 'produce a candidate for a human to judge'. An agent calling it would be generating audio it cannot evaluate, and the only signal that decides the outcome is the one it does not have",
   stop_audition: "pre-import audition is a listening affordance; the agent can't hear it",
   audition_note: "sounds a note through the track's instrument for the producer to hear — a listening affordance the agent can't hear, and it changes nothing, so there is no result for it to reason about",
+  preview_scale: "plays the chosen key's scale over the beat for the singer to hear — a listening check the agent can't hear, and it changes nothing, so there is no result for it to reason about",
   all_notes_off: "panic-stops whatever the keyboard or piano roll left sounding; a live-performance affordance, not a musical edit",
   capture_midi: "keeps what the producer just PLAYED but did not record — the model has no performance sitting in the retrospective buffer, so there is nothing for it to capture (set_record_options, which decides how a take behaves, IS agent-callable)",
 
@@ -215,6 +226,7 @@ export const UI_ONLY_COMMANDS: Readonly<Record<string, string>> = {
 /** Deliberately not a UI control — the shape has no sensible direct affordance. */
 export const AGENT_ONLY_COMMANDS: Readonly<Record<string, string>> = {
   write_automation_curve: "writes a whole curve in one call — the UI's story is drawing points on the automation canvas, which is a different (and better) gesture",
+  detect_clip_bpm: "the agent's read-only tempo estimate (the warp skills use it); the checklist's Beat step and the first-beat dialog listen with detect_clip_analysis, which answers tempo and key in one read",
   list_takes: "a read-only re-read of data every wave clip ALREADY carries in the snapshot — cmdListTakes and clipToVar run the identical getTakeDescriptions()/getCurrentTake() pair into the identical shape, so the Inspector's Takes tab enumerates and switches takes with no command call at all",
 };
 
@@ -225,6 +237,7 @@ export const AGENT_ONLY_COMMANDS: Readonly<Record<string, string>> = {
  * up forces its removal here and the list can only shrink.
  */
 const RETIRED_SHELL_GAP = "only the retired shells had a control; V3 has none yet (shell retirement §4a)";
+const SENDS_PARKED_GAP = "sends and buses are out of the V3 interface for now (owner, 2026-12-16)";
 
 export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   // ── arrangement / editing ────────────────────────────────────────────────────
@@ -382,11 +395,19 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   // it should is the owner's product question (docs/SHELL-RETIREMENT-PLAN-2026-11-17.md §4a).
   // Each command stays tested through the bridge from a V3 boot (the ui/e2e/v3-* specs
   // marked NO-V3-UI) and natively. Ratchet 0 → 50 (61 less the 11 group commands removed
-  // in the same change).
+  // in the same change). 50 → 45 on 2026-12-01: V3's Master row (Arrangement.tsx) and the
+  // master inspector reach bypass / open-editor / remove / reorder / set-param on the
+  // master chain (v3/pluginChain.ts; ui/e2e/v3-master.spec.ts drives them by mouse).
+  // 45 → 44 on 2026-12-14: remove_track, from the track right-click menu's Delete track
+  // (v3/ContextMenu.tsx; ui/e2e/v3-tracks.spec.ts drives it by mouse).
   accept_lyric_proposal: RETIRED_SHELL_GAP,
   add_automation_point: RETIRED_SHELL_GAP,
+  // Sends left V3's inspector on 2026-12-16 (owner). An old song's audible send can still be
+  // removed there (remove_send), and Moshi can no longer make one (aiTools.ts).
+  add_send: SENDS_PARKED_GAP,
+  create_bus: SENDS_PARKED_GAP,
+  set_send_level: SENDS_PARKED_GAP,
   assert_lyric_line: RETIRED_SHELL_GAP,
-  bypass_master_plugin: RETIRED_SHELL_GAP,
   clear_automation: RETIRED_SHELL_GAP,
   create_annotation: RETIRED_SHELL_GAP,
   create_lyric_sheet: RETIRED_SHELL_GAP,
@@ -398,23 +419,18 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   move_section: RETIRED_SHELL_GAP,
   move_track: RETIRED_SHELL_GAP,
   normalize_clip: RETIRED_SHELL_GAP,
-  open_master_plugin_editor: RETIRED_SHELL_GAP,
   promote_take_region: RETIRED_SHELL_GAP,
   reject_lyric_proposal: RETIRED_SHELL_GAP,
   remove_annotation: RETIRED_SHELL_GAP,
   remove_automation_point: RETIRED_SHELL_GAP,
   remove_bus: RETIRED_SHELL_GAP,
   remove_lyric_line: RETIRED_SHELL_GAP,
-  remove_master_plugin: RETIRED_SHELL_GAP,
   remove_section: RETIRED_SHELL_GAP,
-  remove_send: RETIRED_SHELL_GAP,
   remove_tempo_change: RETIRED_SHELL_GAP,
-  remove_track: RETIRED_SHELL_GAP,
   rename_bus: RETIRED_SHELL_GAP,
   rename_clip: RETIRED_SHELL_GAP,
   rename_section: RETIRED_SHELL_GAP,
   rename_track: RETIRED_SHELL_GAP,
-  reorder_master_plugin: RETIRED_SHELL_GAP,
   set_automation_point: RETIRED_SHELL_GAP,
   set_clip_crossfade: RETIRED_SHELL_GAP,
   set_clip_gain: RETIRED_SHELL_GAP,
@@ -422,7 +438,6 @@ export const UI_REACH_GAPS: Readonly<Record<string, string>> = {
   set_clip_warp: RETIRED_SHELL_GAP,
   set_lyric_constraint: RETIRED_SHELL_GAP,
   set_lyric_line: RETIRED_SHELL_GAP,
-  set_master_plugin_param: RETIRED_SHELL_GAP,
   set_record_options: RETIRED_SHELL_GAP,
   set_send_mute: RETIRED_SHELL_GAP,
   set_send_pan: RETIRED_SHELL_GAP,

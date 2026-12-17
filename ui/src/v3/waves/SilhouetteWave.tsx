@@ -1,6 +1,9 @@
+import { memo } from "react";
 import { silhouettePath, type PeakPair } from "./silhouette";
 
-export function SilhouetteWave({
+/** memo: its picture is stretched by the browser, not redrawn, when the timeline zooms; a pinch
+ *  re-lays every clip out each frame and must not rebuild every waveform with it. */
+export const SilhouetteWave = memo(function SilhouetteWave({
   peaks,
   selected = false,
   live = false,
@@ -29,4 +32,4 @@ export function SilhouetteWave({
       </svg>
     </div>
   );
-}
+});

@@ -1,3 +1,4 @@
+import { SENDS_PARKED, isSendCommand, parkedSendCommands } from "./agent/parkedSends";
 import type { Snapshot } from "./types";
 
 // Optional AI tools (docs/AI-TOOLS-OPTIONAL-BRIEF-2026-11-02.md). Mosh records and mixes
@@ -43,20 +44,29 @@ const NEEDS_SA3 = [
   "unfreeze_layer", "bounce_layer_to_clip", "remove_render_layer",
 ] as const;
 
-/** Agent commands to leave out of the brain's catalog on this Mac. Empty when every tool
- *  is present — and always empty for a snapshot without `aiTools`, so prompts built for
- *  datasets and benches stay byte-identical. */
+/** Agent commands to leave out of the brain's catalog: the AI tools this Mac doesn't have,
+ *  and sends. Always empty for a snapshot without `aiTools`. Datasets and benches use such
+ *  snapshots, so their prompts don't change with what a Mac has or the app offers: the mock
+ *  through __mockWholeCatalogForTests, the real engine through withoutAiTools. */
 export function unavailableAgentCommands(snapshot: Snapshot | null | undefined): ReadonlySet<string> {
   const t = aiToolsOf(snapshot);
   const out = new Set<string>();
   if (!t.on) NEEDS_PACK.forEach((c) => out.add(c));
   if (!t.on || !t.transcribe) NEEDS_TRANSCRIBE.forEach((c) => out.add(c));
   if (!t.sa3) NEEDS_SA3.forEach((c) => out.add(c));
+  parkedSendCommands(snapshot).forEach((c) => out.add(c));
   return out;
 }
 
-/** The refusal for one command, or null when this Mac can run it. */
+/** A real engine's snapshot as a dataset or bench should see it (scripts/lib/realEngine.mts). */
+export function withoutAiTools(snapshot: Snapshot): Snapshot {
+  const { aiTools: _left, ...rest } = snapshot;
+  return rest as Snapshot;
+}
+
+/** The refusal for one command, or null when Moshi can run it here. */
 export function aiToolsRefusal(snapshot: Snapshot | null | undefined, command: string): string | null {
   if (!unavailableAgentCommands(snapshot).has(command)) return null;
+  if (isSendCommand(command)) return SENDS_PARKED;
   return (NEEDS_SA3 as readonly string[]).includes(command) ? SA3_NEEDED : AI_TOOLS_NEEDED;
 }

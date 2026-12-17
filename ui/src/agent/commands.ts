@@ -36,7 +36,7 @@ const B = (name: string, required = true, desc?: string): ArgSpec => ({ name, ty
 export const BUILTIN_TYPES = [
   "4osc", "sampler", "4bandEq", "compressor", "reverb", "delay", "chorus",
   "phaser", "lowpass", "pitchShifter", "moshAutoTune", "moshOTT", "moshXFeedback",
-  "highpass", "softclip",
+  "highpass", "softclip", "moshGate",
 ] as const;
 
 export const AGENT_COMMANDS: AgentCommand[] = [
@@ -61,7 +61,7 @@ export const AGENT_COMMANDS: AgentCommand[] = [
 
   // ── clips ───────────────────────────────────────────────────────────────
   { command: "add_test_tone_clip", desc: "Drop a test-tone clip on a track (lands at 0)", args: [S("trackId", false), N("seconds", false, "duration in seconds"), N("freq", false, "Hz")] },
-  { command: "import_clip", desc: "Import an audio file onto a track at a given time", args: [S("file"), S("trackId", false), S("name", false), N("startSeconds", false, "seconds on the timeline")] },
+  { command: "import_clip", desc: "Import an audio file onto a track at a given time — trackId must be an existing track (an unknown id is an error, not a fallback); newTrack:true puts it on a new audio track instead; with neither it lands on the first audio track", args: [S("file"), S("trackId", false), B("newTrack", false, "create a new audio track for the clip (one undo removes both); cannot be combined with trackId"), S("name", false), N("startSeconds", false, "seconds on the timeline")] },
   { command: "add_midi_clip", desc: "Add an empty MIDI clip", args: [S("trackId"), N("start", false, "seconds"), N("length", false, "seconds")] },
   { command: "move_clip", desc: "Move a clip to a new start time (and optionally another track) — ripple:true makes same-track neighbors follow by the same distance", args: [S("clipId"), S("trackId", false), N("start", true, "seconds"), B("ripple", false, "shift later clips on the SAME track by the move distance; cannot be combined with trackId")] },
   // `offset` was read by cmdTrimClip (MoshOps.Clips.cpp) and sent by the drag layer
@@ -201,7 +201,7 @@ export const AGENT_COMMANDS: AgentCommand[] = [
   // ── plugins ─────────────────────────────────────────────────────────────
   { command: "list_builtins", desc: "List the built-in effects/instruments with their display names + categories (read-only) — you do NOT need this to load one, the 'type' names are already listed on load_builtin", args: [] },
   { command: "list_plugins", desc: "List the scanned VST3/AU plugins available to load (read-only) — the 'pluginId' names load_plugin/load_master_plugin take", args: [] },
-  { command: "load_builtin", desc: "Add a built-in effect/instrument to a track. type is EXACTLY one of: 4osc, sampler, 4bandEq, compressor, reverb, delay, chorus, phaser, lowpass, pitchShifter, moshAutoTune, moshOTT, moshXFeedback, highpass, softclip (an EQ is \"4bandEq\" — \"eq\" is rejected; \"highpass\" is a dedicated high-pass filter distinct from \"lowpass\"; \"softclip\" is a tanh soft clipper)", args: [S("trackId"), N("index", false, "chain position"), S("type")] },
+  { command: "load_builtin", desc: "Add a built-in effect/instrument to a track. type is EXACTLY one of: 4osc, sampler, 4bandEq, compressor, reverb, delay, chorus, phaser, lowpass, pitchShifter, moshAutoTune, moshOTT, moshXFeedback, highpass, softclip, moshGate (an EQ is \"4bandEq\" — \"eq\" is rejected; \"highpass\" is a dedicated high-pass filter distinct from \"lowpass\"; \"softclip\" is a tanh soft clipper; \"moshGate\" is a noise gate)", args: [S("trackId"), N("index", false, "chain position"), S("type")] },
   { command: "set_track_type", desc: "Set a track's type — 'drum' loads the working sampler + drum kit so its MIDI notes are audible", args: [S("trackId"), S("type", true, '"audio" | "drum"')] },
   { command: "load_drum_kit", desc: "Load the built-in drum kit onto a track's sampler (kick/snare/clap/hats/toms/crash) — omit kit for the bundled default", args: [S("trackId"), S("kit", false, "kit id from list_drum_kits")] },
   { command: "assign_sample", desc: "Map an audio file to a track's sampler: mode 'drum' (default, one-shot pad at one note) or 'melodic' (a pitched 808/bass played across the keyboard, note-length gated)", args: [S("trackId"), N("note", true, "MIDI pitch 0-127: the pad (drum) or the sample's root note (melodic)"), S("file", true, "audio file path"), S("name", false, "pad label"), N("gainDb", false), S("mode", false, "'drum' (default) or 'melodic'")] },
@@ -210,7 +210,7 @@ export const AGENT_COMMANDS: AgentCommand[] = [
   { command: "load_preset", desc: "Load a preset onto a track's instrument as one undo step (file from list_presets). A .vital targets the track's hosted Vital only (never another synth); a .json targets the built-in 4OSC and sets its whole patch (waves, filter, unison and every parameter). This is how a melodic track gets a REAL sound instead of the default patch", args: [S("trackId"), S("file", true, "preset file path from list_presets"), N("index", false, "target a specific plugin chain position; omit to auto-find the instrument")] },
   { command: "set_plugin_param", desc: "Set a plugin parameter (0-1) by chain index + param index", args: [S("trackId"), N("index"), N("paramIndex"), N("value", true, "0-1")] },
   { command: "bypass_plugin", desc: "Bypass/enable a plugin in a track's chain", args: [S("trackId"), N("index"), B("bypassed")] },
-  { command: "reorder_plugin", desc: "Move a plugin to a new chain position", args: [S("trackId"), N("index"), N("toIndex")] },
+  { command: "reorder_plugin", desc: "Move a plugin to a new chain position: toIndex is the index it ends up at once taken out of its old slot, clamped to the visible chain (never past the track's hidden fader). A move that changes nothing is ok {moved:false} with no undo step", args: [S("trackId"), N("index"), N("toIndex")] },
   { command: "open_plugin_editor", desc: "Pop out a plugin's native editor window", args: [S("trackId"), N("index")] },
   { command: "remove_plugin", desc: "Remove a plugin from a track's chain", args: [S("trackId"), N("index")] },
 

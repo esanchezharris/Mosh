@@ -1,12 +1,14 @@
 // Optional AI tools (docs/AI-TOOLS-OPTIONAL-BRIEF-2026-11-02.md): what the UI offers, what
 // the brain is told it can do, and what the agent path refuses, from snapshot.aiTools.
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AI_TOOLS_NEEDED, SA3_NEEDED, aiToolsOf, aiToolsRefusal, unavailableAgentCommands } from "./aiTools";
 import { commandCatalogPrompt } from "./agent/commands";
 import { systemPrompt } from "./agent/brainCore";
 import { buildLoopSystemPrompt } from "./agent/loop/loopPrompt";
 import { runAgentBatch } from "./agent/executor";
+import { SENDS_PARKED, isSendCommand } from "./agent/parkedSends";
+import { createTaskExecutor } from "./agent/loop/taskExec";
 import { useStore } from "./store";
 import { __resetMockForTests } from "./bridge.mock";
 import type { AiToolsSnapshot, CommandResult, Snapshot } from "./types";
@@ -30,9 +32,9 @@ describe("aiToolsOf", () => {
 });
 
 describe("unavailableAgentCommands / aiToolsRefusal", () => {
-  it("is empty when every tool is present or the field is absent", () => {
+  it("is empty when the field is absent, and only sends when every tool is present", () => {
     expect(unavailableAgentCommands(withTools()).size).toBe(0);
-    expect(unavailableAgentCommands(withTools(ALL)).size).toBe(0);
+    expect([...unavailableAgentCommands(withTools(ALL))].filter((c) => !isSendCommand(c))).toEqual([]);
   });
   it("a fresh Mac loses the pack, transcription and Re-Imagine commands", () => {
     const missing = unavailableAgentCommands(withTools(OFF));
@@ -57,7 +59,7 @@ describe("the brain's catalog", () => {
   it("is byte-identical without the field (datasets, benches, older native)", () => {
     expect(commandCatalogPrompt(new Set())).toBe(commandCatalogPrompt());
     expect(systemPrompt(withTools())).toContain("- render_layer(");
-    expect(systemPrompt(withTools(ALL))).toBe(systemPrompt(withTools()));
+    expect(systemPrompt(withTools(ALL))).toContain("- render_layer(");
   });
   it("never lists a command this Mac can't run, in either prompt", () => {
     for (const prompt of [systemPrompt(withTools(OFF)), buildLoopSystemPrompt(withTools(OFF))]) {
@@ -114,5 +116,41 @@ describe("runAgentBatch refuses a plan that needs a missing tool, whole and befo
     expect(cs.entries[0].error).toBe(AI_TOOLS_NEEDED);
     await useStore.getState().refresh();
     expect(useStore.getState().snapshot!.session.tempo).toBe(before);
+  });
+});
+
+// Sends left the interface on 2026-12-16; Moshi must not make routing nobody can see.
+describe("sends are parked for Moshi", () => {
+  const song = (buses?: Snapshot["buses"]): Snapshot => ({ ...withTools(ALL), ...(buses ? { buses } : {}) });
+  const bus = [{ bus: 0, name: "Reverb", trackId: "9" }] as unknown as Snapshot["buses"];
+
+  it("a song with no buses has no send commands at all", () => {
+    for (const prompt of [systemPrompt(song(), "more reverb on the vocal"), buildLoopSystemPrompt(song(), "send the vocal to a bus"),
+      buildLoopSystemPrompt(song(), "lower the master volume"), buildLoopSystemPrompt(song(), "pull the vocal out of the bus")])
+      for (const command of ["create_bus", "add_send", "set_send_level", "remove_send", "remove_bus"])
+        expect(prompt, command).not.toContain(command);
+  });
+
+  it("a song that already has a bus can have it turned down or removed, never another one made", () => {
+    const missing = unavailableAgentCommands(song(bus));
+    expect([...missing].sort()).toEqual(["add_send", "create_bus"]);
+    expect(aiToolsRefusal(song(bus), "create_bus")).toBe(SENDS_PARKED);
+    expect(aiToolsRefusal(song(bus), "remove_send")).toBeNull();
+    for (const ask of ["rename the reverb bus", "delete the empty return bus", "turn down the send"])
+      for (const command of missing) expect(buildLoopSystemPrompt(song(bus), ask), `${ask}: ${command}`).not.toContain(command);
+  });
+
+  it("a batch and a task both refuse create_bus before anything runs", async () => {
+    const exec = vi.fn(async (command: string) => ({ ok: true, command }));
+    const original = useStore.getState();
+    useStore.setState({ snapshot: song(), exec: exec as unknown as typeof original.exec, refresh: async () => {} });
+    try {
+      const batch = await runAgentBatch("reverb", [{ command: "create_bus", args: { name: "Verb" } }]);
+      expect(JSON.stringify(batch)).toContain(SENDS_PARKED);
+      const task = createTaskExecutor("reverb");
+      const step = await task.env.runBatch("step", [{ command: "create_bus", args: { name: "Verb" } }]);
+      expect(JSON.stringify(step)).toContain(SENDS_PARKED);
+      expect(exec.mock.calls.map(([c]) => c)).not.toContain("create_bus");
+    } finally { useStore.setState(original); }
   });
 });

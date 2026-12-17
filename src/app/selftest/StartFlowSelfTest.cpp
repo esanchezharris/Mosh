@@ -5,10 +5,14 @@
 //   START-FLOW      template -> beat on Beat -> BPM -> tempo + loop -> loop_setup (the
 //                   phone remote) -> Takes mirrors the Lead's Tuned Lead -> Clean Lead on
 //                   both lanes -> Clean->Tuned as ONE undo step ->
-//                   the import_clip fallback beatImport.ts undoes.
+//                   import_clip refuses a trackId that does not resolve.
 //   START-RELAUNCH  Tuned Lead survives a save and a cold load exactly once per lane.
 //   START-PHONE     the phone remote's commands work on the template's Lead vocal from the
 //                   plain workspace: no Booth, never Ad-libs or the Beat.
+//   BEAT-KEY        detect_clip_analysis hears a beat's tempo and key and changes nothing;
+//                   taking the suggestion (tempo + the tuner's key in one batch, then
+//                   set_key) is one undo step, the project key stays, and the beat is
+//                   neither stretched nor moved by the new tempo.
 //
 // Arming is hardware-gated (TPL-001 in SelfTest.cpp): headless the arm is issued but
 // never takes, so arming is asserted only under eng.hasAudio(). None of this is a
@@ -18,6 +22,10 @@
 #include "moshops/MoshOps.h"
 #include "moshops/TrackPresetEngine.h"
 #include "plugins/moshfx/MoshFxPlugins.h"
+
+#include <chrono>
+#include <iostream>
+#include <thread>
 
 namespace mosh
 {
@@ -189,6 +197,77 @@ juce::File writeClickBeat (const juce::File& dir, double bpm)
     return written ? file : juce::File();
 }
 
+/** A beat for BEAT-KEY: the 8-bar click of writeClickBeat at `bpm`, optionally over an
+    F minor chord bed (i-iv-v-i, a chord every two beats, F in the bass). The file carries
+    an ACID chunk that says it is `acidBeats` beats long, which is a different tempo from
+    the one it is played at; a clip that believed it would be stretched on import. */
+juce::File writeKeyBeat (const juce::File& dir, const String& fileName, double bpm, bool withBed, int acidBeats)
+{
+    constexpr double sr = 44100.0;
+    const int beats = 32;
+    const auto n = (int) std::llround (sr * beats * 60.0 / bpm);
+    std::vector<float> y ((size_t) n, 0.0f);
+    const int clickLen = (int) (sr * 0.012);
+    for (int beat = 0; beat < beats; ++beat)
+    {
+        const auto s0 = (int) std::llround (beat * 60.0 / bpm * sr);
+        const float gain = beat % 4 == 0 ? 0.6f : 0.35f;
+        for (int i = 0; i < clickLen && s0 + i < n; ++i)
+            y[(size_t) (s0 + i)] += gain * (1.0f - (float) i / (float) clickLen) * std::sin ((float) i * (beat % 4 == 0 ? 0.6f : 0.9f));
+    }
+    if (withBed)
+    {
+        auto tone = [&] (double midi, int from, int to, double gain)
+        {
+            const double hz = 440.0 * std::pow (2.0, (midi - 69.0) / 12.0);
+            const double attack = 0.01 * sr, release = 0.04 * sr;
+            for (int i = from; i < to && i < n; ++i)
+            {
+                const double t = (double) (i - from) / sr;
+                double v = 0.0;
+                for (int h = 1; h <= 6; ++h) v += std::sin (2.0 * juce::MathConstants<double>::pi * hz * h * t) / (double) h;
+                const double env = std::min ({ 1.0, (double) (i - from) / attack, (double) (to - i) / release });
+                y[(size_t) i] += (float) (gain * env * v);
+            }
+        };
+        const int roots[4] = { 0, 5, 7, 0 };
+        for (int chord = 0; chord * 2 < beats; ++chord)
+        {
+            const auto from = (int) std::llround (chord * 2 * 60.0 / bpm * sr);
+            const auto to   = (int) std::llround ((chord + 1) * 2 * 60.0 / bpm * sr);
+            const int root = 65 + roots[chord % 4];   // F4
+            tone (root, from, to, 0.08);
+            tone (root + 3, from, to, 0.08);
+            tone (root + 7, from, to, 0.08);
+            tone (41, from, to, 0.16);                // F2
+        }
+    }
+    juce::AudioBuffer<float> buf (2, n);
+    buf.copyFrom (0, 0, y.data(), n);
+    buf.copyFrom (1, 0, y.data(), n);
+
+    juce::StringPairArray acid;
+    acid.set (juce::WavAudioFormat::acidOneShot, "0");
+    acid.set (juce::WavAudioFormat::acidizerFlag, "1");
+    acid.set (juce::WavAudioFormat::acidBeats, String (acidBeats));
+    acid.set (juce::WavAudioFormat::acidNumerator, "4");
+    acid.set (juce::WavAudioFormat::acidDenominator, "4");
+    acid.set (juce::WavAudioFormat::acidTempo, String (acidBeats * 60.0 / ((double) n / sr), 3));
+
+    dir.createDirectory();
+    auto file = dir.getChildFile (fileName);   // no tempo and no key in the name
+    file.deleteFile();
+    juce::WavAudioFormat format;
+    auto stream = file.createOutputStream();
+    if (stream == nullptr) return {};
+    std::unique_ptr<juce::AudioFormatWriter> writer (format.createWriterFor (stream.get(), sr, 2u, 16, acid, 0));
+    if (writer == nullptr) return {};
+    stream.release();
+    const bool written = writer->writeFromAudioSampleBuffer (buf, 0, n);
+    writer.reset();
+    return written ? file : juce::File();
+}
+
 /** findPresetFile (vocalSetup.ts): list_presets names file stems. */
 String presetFileNamed (MoshOps& ops, const String& stem)
 {
@@ -288,8 +367,8 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
         // detectBpm (beatImport.ts): read-only, and it may hear the double.
         const auto detected = command (ops, "detect_clip_bpm", object ({ { "clipId", clipId } }));
         const double bpm = (double) dataOf (detected).getProperty ("bpm", 0.0);
-        check (ok (detected) && ((bpm >= 86.0 && bpm <= 90.0) || (bpm >= 172.0 && bpm <= 180.0)),
-               "detect_clip_bpm hears 88 BPM or its octave (" + String (bpm, 2) + ")" + why (detected));
+        check (ok (detected) && (bpm == 88.0 || bpm == 176.0),
+               "detect_clip_bpm hears exactly 88 BPM or its octave (" + String (bpm, 2) + ")" + why (detected));
 
         // confirmTempo (beatImport.ts): the tempo, then the loop to the clip as the snapshot has it.
         const auto tempo = command (ops, "set_tempo", object ({ { "bpm", 88 } }));
@@ -407,21 +486,21 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
                        + String (presetStages (ops, lane, kCleanId)) + ", tuned " + String (presetStages (ops, lane, kTunedId))
                        + ", AutoTune " + String (pluginsOfType (ops, lane, "moshAutoTune")) + ")");
 
-        // The fallback beatImport.ts undoes: a trackId that does not resolve is not an error,
-        // the clip lands on the first audio track, and data.trackId says which.
+        // A trackId that does not resolve is an error (strict since 2026-12-01): nothing lands,
+        // so there is no stray clip for beatImport.ts to take back off. It maps the error to
+        // its "Backing track went missing" sentence instead.
         String firstAudio;
         if (auto* track = te::getAudioTracks (eng.edit()).getFirst())
             firstAudio = track->itemID.toString();
         const int before = clipCount (ops, firstAudio);
+        const int depthBefore = eng.edit().getUndoManager().getUndoDescriptions().size();
         const auto stray = command (ops, "import_clip", object ({ { "file", beat.getFullPathName() },
                                                                   { "trackId", "no-such-track" }, { "startSeconds", 0 } }));
-        check (ok (stray), "import_clip with an unresolvable trackId still succeeds (the fallback)" + why (stray));
-        check (firstAudio.isNotEmpty() && dataOf (stray).getProperty ("trackId", var()).toString() == firstAudio
-                   && clipCount (ops, firstAudio) == before + 1,
-               "...it lands on the first audio track and data.trackId names that track ("
-                   + dataOf (stray).getProperty ("trackId", var()).toString() + ")");
-        check (ok (command (ops, "undo")) && clipCount (ops, firstAudio) == before,
-               "...and one undo takes the stray clip back off, as beatImport.ts does");
+        check (! ok (stray) && stray.getProperty ("error", var()).toString() == "no track: no-such-track",
+               "import_clip with an unresolvable trackId is refused with 'no track: <id>'" + why (stray));
+        check (firstAudio.isNotEmpty() && clipCount (ops, firstAudio) == before
+                   && eng.edit().getUndoManager().getUndoDescriptions().size() == depthBefore,
+               "...nothing lands on the first audio track and no undo step is recorded");
     }
 
     // ── START-RELAUNCH ───────────────────────────────────────────────────────────────
@@ -436,6 +515,108 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
         check (switched.isEmpty(), "the switch to Tuned Lead ran again" + (switched.isEmpty() ? String() : " -- " + switched));
         check (pluginsOfType (ops, vocal, "moshAutoTune") == 1 && pluginsOfType (ops, takes, "moshAutoTune") == 1,
                "before saving, each lane has one AutoTune");
+
+        // Detune is one setting for the pair (2026-12-16): the mic is heard through Takes,
+        // a kept pass plays back through the Lead. Both ways round, a whole drag is one undo
+        // step, and nothing else on the tuner is carried over.
+        {
+            auto& um = eng.edit().getUndoManager();
+            auto steps = [&um] { return um.getUndoDescriptions().size(); };
+            auto trackOf = [&eng] (const String& id) { return te::findAudioTrackForID (eng.edit(), te::EditItemID::fromString (id)); };
+            auto cents = [&eng] (const String& lane, int param = 9)
+            {
+                const auto found = liveAutoTunes (eng.edit(), lane);
+                return found.size() == 1 ? found[0]->getAutomatableParameter (param)->getCurrentValue() : -999.0f;
+            };
+            auto near = [] (float a, float b) { return std::abs (a - b) < 1.0e-3f; };
+            auto set = [&] (const String& lane, int param, double norm, const String& gesture = {})
+            {
+                const auto found = liveAutoTunes (eng.edit(), lane);
+                auto* track = trackOf (lane);
+                auto args = object ({ { "trackId", lane }, { "paramIndex", param }, { "value", norm },
+                                      { "index", found.size() == 1 && track != nullptr ? track->pluginList.indexOf (found[0]) : -1 } });
+                if (gesture.isNotEmpty())
+                    args.getDynamicObject()->setProperty ("gesture", gesture);
+                return command (ops, "set_plugin_param", args);
+            };
+            auto linkedTo = [] (const var& result) { return dataOf (result).getProperty ("linkedTrackId", var()).toString(); };
+
+            check (near (cents (vocal), 0.0f) && near (cents (takes), 0.0f), "DETUNE LINK: both lanes start at 0 cents");
+            auto before = steps();
+            auto result = set (takes, 9, 0.4, "detune-drag");
+            check (ok (result) && linkedTo (result) == vocal && near (cents (takes), -20.0f) && near (cents (vocal), -20.0f),
+                   "DETUNE LINK: -20 cents set on Takes is on the Lead too" + why (result));
+            result = set (takes, 9, 0.35, "detune-drag");
+            check (ok (result) && near (cents (takes), -30.0f) && near (cents (vocal), -30.0f) && steps() == before + 1,
+                   "DETUNE LINK: the rest of that drag moves both, still one undo step");
+            check (ok (command (ops, "undo")) && near (cents (takes), 0.0f) && near (cents (vocal), 0.0f),
+                   "DETUNE LINK: one undo takes both lanes back to 0");
+            check (ok (command (ops, "redo")) && near (cents (takes), -30.0f) && near (cents (vocal), -30.0f),
+                   "DETUNE LINK: redo puts both back at -30");
+            result = set (vocal, 9, 0.6);
+            check (ok (result) && linkedTo (result) == takes && near (cents (takes), 20.0f) && near (cents (vocal), 20.0f),
+                   "DETUNE LINK: +20 cents set on the Lead is on Takes too");
+
+            // Only Detune: Retune speed stays the track's own, and so does Key here.
+            const auto retuneBefore = cents (takes, 2);
+            result = set (vocal, 2, 0.9);
+            check (ok (result) && linkedTo (result).isEmpty() && near (cents (takes, 2), retuneBefore) && ! near (cents (vocal, 2), retuneBefore),
+                   "DETUNE LINK: Retune speed is not linked");
+            check (ok (command (ops, "undo")), "DETUNE LINK: undo the Retune speed");
+
+            // A frozen lane's sound is a rendered file: it is left alone, the edit still lands.
+            if (auto* lead = trackOf (vocal))
+            {
+                lead->state.setProperty (ids::moshFrozen, true, nullptr);
+                result = set (takes, 9, 0.45);
+                check (ok (result) && linkedTo (result).isEmpty() && near (cents (takes), -10.0f) && near (cents (vocal), 20.0f),
+                       "DETUNE LINK: a frozen Lead is not written");
+                lead->state.removeProperty (ids::moshFrozen, nullptr);
+            }
+            // Nor is the partner written while the edited lane's own Detune follows a curve:
+            // playback puts that lane back on it, so only the partner would have moved.
+            {
+                const auto found = liveAutoTunes (eng.edit(), takes);
+                auto param = found.size() == 1 ? found[0]->getAutomatableParameterByID ("detune") : nullptr;
+                check (param != nullptr, "DETUNE LINK: the Takes AutoTune has a Detune");
+                if (param != nullptr)
+                {
+                    param->getCurve().addPoint (tracktion::TimePosition::fromSeconds (1.0), 10.0f, 0.0f, nullptr);
+                    param->getCurve().addPoint (tracktion::TimePosition::fromSeconds (2.0), 10.0f, 0.0f, nullptr);
+                    result = set (takes, 9, 0.65);
+                    check (ok (result) && linkedTo (result).isEmpty() && near (cents (vocal), 20.0f),
+                           "DETUNE LINK: an automated Detune on the edited lane is not carried over");
+                    param->getCurve().clear (nullptr);
+                }
+            }
+            // Lanes left apart (an older song) meet again at the next change.
+            before = steps();
+            result = set (takes, 9, 0.5);
+            check (ok (result) && near (cents (takes), 0.0f) && near (cents (vocal), 0.0f) && steps() == before + 1,
+                   "DETUNE LINK: lanes that were apart are together after the next change");
+
+            // A NEW AutoTune on one lane starts at the other lane's Detune: by hand, and by a
+            // preset (the bundled Tuned Lead is at 0). Three undos put the lane back.
+            result = set (takes, 9, 0.35);
+            const auto tunerOn = [&] (const String& lane)
+            {
+                const auto found = liveAutoTunes (eng.edit(), lane);
+                auto* track = trackOf (lane);
+                return found.size() == 1 && track != nullptr ? track->pluginList.indexOf (found[0]) : -1;
+            };
+            const auto removed = command (ops, "remove_plugin", object ({ { "trackId", vocal }, { "index", tunerOn (vocal) } }));
+            check (ok (removed) && pluginsOfType (ops, vocal, "moshAutoTune") == 0, "DETUNE LINK: AutoTune removed from the Lead" + why (removed));
+            result = command (ops, "load_builtin", object ({ { "trackId", vocal }, { "type", "moshAutoTune" } }));
+            check (ok (result) && near (cents (vocal), -30.0f) && near (cents (takes), -30.0f),
+                   "DETUNE LINK: an AutoTune added to the Lead by hand starts at Takes' -30 cents" + why (result));
+            check (ok (command (ops, "undo")), "DETUNE LINK: undo the added AutoTune");
+            result = command (ops, "apply_track_preset", object ({ { "trackId", vocal }, { "file", tunedFile } }));
+            check (ok (result) && near (cents (vocal), -30.0f) && near (cents (takes), -30.0f),
+                   "DETUNE LINK: an AutoTune a preset adds to the Lead starts at Takes' -30 cents" + why (result));
+            check (ok (command (ops, "undo")) && ok (command (ops, "undo")) && ok (command (ops, "undo"))
+                       && near (cents (vocal), 0.0f) && near (cents (takes), 0.0f),
+                   "DETUNE LINK: undone, both lanes are back at 0 with one AutoTune each");
+        }
         const auto saved = command (ops, "save");
         check (ok (saved), "save ok" + why (saved));
         const auto savedFile = eng.editFile();
@@ -533,8 +714,12 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
             check (pairTakes == templateTakes && ! (bool) dataOf (setup).getProperty ("created", true)
                        && ops.snapshot().getProperty ("tracks", var()).size() == tracksAtStart,
                    "pairing the phone reuses the template's Takes lane instead of adding a second one");
-            check (trackVar (ops, pairTakes).getProperty ("name", var()).toString().startsWith ("Lead vocal"),
-                   "the Takes lane is named after the Lead vocal (" + trackVar (ops, pairTakes).getProperty ("name", var()).toString() + ")");
+            // Friends round 2: the template renames its takes lane "Recording" and moves it to
+            // the top; the pair is still the one loop_state names, by id.
+            check (trackVar (ops, pairTakes).getProperty ("name", var()).toString() == "Recording"
+                       && pairTakes == loopState().getProperty ("takesTrackId", var()).toString(),
+                   "the takes lane is the loop's takesTrackId and is named Recording ("
+                       + trackVar (ops, pairTakes).getProperty ("name", var()).toString() + ")");
         }
         check (! (bool) trackVar (ops, adlib).getProperty ("armed", true), "Ad-libs stays un-armed after the remote is set up");
 
@@ -559,6 +744,335 @@ void runStartFlowSelfTest (MoshEngine& eng, MoshOps& ops, const VocalPresetSelfT
             check (! said.containsIgnoreCase ("Pick a track"),
                    String (name) + " answers about the pass, not about a missing track (" + said + ")");
         }
+    }
+
+    // ── BEAT-KEY ─────────────────────────────────────────────────────────────────────
+    // The first beat dropped into a song: what the app hears in it (detect_clip_analysis,
+    // a read), and what taking the suggestion does (acceptSuggestion in
+    // ui/src/v3/beatSuggest.ts, command for command). The audio is a synthesised click
+    // over an F minor chord bed: this proves the command and the undo shape, not that the
+    // key estimate is right on real beats (VERIFICATION.md START-key is the owner's).
+    section ("BEAT-KEY: detect_clip_analysis hears tempo and key and mutates nothing; accepting is one undo step");
+    {
+        // Fetch the Edit on every read. new_project below frees the current Edit and builds
+        // a new one, so an UndoManager reference taken here would point into freed memory.
+        // It only looked right when the allocator put the new Edit at the old address;
+        // when it did not (1 run in 3 on CI), every depth read 0.
+        auto depth = [&eng] { return eng.edit().getUndoManager().getUndoDescriptions().size(); };
+        auto logTotal = [&ops] { return (int) dataOf (command (ops, "get_command_log", object ({ { "limit", 1 } }))).getProperty ("total", -1); };
+        auto session = [&ops] { return ops.snapshot().getProperty ("session", var()); };
+        auto sessionKey = [&] { return session().getProperty ("key", var()); };
+        auto tempoNow = [&] { return (double) session().getProperty ("tempo", 0.0); };
+        // Everything a read must leave alone, as text: the session block and every track.
+        auto songText = [&ops]
+        {
+            const auto snap = ops.snapshot();
+            return juce::JSON::toString (snap.getProperty ("session", var()), true)
+                 + juce::JSON::toString (snap.getProperty ("tracks", var()), true);
+        };
+
+        const auto made = command (ops, "new_project", object ({ { "template", "vocal" } }));
+        const auto beat  = dataOf (made).getProperty ("beatTrackId", var()).toString();
+        const auto lead  = dataOf (made).getProperty ("leadTrackId", var()).toString();
+        const auto takes = dataOf (made).getProperty ("takesTrackId", var()).toString();
+        check (ok (made) && beat.isNotEmpty() && lead.isNotEmpty() && takes.isNotEmpty(), "a fresh recording template" + why (made));
+        if (beat.isEmpty() || lead.isEmpty() || takes.isEmpty())
+            return;
+
+        // session.key.explicit: nobody has chosen a key in a new song, and the A minor the
+        // snapshot shows is only the default.
+        check (sessionKey().getProperty ("tonic", var()).toString() == "A"
+                   && sessionKey().getProperty ("mode", var()).toString() == "minor"
+                   && sessionKey().hasProperty ("explicit") && ! (bool) sessionKey().getProperty ("explicit", true),
+               "a new song's key is the A minor default and session.key.explicit is false ("
+                   + juce::JSON::toString (sessionKey(), true) + ")");
+
+        const double tempoBefore = tempoNow();
+        check (std::abs (tempoBefore - 88.0) > 5.0, "the song's tempo is not the beat's (" + String (tempoBefore, 2) + ")");
+
+        // The beat: 32 beats at 88 BPM, 21.82 s. Its ACID chunk says 40 beats, i.e. 110 BPM,
+        // which is neither the song's tempo nor the beat's.
+        const auto dir = eng.sessionDir().getChildFile ("beat-key");
+        const double beatSeconds = 32.0 * 60.0 / 88.0;
+        const auto beatFile = writeKeyBeat (dir, "first-beat.wav", 88.0, true, 40);
+        check (beatFile.existsAsFile(), "a click over an F minor bed was written, with an ACID chunk claiming 110 BPM");
+        const int depthBeforeImport = depth();
+        const auto imported = command (ops, "import_clip", object ({ { "file", beatFile.getFullPathName() },
+                                                                     { "trackId", beat }, { "startSeconds", 0 } }));
+        check (ok (imported), "import_clip onto Beat ok" + why (imported));
+        const auto clipId = dataOf (imported).getProperty ("clipId", var()).toString();
+        if (clipId.isEmpty())
+            return;
+        check (depth() == depthBeforeImport + 1, "the import is one undo step");
+
+        auto beatClip = [&] { return trackVar (ops, beat).getProperty ("clips", var())[0]; };
+        auto clipIsUntouched = [&] (const String& when)
+        {
+            const auto clip = beatClip();
+            const double start = (double) clip.getProperty ("start", -1.0), length = (double) clip.getProperty ("length", 0.0);
+            check (clip.getProperty ("id", var()).toString() == clipId && std::abs (start) < 1.0e-6
+                       && std::abs (length - beatSeconds) < 0.01 && ! (bool) clip.getProperty ("autoTempo", true),
+                   when + ", the beat starts at 0, is " + String (beatSeconds, 2) + " s long and does not follow the tempo (start "
+                       + String (start, 3) + ", length " + String (length, 3) + ", autoTempo "
+                       + String ((int) (bool) clip.getProperty ("autoTempo", true)) + ")");
+        };
+        clipIsUntouched ("as imported, whatever its ACID chunk says");
+
+        // ── the read ──
+        const int depthBeforeRead = depth();
+        const int logBeforeRead = logTotal();
+        const auto songBeforeRead = songText();
+        const auto analysed = command (ops, "detect_clip_analysis", object ({ { "clipId", clipId } }));
+        const auto analysis = dataOf (analysed);
+        const double bpm = (double) analysis.getProperty ("bpm", 0.0);
+        const auto key = analysis.getProperty ("key", var());
+        const auto tonic = key.getProperty ("tonic", var()).toString();
+        const auto mode = key.getProperty ("mode", var()).toString();
+        check (ok (analysed) && analysis.getProperty ("clipId", var()).toString() == clipId,
+               "detect_clip_analysis ok, and it names the clip" + why (analysed));
+        check (bpm == 88.0 || bpm == 176.0,
+               "it hears exactly 88 BPM or its octave, not the ACID chunk's 110 (" + String (bpm, 2) + ")");
+        {
+            const double confidence = (double) analysis.getProperty ("bpmConfidence", -1.0);
+            check (confidence > 0.0 && confidence <= 1.0, "bpmConfidence is in 0..1 (" + String (confidence, 3) + ")");
+        }
+        check ((tonic == "F" && mode == "minor") || (tonic == "G#" && mode == "major"),
+               "it hears F minor, or its relative A flat major spelt G# (" + tonic + " " + mode + ")");
+        {
+            const double confidence = (double) key.getProperty ("confidence", -1.0), margin = (double) key.getProperty ("margin", -9.0);
+            check (key.hasProperty ("confidence") && key.hasProperty ("margin") && confidence > 0.0 && confidence <= 1.0
+                       && margin >= -1.0 && margin <= 1.0,
+                   "the key carries a confidence and a margin (" + String (confidence, 3) + ", " + String (margin, 3) + ")");
+        }
+        {
+            juce::StringArray fields;
+            if (auto* o = analysis.getDynamicObject())
+                for (const auto& p : o->getProperties()) fields.add (p.name.toString());
+            fields.sort (false);
+            check (fields.joinIntoString (",") == "bpm,bpmConfidence,clipId,key",
+                   "the result is exactly {clipId, bpm, bpmConfidence, key} (" + fields.joinIntoString (",") + ")");
+        }
+        check (depth() == depthBeforeRead, "the read adds no undo step (" + String (depth()) + " vs " + String (depthBeforeRead) + ")");
+        check (logBeforeRead >= 0 && logTotal() == logBeforeRead,
+               "the read adds no line to the command log (" + String (logTotal()) + " vs " + String (logBeforeRead) + ")");
+        check (songText() == songBeforeRead, "the read leaves the session block and every track exactly as they were");
+
+        // detect_clip_bpm keeps its shape, and the two commands agree on this file. They
+        // share one windowed read and one estimate (src/audio/ClipAnalysis.h); the bit-for-
+        // bit agreement on longer files is pinned in tests/test_clip_analysis.cpp
+        // ("detect_clip_bpm's read and detect_clip_analysis agree bit for bit").
+        {
+            const auto plain = command (ops, "detect_clip_bpm", object ({ { "clipId", clipId } }));
+            check (ok (plain) && (double) dataOf (plain).getProperty ("bpm", 0.0) == bpm
+                       && (double) dataOf (plain).getProperty ("confidence", -1.0) == (double) analysis.getProperty ("bpmConfidence", -2.0)
+                       && ! dataOf (plain).hasProperty ("key"),
+                   "detect_clip_bpm keeps its {clipId, bpm, confidence} shape and agrees with detect_clip_analysis" + why (plain));
+        }
+
+        // The same answer twice.
+        {
+            const auto again = command (ops, "detect_clip_analysis", object ({ { "clipId", clipId } }));
+            check (juce::JSON::toString (again, true) == juce::JSON::toString (analysed, true), "asking again gives the same answer");
+        }
+
+        // Refusals: a clip that is not there, and no clipId at all.
+        {
+            const auto missing = command (ops, "detect_clip_analysis", object ({ { "clipId", "no-such-clip" } }));
+            check (! ok (missing) && errorOf (missing) == "no wave clip: no-such-clip",
+                   "a clipId that is not a wave clip is refused (" + errorOf (missing) + ")");
+            const auto none = command (ops, "detect_clip_analysis");
+            check (! ok (none) && errorOf (none).startsWith ("no wave clip"), "no clipId is refused (" + errorOf (none) + ")");
+            const auto track = command (ops, "detect_clip_analysis", object ({ { "clipId", beat } }));
+            check (! ok (track), "a track id is refused");
+            check (depth() == depthBeforeRead && logTotal() == logBeforeRead, "the refusals add no undo step and no log line");
+        }
+
+        // The two MoshOps halves the WebView bridge uses: the lookup alone on the message
+        // thread, then the listening on a worker. Together they must be the command, to
+        // the byte. (The bridge's own glue between them, webview/ClipAnalysisHop.h, is not
+        // crossed here: tests/test_clip_analysis_hop.cpp drives it with fakes.)
+        {
+            const auto resolved = command (ops, "detect_clip_analysis", object ({ { "clipId", clipId }, { "__resolveOnly", true } }));
+            const auto path = dataOf (resolved).getProperty ("file", var()).toString();
+            check (ok (resolved) && dataOf (resolved).getProperty ("clipId", var()).toString() == clipId
+                       && juce::File::isAbsolutePath (path) && juce::File (path).existsAsFile()
+                       && ! dataOf (resolved).hasProperty ("bpm") && ! dataOf (resolved).hasProperty ("key"),
+                   "the lookup half answers {clipId, file} and has not listened yet" + why (resolved));
+            const auto refused = command (ops, "detect_clip_analysis", object ({ { "clipId", "no-such-clip" }, { "__resolveOnly", true } }));
+            check (! ok (refused) && errorOf (refused) == "no wave clip: no-such-clip",
+                   "the lookup half refuses a missing clip with the command's own error");
+            var fromWorker;
+            if (juce::File::isAbsolutePath (path))
+            {
+                std::thread worker ([&] { fromWorker = MoshOps::clipAnalysisResult (clipId, juce::File (path)); });
+                worker.join();
+            }
+            check (juce::JSON::toString (fromWorker, true) == juce::JSON::toString (analysed, true),
+                   "the listening half, run on a worker thread, gives the command's result exactly");
+            const auto unreadable = MoshOps::clipAnalysisResult (clipId, dir.getChildFile ("not-there.wav"));
+            check (! ok (unreadable) && errorOf (unreadable) == "cannot read the audio file"
+                       && unreadable.getProperty ("command", var()).toString() == "detect_clip_analysis",
+                   "a file that cannot be read is an error, not a guess (" + errorOf (unreadable) + ")");
+            check (depth() == depthBeforeRead && logTotal() == logBeforeRead, "neither half adds an undo step or a log line");
+        }
+
+        // A click with no pitch in it: a tempo, and key null. Still ok.
+        {
+            const auto clickFile = writeKeyBeat (dir, "click-only.wav", 88.0, false, 40);
+            const auto clickImport = command (ops, "import_clip", object ({ { "file", clickFile.getFullPathName() },
+                                                                            { "trackId", lead }, { "startSeconds", 0 } }));
+            const auto clickId = dataOf (clickImport).getProperty ("clipId", var()).toString();
+            check (ok (clickImport) && clickId.isNotEmpty(), "a click-only file imported" + why (clickImport));
+            const auto heard = command (ops, "detect_clip_analysis", object ({ { "clipId", clickId } }));
+            const double clickBpm = (double) dataOf (heard).getProperty ("bpm", 0.0);
+            check (ok (heard) && dataOf (heard).hasProperty ("key") && dataOf (heard).getProperty ("key", var (1)).isVoid(),
+                   "a click alone is ok with key null" + why (heard) + " (" + juce::JSON::toString (dataOf (heard), true) + ")");
+            check ((clickBpm >= 86.0 && clickBpm <= 90.0) || (clickBpm >= 172.0 && clickBpm <= 180.0),
+                   "...and still a tempo (" + String (clickBpm, 2) + ")");
+            check (juce::JSON::toString (heard, true).contains ("\"key\": null") || juce::JSON::toString (heard, true).contains ("\"key\":null"),
+                   "...which reaches the UI as JSON null");
+            const auto undone = command (ops, "undo");   // take the click back off the Lead
+            check (ok (undone) && clipCount (ops, lead) == 0 && clipCount (ops, beat) == 1,
+                   "undo takes the click-only clip back off; the beat stays" + why (undone));
+        }
+
+        // ── taking the suggestion ──
+        // acceptSuggestion: effective writes only, in one batch, then set_key. Here: the
+        // tempo, and the tuner's Key and Scale on the Lead and its Takes lane wherever
+        // they differ from F minor (Key index 5 of 12, Scale index 2 of 3).
+        constexpr int kF = 5, kMinor = 2;
+        struct Tuner { String lane; const char* label; int index; float key, scale; };
+        std::vector<Tuner> tuners;
+        for (const auto& [lane, label] : { Lane { lead, "Lead" }, Lane { takes, "Takes" } })
+        {
+            const auto live = liveAutoTunes (eng.edit(), lane);
+            int index = -1;
+            const auto plugins = trackVar (ops, lane).getProperty ("plugins", var());
+            if (auto* arr = plugins.getArray())
+                for (auto& p : *arr)
+                    if (p.getProperty ("type", var()).toString() == "moshAutoTune")
+                        index = (int) p.getProperty ("index", -1);
+            check (live.size() == 1 && index >= 0, String (label) + " carries one Mosh AutoTune from the template");
+            if (live.size() == 1 && index >= 0)
+                tuners.push_back ({ lane, label, index, live[0]->getAutomatableParameter (0)->getCurrentValue(),
+                                    live[0]->getAutomatableParameter (1)->getCurrentValue() });
+        }
+        if (tuners.size() != 2)
+            return;
+        auto tunerReads = [&] (const Tuner& t, float wantKey, float wantScale)
+        {
+            const auto live = liveAutoTunes (eng.edit(), t.lane);
+            return live.size() == 1 && std::abs (live[0]->getAutomatableParameter (0)->getCurrentValue() - wantKey) < 1.0e-3
+                && std::abs (live[0]->getAutomatableParameter (1)->getCurrentValue() - wantScale) < 1.0e-3;
+        };
+
+        const int depthBeforeAccept = depth();
+        const auto keyBeforeAccept = juce::JSON::toString (sessionKey(), true);
+        int tunerWrites = 0;
+        {
+            const auto begun = command (ops, "batch_begin", object ({ { "name", "Beat tempo and key" } }));
+            check (ok (begun), "batch_begin {name:'Beat tempo and key'} ok" + why (begun));
+            const auto tempoSet = command (ops, "set_tempo", object ({ { "bpm", 88 } }));
+            check (ok (tempoSet), "set_tempo 88 inside the batch ok" + why (tempoSet));
+            for (const auto& t : tuners)
+            {
+                const std::pair<int, double> writes[] = { { 0, (double) kF / 11.0 }, { 1, (double) kMinor / 2.0 } };
+                const float now[] = { t.key, t.scale };
+                const float want[] = { (float) kF, (float) kMinor };
+                for (const auto& [paramIndex, value] : writes)
+                {
+                    if (std::abs (now[paramIndex] - want[paramIndex]) < 1.0e-3)
+                        continue;   // already there: acceptSuggestion writes nothing
+                    const auto set = command (ops, "set_plugin_param", object ({ { "trackId", t.lane }, { "index", t.index },
+                                                                                 { "paramIndex", paramIndex }, { "value", value } }));
+                    check (ok (set), String (t.label) + ": set_plugin_param " + String (paramIndex) + " inside the batch ok" + why (set));
+                    ++tunerWrites;
+                }
+            }
+            const auto ended = command (ops, "batch_end");
+            check (ok (ended), "batch_end ok" + why (ended));
+        }
+        check (tunerWrites >= 2, "the template's tuners were not already in F minor, so the batch wrote to both (" + String (tunerWrites) + " writes)");
+        check (depth() == depthBeforeAccept + 1,
+               "tempo and tuner key are ONE undo step (" + String (depth() - depthBeforeAccept) + " added)");
+        check (std::abs (tempoNow() - 88.0) < 1.0e-3, "the song is at 88 BPM (" + String (tempoNow(), 3) + ")");
+        for (const auto& t : tuners)
+            check (tunerReads (t, (float) kF, (float) kMinor), String (t.label) + "'s AutoTune reads back F minor");
+        clipIsUntouched ("after set_tempo 88");
+
+        const auto keySet = command (ops, "set_key", object ({ { "tonic", "F" }, { "mode", "minor" } }));
+        check (ok (keySet), "set_key F minor after the batch ok" + why (keySet));
+        check (depth() == depthBeforeAccept + 1, "set_key adds no undo step: the project key is a preference");
+        check (sessionKey().getProperty ("tonic", var()).toString() == "F" && sessionKey().getProperty ("mode", var()).toString() == "minor"
+                   && (bool) sessionKey().getProperty ("explicit", false),
+               "the snapshot's session.key is F minor and explicit (was " + keyBeforeAccept + ")");
+
+        // One undo: tempo and tuner together. The project key stays.
+        const auto undoAccept = command (ops, "undo");
+        check (ok (undoAccept), "undo after accepting ok" + why (undoAccept));
+        check (std::abs (tempoNow() - tempoBefore) < 1.0e-3, "ONE undo puts the tempo back (" + String (tempoNow(), 3) + ", was " + String (tempoBefore, 3) + ")");
+        for (const auto& t : tuners)
+            check (tunerReads (t, t.key, t.scale), "...and " + String (t.label) + "'s AutoTune Key and Scale back, in the same step");
+        check (sessionKey().getProperty ("tonic", var()).toString() == "F" && sessionKey().getProperty ("mode", var()).toString() == "minor"
+                   && (bool) sessionKey().getProperty ("explicit", false),
+               "...and the project key stays F minor, explicit");
+        check (clipCount (ops, beat) == 1, "...and the beat is still there");
+        clipIsUntouched ("after undoing the tempo");
+
+        // A second undo removes the imported beat.
+        const auto undoImport = command (ops, "undo");
+        check (ok (undoImport) && clipCount (ops, beat) == 0, "a second undo removes the imported beat" + why (undoImport));
+
+        // Redo twice: the beat, then tempo and tuner together.
+        const auto redoImport = command (ops, "redo");
+        check (ok (redoImport) && clipCount (ops, beat) == 1 && std::abs (tempoNow() - tempoBefore) < 1.0e-3,
+               "redo brings the beat back and nothing else" + why (redoImport));
+        const auto redoAccept = command (ops, "redo");
+        check (ok (redoAccept) && std::abs (tempoNow() - 88.0) < 1.0e-3 && tunerReads (tuners[0], (float) kF, (float) kMinor)
+                   && tunerReads (tuners[1], (float) kF, (float) kMinor),
+               "a second redo restores 88 BPM and F minor on both tuners" + why (redoAccept));
+        clipIsUntouched ("after redo");
+
+        // session.key.explicit survives a new project only as far as that project: a
+        // fresh song is back to "nobody has said".
+        {
+            const auto fresh = command (ops, "new_project", object ({ { "template", "vocal" } }));
+            check (ok (fresh) && ! (bool) sessionKey().getProperty ("explicit", true),
+                   "a new song starts with session.key.explicit false again" + why (fresh));
+        }
+
+        // Optional, for whoever wants numbers: MOSH_BEAT_ANALYSIS_TIME_FILES is a
+        // colon-separated list of audio files. Each is imported and the command timed
+        // (best of five, wall clock, on this thread). It prints; it checks nothing.
+        const auto timeFiles = juce::StringArray::fromTokens (
+            juce::SystemStats::getEnvironmentVariable ("MOSH_BEAT_ANALYSIS_TIME_FILES", {}), ":", "");
+        for (const auto& path : timeFiles)
+        {
+            if (path.trim().isEmpty()) continue;
+            const auto made2 = command (ops, "new_project", object ({ { "template", "vocal" } }));
+            const auto timedImport = command (ops, "import_clip", object ({ { "file", path.trim() },
+                                                                            { "trackId", dataOf (made2).getProperty ("beatTrackId", var()) },
+                                                                            { "startSeconds", 0 } }));
+            const auto timedId = dataOf (timedImport).getProperty ("clipId", var()).toString();
+            if (timedId.isEmpty()) { std::cout << "BEAT-KEY timing: could not import " << path << std::endl; continue; }
+            double bestAnalysis = 1.0e9, bestBpm = 1.0e9;
+            var last;
+            for (int run = 0; run < 5; ++run)
+            {
+                auto t0 = std::chrono::steady_clock::now();
+                last = command (ops, "detect_clip_analysis", object ({ { "clipId", timedId } }));
+                auto t1 = std::chrono::steady_clock::now();
+                command (ops, "detect_clip_bpm", object ({ { "clipId", timedId } }));
+                auto t2 = std::chrono::steady_clock::now();
+                bestAnalysis = std::min (bestAnalysis, std::chrono::duration<double, std::milli> (t1 - t0).count());
+                bestBpm      = std::min (bestBpm, std::chrono::duration<double, std::milli> (t2 - t1).count());
+            }
+            std::cout << "BEAT-KEY timing: " << juce::File (path.trim()).getFileName() << "  detect_clip_analysis "
+                      << bestAnalysis << " ms, detect_clip_bpm " << bestBpm << " ms  -> "
+                      << juce::JSON::toString (dataOf (last), true) << std::endl;
+        }
+        if (! timeFiles.isEmpty())
+            command (ops, "new_project", object ({ { "template", "vocal" } }));
     }
 }
 } // namespace mosh

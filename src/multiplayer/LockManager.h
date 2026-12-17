@@ -33,6 +33,14 @@ public:
         deliberately classified. Pure + static (Catch2-testable). */
     static Scope classify (const juce::String& command);
 
+    /** True when a command that classify() scopes to one track ALSO creates a track by
+        argument: import_clip / import_clip_data {newTrack:true}. Creating a track is
+        structural (create_track is SessionGlobal), so the guard must decide such a call
+        against sessionKey(), not against a track key it does not have. classify() and
+        tests/golden/lock_scopes.tsv keep the by-name verdict (Track); this is the
+        by-argument escalation. Pure + static (Catch2-testable). */
+    static bool createsTrack (const juce::String& command, const juce::var& args);
+
     // ── session lifecycle ───────────────────────────────────────────────────
     void activate (const juce::String& selfPeerId) { active_ = true; selfPeer_ = selfPeerId; }
     void deactivate() { active_ = false; selfPeer_.clear(); locks_.clear(); }

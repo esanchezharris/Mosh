@@ -12,6 +12,10 @@ target_sources(MoshTests PRIVATE
     test_utf8_literals.cpp
     # N1 — the macOS menu bar rebuilds only when File > Open Recent changed.
     test_recent_menu_signature.cpp
+    # The menu bar's model: menus, order, key equivalents, intents (src/app/MenuModel.h).
+    test_menu_model.cpp
+    # Space after Cmd+Tab: which first responders the WKWebView takes the keyboard back from.
+    test_webview_refocus_rule.cpp
     test_session_paths.cpp
     test_audio_device_startup.cpp
     test_webview_camera_permission.cpp
@@ -34,11 +38,25 @@ target_sources(MoshTests PRIVATE
     test_track_preset.cpp
     test_plugin_scan_progress.cpp
     test_moshfx_dsp.cpp
+    test_moshfx_ott.cpp
     # Low/high-pass slope: the Butterworth cascade MoshLowPassPlugin runs
     # (plugins/moshfx/MoshFilterDesign.h, header-only, juce_audio_basics).
     test_lowpass_design.cpp
+    # The audio-stall watchdog's detectors, frame walk, report and pending reader
+    # (src/audio/AudioStallDetector.h, header-only, juce_core).
+    test_audio_stall.cpp
     # Offline tempo estimate behind detect_clip_bpm (src/audio/BpmEstimate.h, header-only).
     test_bpm_estimate.cpp
+    # Offline key estimate behind detect_clip_analysis (src/audio/KeyEstimate.h, header-only).
+    test_key_estimate.cpp
+    # "Hear the scale" notes, bar grid and synth behind preview_scale (src/audio/ScalePreview.h).
+    test_scale_preview.cpp
+    # The file half of detect_clip_analysis (src/audio/ClipAnalysis.h, header-only,
+    # juce_audio_formats): one decode, then tempo and key, on any thread.
+    test_clip_analysis.cpp
+    # The WebView's worker hop for detect_clip_analysis (src/webview/ClipAnalysisHop.h,
+    # header-only, juce_core): lookup, worker, answer, against fakes.
+    test_clip_analysis_hop.cpp
     # Native AutoTune engine (docs/AUTOTUNE-SCOPE-2026-10-01.md). Header-only and
     # JUCE-free under src/plugins/moshfx/retune/.
     test_retune_shifter.cpp
@@ -70,6 +88,8 @@ target_sources(MoshTests PRIVATE
     test_recording_landing.cpp
     # CAP-001 — recording residue after an unclean exit (engine-free decisions).
     test_recording_residue.cpp
+    # REC-FOLDER — where a take lands: the song's "<stem> Recordings" folder (engine-free).
+    test_song_recordings.cpp
     # Skill Foundry Slice B, Task 1 — stable, persisted take identity. Engine-free
     # (juce_core + juce_data_structures only), same posture as RecordingLanding.h/
     # test_recording_landing.cpp above.
@@ -128,6 +148,10 @@ target_sources(MoshTests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/audio/CombinedAudioDevice.cpp
     # macOS only by its own #if; carries the hidden real-hardware test [.audio-combine-live].
     ${CMAKE_SOURCE_DIR}/src/audio/MacCoreAudioAggregateType.cpp
+    # Output route (speakers / headphones) and the put-back-the-chosen-output planner:
+    # pure, plus one read-only case for the CoreAudio watcher (a stub off macOS).
+    test_output_route.cpp
+    ${CMAKE_SOURCE_DIR}/src/audio/MacOutputRouteWatcher.cpp
     ${CMAKE_SOURCE_DIR}/src/multiplayer/LockManager.cpp
     ${CMAKE_SOURCE_DIR}/src/multiplayer/AudioRefValidation.cpp
     ${CMAKE_SOURCE_DIR}/src/multiplayer/OutboundQueue.cpp
@@ -150,6 +174,7 @@ target_sources(MoshTests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/plugins/transform/RaveEngine.cpp
     ${CMAKE_SOURCE_DIR}/src/plugins/moshfx/retune/RetuneCore.cpp
     ${CMAKE_SOURCE_DIR}/src/plugins/moshfx/MoshOTTDsp.cpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/moshfx/MoshGateDsp.cpp
     ${CMAKE_SOURCE_DIR}/src/plugins/moshfx/MoshXFeedbackDsp.cpp)
 
 target_include_directories(MoshTests PRIVATE ${CMAKE_SOURCE_DIR}/src)

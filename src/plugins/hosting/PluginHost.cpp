@@ -125,15 +125,24 @@ namespace
         std::vector<std::unique_ptr<EditorParameterWatcher>> watchers;
     };
 
-    // A native plugin-editor pop-out (03 §4) that notifies on close.
+    // A native plugin-editor pop-out (03 §4) that notifies on close. It holds its plugin:
+    // an undo can take the plugin out of the Edit while the window is open, and the
+    // plugin (with the processor the editor draws) must outlive the editor. The editor
+    // goes first, then the mirror, then the plugin reference.
     struct EditorWindow : DocumentWindow
     {
         std::function<void()> onClose;
+        te::Plugin::Ptr plugin;
         std::unique_ptr<EditorParameterMirror> parameterMirror;
         EditorWindow (const String& name) : DocumentWindow (name, Colours::black, closeButton)
         {
             setUsingNativeTitleBar (true);
             setResizable (true, false);
+        }
+        ~EditorWindow() override
+        {
+            clearContentComponent();
+            parameterMirror.reset();
         }
         void closeButtonPressed() override { if (onClose) onClose(); }
     };
@@ -152,10 +161,19 @@ namespace
     }
 }
 
+struct PluginHost::TestMirror
+{
+    te::Plugin::Ptr plugin;
+    std::unique_ptr<EditorParameterMirror> mirror;
+};
+
 PluginHost::PluginHost (te::Engine& e, File stateDirectory, File seedDirectory)
     : engine (e), stateDir (std::move (stateDirectory)), seedDir (std::move (seedDirectory)) {}
 PluginHost::~PluginHost()
 {
+    for (auto* mirror : testMirrors)
+        if (mirror->mirror) mirror->mirror->cancelPending();
+    testMirrors.clear();
     windowByPlugin.clear();
     editorWindows.clear();
 }
@@ -752,6 +770,7 @@ void PluginHost::openEditor (te::Plugin& plugin, EditorParameterCallback onParam
     if (inst == nullptr) return;
 
     auto win = std::make_unique<EditorWindow> (plugin.getName());
+    win->plugin = &plugin;
     AudioProcessorEditor* ed = inst->hasEditor() ? inst->createEditorIfNeeded() : nullptr;
     if (ed != nullptr) win->setContentOwned (ed, true);
     else               win->setContentOwned (new GenericAudioProcessorEditor (*inst), true);
@@ -767,9 +786,32 @@ void PluginHost::openEditor (te::Plugin& plugin, EditorParameterCallback onParam
     editorWindows.add (win.release());
 }
 
-void PluginHost::closeEditor (te::Plugin& plugin)
+void PluginHost::closeEditor (te::Plugin& plugin, bool discardPending)
 {
-    closeEditorByKey (keyFor (plugin));
+    closeEditorByKey (keyFor (plugin), discardPending);
+}
+
+void PluginHost::closeEditorsNotIn (const juce::Array<te::Plugin*>& live, std::function<void()> beforeClosing)
+{
+    StringArray gone;
+    for (auto* window : editorWindows)
+        if (auto* editorWindow = dynamic_cast<EditorWindow*> (window))
+            if (editorWindow->plugin != nullptr && ! live.contains (editorWindow->plugin.get()))
+                gone.add (keyFor (*editorWindow->plugin));
+    for (auto* mirror : testMirrors)
+        if (mirror->plugin != nullptr && ! live.contains (mirror->plugin.get()))
+            gone.addIfNotAlreadyThere (keyFor (*mirror->plugin));
+    if (! gone.isEmpty() && beforeClosing)
+        beforeClosing();
+    for (const auto& key : gone)
+        closeEditorByKey (key, true);
+}
+
+void PluginHost::attachParameterMirrorForTests (te::Plugin& plugin, EditorParameterCallback callback)
+{
+    auto* mirror = testMirrors.add (new TestMirror());
+    mirror->plugin = &plugin;
+    mirror->mirror = std::make_unique<EditorParameterMirror> (plugin, std::move (callback));
 }
 
 void PluginHost::closeAllEditors()
@@ -777,19 +819,34 @@ void PluginHost::closeAllEditors()
     // Full-app teardown happens after MainWindow (and therefore the WebView bridge)
     // is gone. Do not flush an in-flight native-editor gesture into a dead event sink;
     // an ordinary user close still goes through closeEditor() and flushes normally.
+    // MoshOps also calls this before it replaces the Edit: a gesture on the outgoing
+    // song must not land as an edit on the incoming one.
     for (auto* window : editorWindows)
         if (auto* editorWindow = dynamic_cast<EditorWindow*> (window))
             if (editorWindow->parameterMirror)
                 editorWindow->parameterMirror->cancelPending();
     windowByPlugin.clear();
     editorWindows.clear();
+    for (auto* mirror : testMirrors)
+        if (mirror->mirror) mirror->mirror->cancelPending();
+    testMirrors.clear();
 }
 
-void PluginHost::closeEditorByKey (const juce::String& key)
+void PluginHost::closeEditorByKey (const juce::String& key, bool discardPending)
 {
+    for (int i = testMirrors.size(); --i >= 0;)
+        if (auto* mirror = testMirrors[i]; mirror->plugin != nullptr && keyFor (*mirror->plugin) == key)
+        {
+            if (discardPending && mirror->mirror) mirror->mirror->cancelPending();
+            testMirrors.remove (i);
+        }
     if (! windowByPlugin.contains (key)) return;
     auto* w = windowByPlugin[key];
     windowByPlugin.remove (key);
+    if (discardPending)
+        if (auto* editorWindow = dynamic_cast<EditorWindow*> (w))
+            if (editorWindow->parameterMirror)
+                editorWindow->parameterMirror->cancelPending();
     for (int i = editorWindows.size(); --i >= 0;)
         if (editorWindows[i] == w)
             editorWindows.remove (i);   // OwnedArray deletes it

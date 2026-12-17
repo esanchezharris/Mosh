@@ -18,7 +18,7 @@
 // OpenAI-compatible call.
 
 import type { Snapshot, CommandResult } from "../types";
-import { __resetMockForTests, mockExecute, mockSnapshot } from "../bridge.mock";
+import { __mockWholeCatalogForTests, __resetMockForTests, mockExecute, mockSnapshot } from "../bridge.mock";
 import { validateCommand } from "../agent/commands";
 import { systemPrompt, parseReply } from "../agent/brainCore";
 import {
@@ -89,6 +89,7 @@ async function runArc(
   const harvestedAt = opts.harvestedAt ?? new Date().toISOString();
 
   __resetMockForTests();
+  __mockWholeCatalogForTests();   // a dataset sees every command, as aiTools.ts says
 
   const lines: LineOut[] = [];
   const tuples: Tuple[] = [];

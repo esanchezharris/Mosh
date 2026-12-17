@@ -110,6 +110,23 @@ describe("v3 Moshi dock", () => {
     });
   };
 
+  it("an ask the skill can't do goes to the loop after its 'which track?' too, with the ask and the track", async () => {
+    useStore.setState({ snapshot: {
+      session: {}, buses: [], tracks: [{ id: "1", name: "Lead vocal", clips: [] }, { id: "2", name: "Vocal 2", clips: [] }],
+    } as never, refresh: async () => {} });
+    vi.stubEnv("VITE_MOSH_ENABLE_EXPERIMENTAL_AGENT_LOOP", "1");
+    vi.mocked(runLoopTask).mockResolvedValueOnce(undefined as never);
+    vi.mocked(runStudioSkillV1)
+      .mockResolvedValueOnce({ kind: "needs_choice", skill: "explicit-balance", version: "1", say: "which one?", continuationToken: "t",
+        options: [{ id: "1", label: "Lead vocal" }, { id: "2", label: "Vocal 2" }] })
+      .mockResolvedValueOnce({ kind: "unsupported", code: "no_match", say: "no sends" });
+    await mount();
+    await ask(host, "more reverb on the vocal");
+    expect(runLoopTask).not.toHaveBeenCalled();
+    await ask(host, "Lead vocal");
+    expect(vi.mocked(runLoopTask).mock.calls.map(([text]) => text)).toEqual(['more reverb on the vocal (the track is "Lead vocal")']);
+  });
+
   it("recording disables the dock", async () => {
     expect(recordingDisablesDock(true)).toBe(true);
     expect(recordingDisablesDock(false)).toBe(false);

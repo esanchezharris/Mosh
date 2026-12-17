@@ -7,12 +7,14 @@
 #include "app/RecentMenuSignature.h"
 #include "app/SelfTest.h"
 #include "app/LiveInstrumentSmoke.h"
+#include "app/MasterPluginRemoveSmoke.h"
 #include "engine/AudioDeviceStartup.h"
 #include "app/SparkleUpdater.h"
 #include "engine/MoshEngine.h"
 #include "engine/SessionPaths.h"
 #include "moshops/MoshOps.h"
 #include "plugins/hosting/Vst3ScanWorker.h"
+#include "plugins/hosting/sandbox/SandboxHelper.h"
 #include "state/ProjectName.h"
 #include "remote/RemoteCompanionServer.h"
 #include "brain/BrainProxy.h"
@@ -84,6 +86,23 @@ public:
 
     void initialise (const juce::String& commandLine) override
     {
+        // Plug-in sandbox helper (docs/PLUGIN-SANDBOX-DESIGN-2026-12-13.md §3): this
+        // launch hosts ONE third-party plug-in for the Mosh that spawned it. It is
+        // dispatched BEFORE the crash handler below, which is not signal-safe and counts a
+        // launch with a heartbeat: a plug-in crash in a helper keeps macOS's default
+        // behaviour (the system writes the report) and sends no telemetry. No engine,
+        // MoshOps or window is ever built in a helper.
+        if (const auto args = juce::JUCEApplicationBase::getCommandLineParameterArray();
+            mosh::sandbox::isPluginHostCommand (args))
+        {
+            if (const int rc = mosh::sandbox::startPluginHost (args); rc != 0)
+            {
+                setApplicationReturnValue (rc);
+                quit();
+            }
+            return;
+        }
+
         // Crash/telemetry module (src/telemetry/, opt-in, privacy-respecting — see
         // docs/telemetry/PRIVACY.md). Installed as the very first statement so it
         // covers as much of the app's lifetime as possible. This is the ONE line
@@ -145,6 +164,9 @@ public:
         const bool goldenSelfTest = commandLine.contains ("--golden-selftest");
         const bool liveAudioSmoke = commandLine.contains ("--live-audio-smoke");
         const bool liveInstrumentSmoke = commandLine.contains ("--live-instrument-smoke");
+        // Friends round 2 — the master-chain removal stall, reproduced on a real device
+        // (src/app/MasterPluginRemoveSmoke.h; driven by scripts/master-plugin-remove-gate.sh).
+        const bool masterPluginRemoveSmoke = commandLine.contains ("--master-plugin-remove-smoke");
         // REC-002 — live MIDI capture end-to-end. Needs a REAL device (no device ⇒ no
         // input instances ⇒ the routing fork is never taken), so it joins liveAudio below.
         const bool midiRecordSmoke = commandLine.contains ("--midi-record-smoke");
@@ -170,7 +192,7 @@ public:
                           || commandLine.contains ("--demo5")
                           || commandLine.contains ("--demo6");
         const bool envNoAudio = juce::SystemStats::getEnvironmentVariable ("MOSH_NO_AUDIO", "0") == "1";
-        const bool liveAudio = liveAudioSmoke || liveInstrumentSmoke || midiRecordSmoke || recordHoldSmoke || latencyCalibrationSmoke || v3VocalSmoke || v3BoothSmoke || chordsStress || directReimagineAudioSmoke || disarmAfterExportSmoke;
+        const bool liveAudio = liveAudioSmoke || liveInstrumentSmoke || masterPluginRemoveSmoke || midiRecordSmoke || recordHoldSmoke || latencyCalibrationSmoke || v3VocalSmoke || v3BoothSmoke || chordsStress || directReimagineAudioSmoke || disarmAfterExportSmoke;
         const bool headless = undoSelfTest || goldenSelfTest
                            || commandLine.contains ("--selftest")
                            || audioRecoverySmoke || audioRecoveryIsolationSmoke;
@@ -222,7 +244,7 @@ public:
         modes.selfTest       = commandLine.contains ("--selftest");   // also true for --selftest-undo
         modes.undoSelfTest   = undoSelfTest;                          // ...so undo is matched FIRST
         modes.goldenSelfTest = goldenSelfTest;
-        modes.liveAudioSmoke = liveAudioSmoke || liveInstrumentSmoke || v3VocalSmoke || v3BoothSmoke || chordsStress || directReimagineAudioSmoke || disarmAfterExportSmoke;
+        modes.liveAudioSmoke = liveAudioSmoke || liveInstrumentSmoke || masterPluginRemoveSmoke || v3VocalSmoke || v3BoothSmoke || chordsStress || directReimagineAudioSmoke || disarmAfterExportSmoke;
         modes.midiRecordSmoke = midiRecordSmoke;
         modes.scanDeep       = scanDeep;
         modes.runScript      = runScript;
@@ -574,6 +596,14 @@ public:
             return;
         }
 
+        if (masterPluginRemoveSmoke)
+        {
+            const int fails = runMasterPluginRemoveSmoke (*engine, *moshOps);
+            setApplicationReturnValue (fails);
+            quit();
+            return;
+        }
+
         if (latencyCalibrationSmoke)
         {
             const int fails = runLatencyCalibrationSmoke (*engine, *moshOps);
@@ -659,7 +689,14 @@ public:
         {
             return moshOps->fetchBeatRecipeProgram (cmd.getProperty ("args", juce::var()));
         });
+        // The listening half of detect_clip_analysis (worker thread). Static: it is
+        // handed a file path the message thread already resolved, and no engine.
+        bridge.setClipAnalysisWorker ([] (const juce::String& clipId, const juce::String& filePath)
+        {
+            return MoshOps::clipAnalysisResult (clipId, juce::File (filePath));
+        });
         bridge.setSnapshotProvider([this] { return moshOps->snapshot(); });
+        bridge.setRevealAudioStallReportHandler ([this] { return moshOps->revealAudioStallReport(); });
         bridge.setRemoteStartHandler ([this] (const juce::var& args) { return remoteServer->startPairing (args); });
         bridge.setRemoteStopHandler  ([this] (const juce::var&) { return remoteServer->stopServer(); });
         bridge.setRemoteStatusProvider ([this] { return remoteServer->status(); });

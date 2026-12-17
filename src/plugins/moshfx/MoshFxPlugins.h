@@ -99,9 +99,9 @@ private:
 
     moshfx::retune::LivePitchLatch livePitch;
     juce::CachedValue<float> rootValue, scaleValue, retuneValue, amountValue, rangeValue, mixValue, outputValue,
-                             glideValue, lookaheadValue;
+                             glideValue, lookaheadValue, detuneValue;
     te::AutomatableParameter::Ptr rootParam, scaleParam, retuneParam, amountParam, rangeParam, mixParam, outputParam,
-                                  glideParam, lookaheadParam;
+                                  glideParam, lookaheadParam, detuneParam;
     moshfx::retune::RetuneCore core;
     moshfx::retune::SampleDelay sideDelay;
     double sampleRate = 0.0;
@@ -114,7 +114,11 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshAutoTunePlugin)
 };
 
-class MoshOTTPlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered
+// Mosh OTT (moshfx::OTTCore). Its audio runs kOttLookaheadSamples (2) behind its detector,
+// as the measured plugin's does, and it reports those 2 samples so Tracktion compensates
+// them in playback and on recorded takes. Like AutoTune, a bypassed built-in is not delayed
+// by Tracktion, so a bypassed OTT reports zero and a bypass change rebuilds the graph.
+class MoshOTTPlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered, private juce::Timer
 {
 public:
     static const char* xmlTypeName;
@@ -133,16 +137,44 @@ public:
     int getNumOutputChannelsGivenInputs (int n) override { return n; }
     void restorePluginStateFromValueTree (const juce::ValueTree&) override;
     juce::var describeMoshFx() const override;
+    double getLatencySeconds() override;
+    void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
     /** `{ bands: [{levelDb, gainDb}] x3 (low, mid, high), clipped }` — see MoshLiveMetered. */
     juce::var takeLiveMeters() override;
 
+    /** Parameters, in snapshot order. 0-6 are the original seven (ids, state properties and
+        ranges unchanged, so stored projects and automation still mean what they meant);
+        7-12 arrived with the measured DSP. The snapshot publishes at most 16 per plugin. */
+    static constexpr int kNumParams = 13;
+
+    /** Selftest: a bypass change starts a timer that restarts playback so the graph reads
+        the new latency. Whether that restart is still to come, how many have run, and the
+        timer's step run now (`pretendRecording` stands in for a take rolling, which a
+        headless run cannot start: the restart must wait). */
+    bool latencyRestartPendingForSelfTest() const { return isTimerRunning(); }
+    int latencyRestartsForSelfTest() const noexcept { return latencyRestarts; }
+    void runLatencyRestartForSelfTest (bool pretendRecording)
+    {
+        pretendRecordingForSelfTest = pretendRecording;
+        timerCallback();
+        pretendRecordingForSelfTest = false;
+    }
+
 private:
-    juce::CachedValue<float> amountValue, timeValue, lowGainValue, midGainValue, highGainValue, mixValue, outputValue;
-    te::AutomatableParameter::Ptr amountParam, timeParam, lowGainParam, midGainParam, highGainParam, mixParam, outputParam;
-    std::array<moshfx::OTTCore, 8> cores;
-    // maxima: band envelope peaks (low, mid, high; linear), clipped (0/1).
+    juce::CachedValue<float> amountValue, timeValue, lowGainValue, midGainValue, highGainValue, mixValue, outputValue,
+                             inGainValue, upwardValue, downwardValue, lowThresholdValue, midThresholdValue, highThresholdValue;
+    te::AutomatableParameter::Ptr amountParam, timeParam, lowGainParam, midGainParam, highGainParam, mixParam, outputParam,
+                                  inGainParam, upwardParam, downwardParam, lowThresholdParam, midThresholdParam, highThresholdParam;
+    // One core for every channel: the bands' detectors are shared (stereo-linked).
+    moshfx::OTTCore core;
+    // maxima: band detector peaks (low, mid, high; linear), clipped (0/1).
     // latest: band gain change in dB (low, mid, high), dynamics ran (0/1).
     moshfx::LiveMeterLatch<4, 4> meter;
+    std::atomic<bool> pendingReset { false };   // set on re-enable; served on the audio thread
+    int latencyRestarts = 0;                    // message thread
+    bool pretendRecordingForSelfTest = false;
+
+    void timerCallback() override;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshOTTPlugin)
 };
@@ -180,6 +212,46 @@ private:
     moshfx::LiveMeterLatch<3, 0> meter;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshSoftClipPlugin)
+};
+
+// Mosh Gate: a noise gate (moshfx::GateCore, MoshFxDsp.h). Five AutomatableParameters, in
+// this order: threshold (dBFS), attack (ms), hold (ms), release (ms), range (dB). The
+// hysteresis is fixed at 3 dB, the channels share one gain, and there is no lookahead:
+// it reports no latency, so it can sit on a live-monitored vocal.
+class MoshGatePlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered
+{
+public:
+    static const char* xmlTypeName;
+    static const char* getPluginName() { return "Mosh Gate"; }
+
+    explicit MoshGatePlugin (te::PluginCreationInfo);
+    ~MoshGatePlugin() override;
+
+    juce::String getName() const override { return getPluginName(); }
+    juce::String getPluginType() override { return xmlTypeName; }
+    juce::String getSelectableDescription() override { return getName(); }
+
+    void initialise (const te::PluginInitialisationInfo&) override;
+    void deinitialise() override;
+    void applyToBuffer (const te::PluginRenderContext&) override;
+    int getNumOutputChannelsGivenInputs (int n) override { return n; }
+    void restorePluginStateFromValueTree (const juce::ValueTree&) override;
+    juce::var describeMoshFx() const override;
+    /** `{ levelDb, gainDb, open }`: the input's sample peak since the previous frame
+        (dBFS, the louder channel), the gate's gain (dB, <= 0) and whether it is open,
+        both where the last block ended. See MoshLiveMetered. */
+    juce::var takeLiveMeters() override;
+
+    static constexpr int kNumParams = 5;
+
+private:
+    juce::CachedValue<float> thresholdValue, attackValue, holdValue, releaseValue, rangeValue;
+    te::AutomatableParameter::Ptr thresholdParam, attackParam, holdParam, releaseParam, rangeParam;
+    moshfx::GateCore core;
+    // maxima: input peak (linear). latest: gain (dB), open (0/1).
+    moshfx::LiveMeterLatch<1, 2> meter;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MoshGatePlugin)
 };
 
 class MoshXFeedbackPlugin : public te::Plugin, public MoshFxDescribable, public MoshLiveMetered

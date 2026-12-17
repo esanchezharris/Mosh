@@ -55,7 +55,8 @@ export function render(snapshot: Snapshot): void {
   element("bar-readout").textContent = `bar ${state?.listening.bar.toFixed(1) ?? "—"}`;
   element("target").textContent = `Target · ${targetLabel(snapshot)}`;
   element("entry").textContent = `Entry ${state?.listening.entryQn === null || !state ? "—" : `${state.listening.entryQn} qn`} · Lead ${state?.listening.leadQn ?? "—"} qn`;
-  const redo = `Redo ${targetLabel(snapshot)}`;
+  // Again deletes the part (one Undo on the Mac brings it back) and records it again.
+  const redo = `Delete & redo ${targetLabel(snapshot)}`;
   element("again-sub").textContent = redo;
   button("again").setAttribute("aria-label", redo);
   element("keep-sub").textContent = state?.reviewId ? "accept · resume" : "accept · roll again";

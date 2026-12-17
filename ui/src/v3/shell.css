@@ -26,6 +26,12 @@
   padding: 2px; border: none; background: transparent; color: inherit; cursor: pointer;
 }
 .v3-shell .sess-trig b { font-size: 13px; font-weight: 600; }
+.v3-shell .sess-title-input {
+  font: inherit; font-size: 13px; font-weight: 600; color: inherit;
+  padding: 1px 4px; min-width: 120px; border-radius: 5px;
+  border: 1px solid var(--fog-line); background: var(--surface2);
+}
+.v3-shell .sess-title-input:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 1px; }
 .v3-shell .sess-trig .caret {
   width: 0; height: 0;
   border-left: 3.5px solid transparent; border-right: 3.5px solid transparent;
@@ -95,6 +101,7 @@
 .v3-shell .mi .check { color: var(--accent); }
 .v3-shell .mi.muted { color: var(--muted); }
 .v3-shell .mi.danger { color: #FF8B7A; }
+.v3-shell .mi:disabled { opacity: .45; cursor: default; background: transparent; }
 .v3-shell .sep { height: 1px; margin: 4px 6px; background: var(--fog-line); }
 .v3-shell .mi-sub { position: relative; }
 .v3-shell .menu-sub {
@@ -193,7 +200,9 @@
   opacity: 1; transform: scale(1);
   transition: opacity .18s var(--ease-menu), transform .18s var(--ease-menu);
 }
-.v3-shell .ctx-menu { transform-origin: top left; }
+/* max-content: an absolutely placed box near the right edge would otherwise be squeezed to
+   the space left of the edge, wrap its labels, and measure wrong for the viewport clamp. */
+.v3-shell .ctx-menu { transform-origin: top left; width: max-content; }
 .v3-shell .hist-flyout {
   top: 44px; right: 12px; width: 300px; max-height: 70%; overflow: auto;
   transform-origin: top right; z-index: 42;
@@ -252,7 +261,9 @@
 /* The ruler draws the lanes' own grid marks (gridMarks): a tick on the bottom edge at each mark,
    the label just right of it. Absolutely placed, so it cannot drift from the lanes. */
 .v3-shell .ruler { position: relative; height: 20px; overflow: hidden; background: var(--top); border: none; }
-.v3-shell .rmark { position: absolute; top: 0; bottom: 0; width: 0; }
+/* Not a pointer's target: a click is the ruler's, and a pinch must not start on a mark that
+   goes away as the zoom thins them out (timelineZoom.ts). */
+.v3-shell .rmark { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
 .v3-shell .rmark .tick { position: absolute; left: 0; bottom: 0; width: 1px; height: 4px; background: var(--grid-bar); }
 .v3-shell .rmark .tick.bar { height: 8px; background: color-mix(in srgb, var(--text) 30%, transparent); }
 .v3-shell .rn { position: absolute; left: 4px; top: 3px; white-space: nowrap; font-size: 9px; font-family: var(--mono); color: var(--muted); }
@@ -269,6 +280,8 @@
   position: sticky; left: 0; z-index: 2;
   padding: 7px 8px; border-radius: 6px; background: #121414; border: 1px solid var(--fog-line);
 }
+/* The whole header box selects its track (Arrangement.tsx). */
+.v3-shell .trk .hd { cursor: pointer; }
 .v3-shell .trk .hd b { font-size: 11px; font-weight: 500; }
 .v3-shell .midi-tag {
   font-size: 8px; letter-spacing: .4px; color: #8C8F8B; padding: 1px 4px;
@@ -277,6 +290,32 @@
 .v3-shell .trk .hd .ctl { display: flex; gap: 3px; }
 .v3-shell .preset-pick { max-width: 100%; min-width: 0; font-size: 11px; padding: 2px 6px; background: var(--surface2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; }
 .v3-shell .pr .preset-pick { margin: 2px 0 4px; width: 100%; }
+/* The inspector's Preset button and its menu (TrackPresetMenu.tsx). The menu borrows the
+   context menu's glass (.ctx-menu) but sits in the flow of the Plugins group: the inspector
+   scrolls, and a name field must not be clipped. */
+.v3-shell .preset-host { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.v3-shell .preset-host > .btn { align-self: flex-start; }
+.v3-shell .ctx-menu.preset-menu { position: static; width: 100%; box-sizing: border-box; box-shadow: none; }
+.v3-shell .preset-menu > .set-hint, .v3-shell .preset-item > .set-hint { padding: 4px 10px; }
+.v3-shell .preset-group-hd { padding: 6px 10px 2px; font-size: 9px; letter-spacing: var(--v2-tracking-caps); text-transform: uppercase; color: var(--fog-label); }
+.v3-shell .preset-line { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.v3-shell .preset-line .mi { flex: 1 1 auto; min-width: 0; gap: 6px; justify-content: flex-start; }
+.v3-shell .preset-line .mi .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v3-shell .preset-line > .btn { flex: 0 0 auto; }
+.v3-shell .preset-chip {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; font-size: 9px; white-space: nowrap;
+  color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.v3-shell .preset-actions { display: flex; flex-direction: column; margin: 0 0 4px 10px; padding-left: 4px; border-left: 1px solid var(--fog-line); }
+.v3-shell .preset-actions .mi { font-size: 11px; padding: 5px 8px; }
+.v3-shell .preset-confirm, .v3-shell .preset-save { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 8px; }
+.v3-shell .preset-menu .btn.danger { color: var(--v2-rec); border-color: color-mix(in srgb, var(--v2-rec) 45%, transparent); }
+.v3-shell .preset-name {
+  flex: 1 1 120px; min-width: 0; font-size: 11px; padding: 4px 6px; border-radius: 6px;
+  background: var(--surface2); color: var(--text); border: 1px solid var(--line);
+}
+.v3-shell .preset-name:focus-visible { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent); }
 .v3-shell .preset-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .v3-shell .preset-row .nm { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Multiplayer: a peer's lock. Badge + dimmed header + disabled controls; the backend guard
@@ -294,6 +333,50 @@
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .v3-shell .trk.sel .hd b { color: var(--accent); font-weight: 600; }
+/* Recording, said three ways with one colour (--record): the lane being recorded onto gets
+   a record edge and a REC tag on its header, the take itself grows in the lane (LiveTake.tsx),
+   and the TopBar carries a pill. The dot pulses; under reduced motion it holds still. */
+@keyframes v3-rec-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.v3-shell .rec-dot {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--record);
+  flex-shrink: 0; animation: v3-rec-pulse 1.2s ease-in-out infinite;
+}
+.v3-shell .trk.recording .hd { border-left-color: var(--record); box-shadow: inset 3px 0 0 var(--record); }
+.v3-shell .trk.sel.recording .hd {
+  box-shadow: inset 3px 0 0 var(--record), inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.v3-shell .trk .hd .rec-tag {
+  position: absolute; top: 8px; right: 8px; display: inline-flex; align-items: center; gap: 4px;
+  font-size: 8px; font-weight: 600; letter-spacing: .6px; color: var(--record);
+}
+.v3-shell .rec-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--record) 55%, transparent);
+  background: color-mix(in srgb, var(--record) 12%, transparent);
+  font-family: var(--mono); font-size: 10px; color: var(--text); white-space: nowrap;
+  max-width: 260px; overflow: hidden; text-overflow: ellipsis;
+}
+.v3-shell .clip.rec {
+  border-color: color-mix(in srgb, var(--record) 70%, transparent);
+  background: color-mix(in srgb, var(--record) 10%, transparent);
+  pointer-events: none; cursor: default;
+}
+.v3-shell .clip.rec .clip-name { color: var(--record); }
+.v3-shell .clip.rec .rec-wave { height: 100%; }
+@media (prefers-reduced-motion: reduce) { .v3-shell .rec-dot { animation: none; } }
+/* The Master row: a track header's box with no lane, under the last track. It stays put
+   while the lanes scroll sideways, as the headers do. */
+.v3-shell .master-row {
+  position: sticky; left: 0; z-index: 2; width: 154px; flex-shrink: 0; box-sizing: border-box;
+  display: flex; align-items: center; padding: 7px 8px; border-radius: 6px;
+  background: #121414; border: 1px solid var(--fog-line); cursor: pointer;
+}
+.v3-shell .master-row b { font-size: 11px; font-weight: 500; }
+.v3-shell .master-row.sel {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.v3-shell .master-row.sel b { color: var(--accent); font-weight: 600; }
 .v3-shell .trk .lane {
   /* height: auto — the classic shell's global `.lane { height: var(--lane-h) }` (ui/mosh.css) leaked
      in and made lanes 4 px taller than their row, so grid marks peeked into the row gap. */
@@ -303,6 +386,21 @@
   border: 1px solid transparent; overflow: hidden; box-sizing: border-box;
 }
 .v3-shell .clip.dragging { cursor: grabbing; }
+/* A clip dragged to another track: lanes clip their overflow, so the destination row draws a
+   ghost and the clip dims where it is. A row that will not take the clip shows no ghost. */
+.v3-shell .clip.lifted { opacity: .35; }
+.v3-shell .clip.ghost {
+  pointer-events: none; z-index: 2; border: 1px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+/* The drag-to-select box: over the clips, under the headers (z 2), and never the pointer's target. */
+.v3-shell .select-box {
+  position: absolute; z-index: 1; box-sizing: border-box; pointer-events: none;
+  border: 1px solid var(--accent); border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.v3-shell .trk[data-clip-drop="ok"] .lane { background: color-mix(in srgb, var(--accent) 8%, var(--lane)); }
+.v3-shell .trk[data-clip-drop="refused"] .lane { opacity: .5; }
 .v3-shell .workspace-empty { position: sticky; left: 0; }
 
 /* The one grid: 1 px marks at device-pixel-snapped x (gridMarks), behind opaque clips. */
@@ -347,7 +445,14 @@
 .v3-shell .fader, .v3-shell .send { display: flex; align-items: center; gap: 6px; font-size: 10px; }
 .v3-shell .fader .nm { width: 44px; color: var(--text); }
 .v3-shell .fader input[type="range"] { flex: 1; accent-color: var(--accent); }
-.v3-shell .fader .v { font-family: var(--mono); width: 48px; text-align: right; }
+/* Readouts hold still while the value changes: one line, every digit the same width, and
+   (for the fader column) a box that neither grows nor is squeezed by the slider beside it.
+   "-10.0 dB" used to wrap or push the slider where "-9.5 dB" did not. */
+.v3-shell .fader .v {
+  font-family: var(--mono); width: 8.5ch; flex: 0 0 auto; text-align: right;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.v3-shell .send .v, .v3-shell .strip-db { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .v3-shell .chip {
   padding: 3px 8px; border-radius: 999px; border: 1px solid var(--fog-line);
   background: #101212; font-size: 9px; color: var(--fog-label); cursor: pointer;
@@ -381,10 +486,10 @@
 .v3-shell .insp .pr .hdr .btn { flex: 0 0 auto; }
 .v3-shell .insp .pr .fader .nm { width: 86px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v3-shell .insp .pr .fader .v { width: 36px; }
-/* Rows that show every control read back real units ("-24.00 dB", "150.0 ms", "100 cents"),
+/* Rows that show every control read back real units ("-24.00 dB", "150.0 ms", "-100 cents"),
    which the 36px value column above breaks across two lines. Widen it for those rows only. */
 .v3-shell .insp .pr[data-preset] .fader .v,
-.v3-shell .insp .pr[data-units] .fader .v { width: 58px; white-space: nowrap; }
+.v3-shell .insp .pr[data-units] .fader .v { width: 62px; white-space: nowrap; }
 /* Mosh AutoTune's live display: a one-octave keyboard. Keys in the chosen key and scale
    are lit, the rest greyed out; the key being sung lights in the accent colour, and the key
    it is being pulled to (when different) gets an accent outline. */
@@ -566,6 +671,29 @@
 .v3-shell .fader select { background: var(--surface2); color: var(--text); border: 1px solid var(--line); border-radius: 4px; }
 .v3-shell .grp { flex-shrink: 0; }
 
+
+/* Quick record (QuickRecord.tsx): one row of six big equal pads above the Moshi dock. The
+   record pad is the record colour; while a take is rolling it stays fully lit (it is
+   disabled then, and a dimmed red button would read as "not recording"). */
+.v3-shell .quick-rec {
+  flex-shrink: 0; display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 10px;
+  border-top: 1px solid var(--fog-line); background: var(--surface);
+}
+.v3-shell .quick-rec .qr-status { display: flex; align-items: center; gap: 10px; min-height: 22px; }
+.v3-shell .quick-rec .qr-line {
+  flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--text);
+  font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.v3-shell .quick-rec .qr-status .btn { flex: 0 0 auto; }
+.v3-shell .quick-rec .qr-pads { display: flex; flex-wrap: nowrap; gap: 8px; }
+.v3-shell .quick-rec .qr-pads .btn {
+  flex: 1 1 0; min-width: 0; min-height: 56px; padding: 6px 8px; border-radius: 10px;
+  font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.v3-shell .quick-rec .qr-pads .btn:not(.pri, .recb) { color: var(--text); }
+.v3-shell .quick-rec .qr-pads .btn.recb.on:disabled {
+  opacity: 1; box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--text) 70%, transparent);
+}
 
 .v3-shell .prompt { flex-shrink: 0; display: flex; flex-direction: column; border-top: 1px solid var(--fog-line); background: #121414; }
 .v3-shell .adock { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
@@ -779,6 +907,13 @@
 .v3-shell .strip .msx[aria-pressed="true"] { background: var(--accent); color: var(--bg); }
 
 .v3-shell .top .tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+/* A compact window (the 720 px floor in v3-core-loop.spec.ts): the TopBar's triggers close up
+   so the last one, History, stays on screen now that "Quick record" sits among them. */
+.v3-shell .top .btn { white-space: nowrap; flex-shrink: 0; }
+@media (max-width: 820px) {
+  .v3-shell .top { gap: 6px; padding-inline: 10px; }
+  .v3-shell .top .btn.ghost { padding-inline: 5px; }
+}
 .v3-shell .pr-head { flex-wrap: wrap; gap: 6px; }
 .v3-shell .pr-head > * { flex-shrink: 0; }
 .v3-shell .pr-head > strong { flex: 1 1 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
@@ -803,10 +938,33 @@
 }
 /* The ruler's scroll follower: sections + ruler + marker move together under the clip. */
 .v3-shell .ruler-scroll { position: relative; will-change: transform; }
+/* The playhead's ruler handle: a 10 px grab box (centred on the position) around the green
+   triangle. It is how the green line is dragged (friends round 2); the line takes no pointer. */
 .v3-shell .ph-marker {
-  position: absolute; bottom: 0; width: 0; height: 0; margin-left: -5px; pointer-events: none;
+  position: absolute; bottom: 0; width: 10px; height: 12px; margin-left: -5px; z-index: 7;   /* over the ruler (z 5, ui/mosh.css) */
+  cursor: ew-resize; touch-action: none;
+}
+.v3-shell .ph-marker::after {
+  content: ""; position: absolute; left: 0; bottom: 0; width: 0; height: 0; pointer-events: none;
   border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 6px solid var(--accent);
 }
+/* The start marker: where play starts / Stop returns. Neutral (the text colour, never the
+   playhead's green): a thin stem down the ruler under a small square flag at its top. */
+.v3-shell .start-marker {
+  position: absolute; bottom: 0; height: 20px; width: 10px; margin-left: -5px; z-index: 6;
+  cursor: ew-resize; touch-action: none;
+}
+.v3-shell .start-marker::before {
+  content: ""; position: absolute; left: 4px; top: 0; bottom: 0; width: 1.5px; pointer-events: none;
+  background: color-mix(in srgb, var(--text) 70%, transparent);
+}
+.v3-shell .start-marker::after {
+  content: ""; position: absolute; left: 4px; top: 0; width: 6px; height: 5px; pointer-events: none;
+  background: var(--text); border-radius: 0 1px 1px 0;
+}
+.v3-shell .start-marker:focus { outline: none; }
+.v3-shell .start-marker:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent); border-radius: 2px; }
+.v3-shell .ph-marker[data-disabled="1"], .v3-shell .start-marker[data-disabled="1"] { cursor: default; }
 .v3-shell .ruler { cursor: pointer; }
 .v3-shell .sections { position: relative; height: 18px; background: var(--top); }
 .v3-shell .section {
@@ -846,6 +1004,15 @@
 .v3-shell input[type="range"].rng::-moz-range-track { height: 4px; border-radius: 2px; background: var(--line); }
 .v3-shell input[type="range"].rng::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--accent); }
 .v3-shell input[type="range"].rng::-moz-range-thumb { width: 10px; height: 4px; border: 0; border-radius: 2px; background: var(--accent); }
+/* A control that runs both ways from its middle (AutoTune's Detune): the fill grows out of
+   the centre, so at 0 there is only the cap. Range.tsx publishes the two ends. */
+.v3-shell input[type="range"].rng.mid::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, var(--line) var(--lo, 50%), var(--accent) var(--lo, 50%), var(--accent) var(--hi, 50%), var(--line) var(--hi, 50%));
+}
+.v3-shell input[type="range"].rng.mid::-moz-range-progress { background: transparent; }
+.v3-shell input[type="range"].rng.mid::-moz-range-track {
+  background: linear-gradient(to right, var(--line) var(--lo, 50%), var(--accent) var(--lo, 50%), var(--accent) var(--hi, 50%), var(--line) var(--hi, 50%));
+}
 /* One hairline between adjacent tracks, centred in the 5 px row gap and spanning the whole row. */
 .v3-shell .rows > .trk { position: relative; }
 .v3-shell .rows > .trk + .trk::before {
@@ -1087,7 +1254,14 @@
 .v3-shell .start-drop.armed { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--text); }
 .v3-shell .start-beat-wave { width: 100%; display: flex; flex-direction: column; gap: 6px; }
 .v3-shell .start-beat-wave .cwave { width: 100%; height: 56px; }
-.v3-shell .start-tempo { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; border-top: 1px solid var(--fog-line); }
+/* The tempo-and-key form (BeatSuggestForm.tsx), shared by the checklist and the first-beat pop-up. */
+.v3-shell .beat-form { display: flex; flex-direction: column; gap: 8px; }
+/* The first-beat pop-up (BeatSuggestModal.tsx): the Settings dialog's chrome around that form. */
+.v3-shell .modal.glass.beat-suggest { width: min(440px, calc(100vw - 32px)); }
+.v3-shell .beat-suggest .modal-body { gap: 10px; }
+.v3-shell .beat-suggest .beat-suggest-file { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v3-shell .beat-suggest .beat-form > p { margin: 0; }
+.v3-shell .start-tempo { padding-top: 4px; border-top: 1px solid var(--fog-line); }
 .v3-shell .start-bpm { display: flex; align-items: center; gap: 6px; }
 .v3-shell .start-bpm input.field { width: 72px; font-variant-numeric: tabular-nums; }
 .v3-shell .start-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; }
@@ -1131,6 +1305,11 @@
   position: absolute; inset: 0; z-index: 40; pointer-events: none; display: flex; align-items: center; justify-content: center;
   background: color-mix(in srgb, var(--bg) 55%, transparent); border: 2px dashed var(--accent);
 }
+/* The veil stays light enough to see which row is marked underneath it. */
+.v3-shell .drop-veil[data-drop-target] { background: color-mix(in srgb, var(--bg) 30%, transparent); }
+.v3-shell .trk[data-drop-target] { outline: 2px solid var(--accent); outline-offset: -2px; }
+.v3-shell .trk[data-drop-target] .lane { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.v3-shell .tracks[data-drop-target="new"] { box-shadow: inset 0 -3px 0 var(--accent); }
 .v3-shell .drop-veil span { padding: 8px 14px; border-radius: 999px; background: var(--glass); border: 1px solid var(--glass-border); color: var(--text); font-size: 12px; }
 
 /* "Add AI tools" (AiToolsCard.tsx): the Start page offer, the dock's dialog, the Settings row. */
@@ -1151,3 +1330,35 @@
 .v3-shell .ai-detail { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 10px; color: var(--muted); max-height: 120px; overflow-y: auto; }
 .v3-shell .ai-settings-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .v3-shell .receipt > [data-testid="v3-ai-tools-offer"] { align-self: flex-start; }
+
+/* ── the workspace notice (friends round 2) ───────────────────────────────────────────
+   lastError's bar. Its old .v2-errbar class lost its CSS with the v2 shell, so it sat
+   unstyled on the window's edge. Now: inset from the edges, wraps inside the window (never
+   wider than it), a dismiss on the right, warn-tinted for errors, calm for guard notes. */
+.v3-shell .v3-notice {
+  flex-shrink: 0; display: flex; gap: 10px; align-items: flex-start; min-width: 0;
+  margin: 6px 16px 0; padding: 7px 8px 7px 12px; border-radius: 6px;
+  font-size: 12px; line-height: 1.4; color: var(--text); overflow-wrap: anywhere;
+  max-height: 30vh; overflow-y: auto;
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+}
+.v3-shell .v3-notice[data-kind="info"] {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  border-color: var(--line);
+}
+.v3-shell .v3-notice-text { flex: 1; min-width: 0; padding-top: 1px; }
+.v3-shell .v3-notice-x {
+  position: relative; flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px;
+  background: transparent; color: var(--muted); font-size: 15px; line-height: 20px; cursor: pointer;
+}
+/* "Headphones are back" leaves on its own: a thin ring around the × empties over its time
+   (WorkspaceNotice.tsx sets the duration, the starting point and the pause). */
+.v3-shell .v3-notice-ring { position: absolute; inset: 0; width: 20px; height: 20px; transform: rotate(-90deg); pointer-events: none; }
+.v3-shell .v3-notice-ring circle {
+  fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 1 1;
+  animation: v3-notice-leaving linear both;
+}
+@keyframes v3-notice-leaving { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 1; } }
+@media (prefers-reduced-motion: reduce) { .v3-shell .v3-notice-ring { display: none; } }
+.v3-shell .v3-notice-x:hover { color: var(--text); background: color-mix(in srgb, var(--text) 10%, transparent); }

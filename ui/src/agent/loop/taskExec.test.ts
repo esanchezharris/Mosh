@@ -17,7 +17,7 @@ import { executeCommand } from "../../bridge";
 import { createTaskExecutor, pickResultIds } from "./taskExec";
 import { DESTRUCTIVE_BLOCK_REASON } from "../destructiveScreen";
 import { useStore } from "../../store";
-import { __resetMockForTests } from "../../bridge.mock";
+import { __mockWholeCatalogForTests, __resetMockForTests } from "../../bridge.mock";
 import type { Snapshot } from "../../types";
 
 function snap(): Snapshot {
@@ -416,6 +416,8 @@ describe("createTaskExecutor — result ids reach the step results (step-1 slice
   });
 
   it("keeps the ids a result payload carries (create_track → trackId, create_bus → busNumber+trackId) and nothing else", async () => {
+    __mockWholeCatalogForTests();   // the app keeps create_bus from Moshi; the ids it returns still matter
+    await useStore.getState().refresh();
     const t = createTaskExecutor("build", {});
     const s = await t.env.runBatch("step 1", [
       { command: "create_track", args: { name: "Vocal" } },

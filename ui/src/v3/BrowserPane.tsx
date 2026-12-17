@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useStore } from "../store";
+import { targetTrackId, useStore } from "../store";
 import { SampleBrowser } from "../ui/SampleBrowser";
 import { PresetPicker, presetKeyFor } from "../ui/PresetPicker";
 import type { DirListing } from "../types";
@@ -8,7 +8,7 @@ import { presetKey, usePresetMemory } from "./presetMemory";
 
 function MidiBrowser() {
   const exec = useStore((s) => s.exec);
-  const selectedTrackId = useStore((s) => s.selectedTrackId);
+  const selectedTrackId = useStore(targetTrackId);   // none while the Master row is selected
   const snapshot = useStore((s) => s.snapshot);
   const [listing, setListing] = useState<DirListing | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -47,8 +47,11 @@ function MidiBrowser() {
 // loadable format (Serum, the drum sampler) is named, not offered a picker that cannot work.
 function PresetsPane() {
   const snapshot = useStore((s) => s.snapshot);
-  const selectedTrackId = useStore((s) => s.selectedTrackId);
-  const track = snapshot?.tracks.find((t) => t.id === selectedTrackId) ?? snapshot?.tracks[0];
+  const selectedTrackId = useStore(targetTrackId);
+  const masterSelected = useStore((s) => s.masterSelected);
+  // The master has no instrument presets: with the Master row selected the pane asks for a
+  // track rather than listing (and loading onto) the track that was selected before it.
+  const track = masterSelected ? undefined : (snapshot?.tracks.find((t) => t.id === selectedTrackId) ?? snapshot?.tracks[0]);
   const instruments = (track?.plugins ?? []).filter((p) => p.isInstrument);
   const loaded = usePresetMemory((s) => s.byKey);
   const remember = usePresetMemory((s) => s.remember);

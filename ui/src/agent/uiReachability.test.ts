@@ -258,6 +258,10 @@ describe("UI reachability — a mouse-only user can get to every command (UI-REA
     // for are declared (commandClassification.ts, "shell retirement"). The value of the
     // ratchet from here on is that the NEXT command to ship without a control fails the
     // build instead of quietly joining a list nobody re-reads.
-    expect(Object.keys(UI_REACH_GAPS).length).toBe(50);
+    // → 44 (2026-12-14: remove_track — V3's track right-click menu has a red Delete track,
+    //      one undo step, no confirm; ContextMenu.tsx ArrangeItems.)
+    // → 46 (2026-12-16: the owner took sends out of the inspector. create_bus, add_send and
+    //      set_send_level lost their controls; remove_send gained one, for old songs.)
+    expect(Object.keys(UI_REACH_GAPS).length).toBe(46);
   });
 });

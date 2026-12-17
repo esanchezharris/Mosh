@@ -4,7 +4,9 @@ import type { LoopContribution, LoopState } from "../types";
 // (ui/src/phonepad/src/policy.ts) over the engine's LoopState, so a button is live on
 // the Booth exactly when the same button is live on the phone. Pure: no store, no DOM.
 //
-// Three differences from the pad's version, all structural rather than editorial:
+// Four differences from the pad's version, all structural rather than editorial:
+//   · the pad's server-side `busy` (a command executing, or the count-in) arrives here as
+//     two things: `pending` for a command of ours in flight, and `phase === "count_in"`;
 //   · there is no `connected` / `hostAlive` input — the Booth IS the host, so both are
 //     trivially true here and the gate is simply the loop being engaged;
 //   · `blockReason` has no pad counterpart at all: the pad renders it as text above its
@@ -33,6 +35,10 @@ export const loopRecording = (loop: LoopState | null | undefined): boolean =>
   loop?.transport?.recording === true;
 export const loopPlaying = (loop: LoopState | null | undefined): boolean =>
   loop?.transport?.playing === true;
+
+/** The count-in before a pass: recording has been asked for and the downbeat has not come. */
+export const loopCountingIn = (loop: LoopState | null | undefined): boolean =>
+  loop?.phase === "count_in";
 
 /** What Keep / Again would act on: the pass being recorded, else the picked one, else the
  *  one last auditioned, else the last one captured. */
@@ -67,6 +73,10 @@ export function loopAvailable(action: LoopAction, context: LoopContext): boolean
   if (action === "stop") return true;
   if ((loop.blockReason ?? "") !== "") return false;
   if (context.pending) return false;
+  // The count-in: the transport is rolling toward the downbeat and there is no take yet.
+  // The engine refuses Keep and Again here ("Still counting in"), and the phone greys
+  // every pad but Stop for the same moment (its `busy`), so the desktop does too.
+  if (loopCountingIn(loop)) return false;
   switch (action) {
     case "record": return !loopRecording(loop);
     case "play_all": return true;

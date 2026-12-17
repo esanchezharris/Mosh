@@ -4,20 +4,22 @@
 > lived on its own full-screen page. Both are replaced:
 >
 > - Mosh opens into the regular V3 workspace with a **recording template** already made:
->   **Beat** (empty), **Lead vocal** (Tuned Lead) with its **Lead vocal · Takes** lane under
->   it (armed, heard live through the same chain; owner decision 2026-11-20: the lane is part
->   of the song from the start, and pairing a phone reuses it) and **Ad-libs** (Clean Lead,
->   not armed). One `new_project {template:"vocal"}`; its undo history starts empty.
+>   **Recording** (the takes lane, first; named "Lead vocal · Takes" and under Lead vocal until
+>   2026-12-14, friends round 2), **Lead vocal** (Tuned Lead), **Ad-libs** (Clean Lead, not armed) and **Beat** (empty).
+>   The takes lane is armed and heard live through the Lead's chain (owner decision
+>   2026-11-20: the lane is part of the song from the start, and pairing a phone reuses it).
+>   One `new_project {template:"vocal"}`; its undo history starts empty.
 > - The page's steps are a **first-run checklist** over the workspace
 >   (`ui/src/v3/StartChecklist.tsx`): a small panel, not a modal, with three items (Beat, Voice,
 >   Phone). Each can be skipped; progress is remembered across launches; it closes for good with
->   × and reopens from **File › Getting started** or the top bar's **Start** button.
+>   × and reopens from **File › Getting started** (since 2026-12-14 **Help › Getting Started Checklist** in the native menu bar) or the top bar's **Start** button.
 > - Nothing routes into the **Booth** any more and it has no menu entry. `BoothView.tsx` stays in
 >   the code for its redesign. The iPhone is a remote for record / keep / again / hear on the
 >   Lead vocal from the plain workspace; it is not the microphone.
 > - Showing the phone code sets the remote up on the Lead vocal (`loop_setup`) and puts the
 >   Lead's chain on the new Takes track, so the live voice keeps its tuning. A phone that is
 >   already paired when a new song opens gets the same setup by itself (`RecordingSetup.tsx`).
+> - Since 2026-12-02 the beat's key is proposed with its tempo (`detect_clip_analysis`, one new read-only command, replaces `detect_clip_bpm` here), one button applies both ("Use 88 BPM, F minor"), and with the checklist closed the song's first beat raises the same form as a pop-up; the key's accuracy on real beats is unproven (VERIFICATION START-key).
 >
 > What still holds from this brief: the beat rules (bar 1 on the beat's track, detect then
 > confirm, ÷2 / ×2), the mic-permission-before-`new_project` rule, the speaker guard, the

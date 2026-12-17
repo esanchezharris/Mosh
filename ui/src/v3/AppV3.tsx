@@ -2,11 +2,14 @@ import { useStore } from "../store";
 import { useSettings } from "../settings/store";
 import { isNative } from "../bridge";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
+import { useV3NativeMenu } from "./nativeMenu";
 import { useQwertyMidi } from "../hooks/useQwertyMidi";
 import { useFileDrop } from "../hooks/useFileDrop";
+import { useNativeContextMenuGuard } from "../hooks/useNativeContextMenuGuard";
 import { formatPeerError } from "../multiplayer/peerErrors";
 import { RecoveryNotice } from "../ui/RecoveryNotice";
 import { AudioDeviceNotice } from "../ui/AudioDeviceNotice";
+import { AudioStallNotice } from "./AudioStallNotice";
 import { FeltWrongDialog } from "../ui/FeltWrongDialog";
 import { MissingMediaBanner } from "../ui/MissingMediaBanner";
 import { useV3 } from "./shellState";
@@ -16,6 +19,9 @@ import { LeftRail } from "./LeftRail";
 import { Arrangement } from "./Arrangement";
 import { MixInspector } from "./MixInspector";
 import { MoshiDock } from "./MoshiDock";
+import { QuickRecord } from "./QuickRecord";
+import { isGuardNote } from "./speakerGuard";
+import { WorkspaceNotice } from "./WorkspaceNotice";
 import { MultiplayerLauncher } from "./MultiplayerLauncher";
 import { PhoneLauncher } from "./PhoneLauncher";
 import { TrainingLauncher } from "./TrainingLauncher";
@@ -32,6 +38,8 @@ import { MoshTipProvider } from "../chrome/Tooltip";
 import { ContextMenu } from "./ContextMenu";
 import { StartChecklist } from "./StartChecklist";
 import { RecordingSetup } from "./RecordingSetup";
+import { useV3FileDrop } from "./fileDrop";
+import { BeatSuggestModal } from "./BeatSuggestModal";
 import "./shell.css";
 
 export function AppV3() {
@@ -42,11 +50,19 @@ export function AppV3() {
   const view = useStore((s) => s.view);
   const pane = useV3((s) => s.pane);
   const posture = useV3((s) => s.posture);
+  const quickRecordOpen = useV3((s) => s.quickRecordOpen);
   const colorway = colorwayAttr(useSettings((s) => s.get("colorway")));
 
   useKeyboardShortcuts();
+  useV3NativeMenu();
+  useNativeContextMenuGuard();
   useQwertyMidi();
-  const dragging = useFileDrop();
+  // The veil stays away while the checklist's Beat step owns drops: its card lights instead.
+  const { veil } = useFileDrop();
+  // Where a dropped file lands is decided by what it is dropped on (fileDrop.ts); the veil
+  // says which track, or that a new one will be made.
+  useV3FileDrop();
+  const dropHover = useV3((s) => s.dropHover);
 
   if (!isNative()) {
     return (
@@ -63,9 +79,10 @@ export function AppV3() {
     <MoshTipProvider delay={350}>
     <div className="v3-shell" data-testid="v3-shell" data-colorway={colorway} data-posture={posture}>
       {snapshot && <TopBar snapshot={snapshot} />}
-      {displayError && <div className="v2-errbar" role="alert">{displayError}</div>}
+      {displayError && <WorkspaceNotice text={displayError} guard={isGuardNote(lastError)} />}
       <RecoveryNotice compact />
       <AudioDeviceNotice />
+      <AudioStallNotice />
       <MissingMediaBanner />
       <FeltWrongDialog />
       <div className={`body${posture === "booth" ? " booth-morph" : ""}`}>
@@ -84,6 +101,9 @@ export function AppV3() {
                 </div>
               : <Arrangement snapshot={snapshot} />)
             : <div className="main"><div className="set-hint" style={{ padding: 16 }}>Loading session…</div></div>}
+          {/* A sibling of the dock, never a child: the dock goes inert while recording
+              (.prompt.safe), and these are the buttons you need then. */}
+          {snapshot && posture === "studio" && quickRecordOpen && <QuickRecord snapshot={snapshot} />}
           <MoshiDock />
         </div>
         {snapshot && posture === "studio" && <MixInspector snapshot={snapshot} />}
@@ -92,11 +112,14 @@ export function AppV3() {
           workspace (never over the Booth view) and is not a modal. */}
       {snapshot && <RecordingSetup snapshot={snapshot} />}
       {snapshot && posture === "studio" && <StartChecklist snapshot={snapshot} />}
-      {dragging && (
-        <div className="drop-veil" data-testid="v3-drop-veil" aria-hidden="true"><span>Drop to add audio</span></div>
+      {veil && (
+        <div className="drop-veil" data-testid="v3-drop-veil" aria-hidden="true"
+          data-drop-target={dropHover?.target}><span>{dropHover?.label ?? "Drop to add audio"}</span></div>
       )}
       <HistoryFlyout />
       {snapshot && <SettingsModal snapshot={snapshot} />}
+      {/* The first beat's tempo and key, once per song (beatSuggestStore.ts). */}
+      {snapshot && <BeatSuggestModal snapshot={snapshot} />}
       <MultiplayerLauncher />
       <PhoneLauncher />
       <TrainingLauncher />

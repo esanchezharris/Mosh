@@ -11,6 +11,7 @@
 // looksLikeCommandLogRecord (only consumer here) moved into this TU's
 // anonymous namespace, verbatim.
 
+#include "audio/AudioStallWatchdog.h"
 #include "MoshOps.h"
 #include "BoundedRender.h"
 #include "files/DirectoryListing.h"
@@ -440,6 +441,7 @@ juce::var MoshOps::cmdReload (const juce::var& args)
     releaseAllVoices();                 // silence held notes while their Edit still exists
     unregisterAllMeterClients();        // old measurers are still valid here
     endGestureWindow();                 // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();          // an editor holds its plugin; the plugin must not outlive its Edit
     // PRJ-FMT — a newer-format file on disk is refused; the current Edit is kept untouched.
     if (auto refusal = eng.reloadFromFile(); refusal.isNotEmpty())   // reconcileMeterClients() re-registers next frame
     {
@@ -663,6 +665,7 @@ juce::var MoshOps::cmdImportLoraAdapter (const juce::var& args)
 // own sound) but not the master. Rate follows the project setting, else the device.
 juce::var MoshOps::cmdExportClipConsolidated (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     auto& edit = eng.edit();
     const auto clipId = args.getProperty ("clipId", var()).toString();
     auto* clip = findClip (clipId);
@@ -780,6 +783,8 @@ juce::var MoshOps::cmdExportClipConsolidated (const juce::var& args)
 
 juce::var MoshOps::cmdExportAudio (const juce::var& args)
 {
+    // The audio-stall watchdog holds off while this detaches or reopens the device.
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());
     auto& edit = eng.edit();
 
     // ── Format / extension resolution ────────────────────────────────────────
@@ -1164,6 +1169,7 @@ bool MoshOps::writeSilentStemFile (const juce::File& dest, juce::AudioFormat* fo
 // ─────────────────────────────────────────────────────────────────────────────
 juce::var MoshOps::cmdExportStems (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     auto& edit = eng.edit();
 
     // ── Format / extension resolution (trimmed-down cmdExportAudio copy — stems
@@ -1489,6 +1495,13 @@ juce::var MoshOps::currentAudioSelection (const juce::String& requestedOutput)
                     dm.getCurrentAudioDevice() != nullptr
                         ? dm.getCurrentAudioDevice()->getName() : String());
     o->setProperty ("audioReady", eng.audioReady());
+    // Additive. "speakers" | "headphones" | "unknown" for the open output, as the last
+    // audio_route event said it (MoshOps.AudioRoute.cpp); always "unknown" headless and off
+    // macOS. intendedOutputDevice is the output the user last picked by hand, when there
+    // is one -- it differs from outputDevice while that device is unplugged.
+    o->setProperty ("outputRoute", outputRoute_);
+    if (const auto intended = intendedOutput(); intended.output.isNotEmpty())
+        o->setProperty ("intendedOutputDevice", intended.output);
 
     // Monitoring delay, as the open device reports it (additive, read-only). `combining`
     // says how the input and output are joined: one device ("single"), two devices as one
@@ -1749,6 +1762,7 @@ juce::String MoshOps::applyAudioDeviceSetup (const juce::var& args)
 
 juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     // Graceful degradation: a HEADLESS / no-audio session has no device to drive.
     // Log the failed attempt (undoable:false) so the JSONL trail records it, then
     // return a real, honest error (NOT a crash). The DEGRADED state (audio was
@@ -1759,6 +1773,32 @@ juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
     {
         logLine ("set_audio_device", args, false, "no audio device in this session", false);
         return errResult ("set_audio_device", "no audio device in this session");
+    }
+
+    // A HEAR click over the speakers asks for the output the singer chose to come back
+    // (ui/src/v3/speakerGuard.ts requestHearOn). The click is not a choice of device, so
+    // native decides by the automatic restore's rules: never during a take (re-opening the
+    // device would end it), never a device whose bounded open stalled or failed, and a
+    // probe before the open (friends round 2 review, 2026-12-14).
+    if ((bool) args.getProperty ("restoreIntended", false))
+    {
+        const auto intended = intendedOutput().output;
+        const auto asked = args.getProperty ("outputDevice", var()).toString();
+        juce::String refusal = asked.isNotEmpty() && asked != intended
+                                 ? "restoreIntended names " + asked + ", but the chosen output is "
+                                       + (intended.isNotEmpty() ? intended : juce::String ("none"))
+                                 : restoreOnRequestRefusal();
+        if (refusal.isNotEmpty())
+        {
+            logLine ("set_audio_device", args, false, refusal, false);
+            return errResult ("set_audio_device", refusal);
+        }
+        if (intended == adm().getAudioDeviceSetup().outputDeviceName)
+        {
+            // Already open: no re-open (never touch a device that is playing for nothing).
+            logLine ("set_audio_device", args, true, {}, false);
+            return okResult ("set_audio_device", currentAudioSelection (intended));
+        }
     }
 
     const auto err = applyAudioDeviceSetup (args);
@@ -1772,6 +1812,18 @@ juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
     }
 
     eng.adoptOpenedAudioDevice();   // also clears a stale error after a healthy device switch
+    // It opened because the user asked: an earlier timeout on this output (at launch, or in
+    // the restore's probe) no longer bars putting it back when it is unplugged and returns.
+    eng.outputOpenedByHand (adm().getAudioDeviceSetup().outputDeviceName);
+
+    // A device picked by hand is the new intended output: it replaces whatever was being
+    // waited for, so the restore in MoshOps.AudioRoute.cpp can never undo this choice.
+    // (The watcher first: building it reads the environment's pin, which this pick lifts.)
+    ensureOutputRouteWatcher();
+    if (args.hasProperty ("outputDevice"))
+        rememberIntendedOutput (adm().getCurrentAudioDeviceType(),
+                                args.getProperty ("outputDevice", var()).toString());
+    publishOutputRoute();           // so the result and the next snapshot carry the new route
 
     logLine ("set_audio_device", args, true, {}, false);   // machine preference — not undoable
     emitSnapshotInvalidated();
@@ -1781,6 +1833,7 @@ juce::var MoshOps::cmdSetAudioDevice (const juce::var& args)
 
 juce::var MoshOps::cmdRetryAudioDevice (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     // AUD-017 — the recovery half of the bounded device open. When startup could not
     // open the device inside its timeout the app runs WITHOUT audio and says so
     // (snapshot.session.audioDeviceError); this lets the user fix the hardware and get
@@ -1810,6 +1863,7 @@ juce::var MoshOps::cmdRetryAudioDevice (const juce::var& args)
 
 juce::var MoshOps::cmdSetBufferSize (const juce::var& args)
 {
+    AudioStallWatchdog::ScopedPause stallPause (eng.stallWatchdog());   // see cmdExportAudio
     // Thin convenience wrapper = a bufferSize-only device-setup. Maps 1:1 to a UI
     // control; shares the no-device guard + non-undoable logging. Logs exactly ONE
     // JSONL line under set_buffer_size (it applies the setup directly, not via
@@ -1916,6 +1970,7 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
     }
 
     endGestureWindow();                    // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();             // an editor holds its plugin; the plugin must not outlive its Edit
     eng.newProject (file);                 // stops transport + frees ctx before swap, re-points retriever
     logFile = eng.sessionDir().getChildFile ("mosh-log.jsonl");
     invalidateCommandLogCache();
@@ -1923,10 +1978,11 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
     logLine ("new_project", args, true, {}, false);   // replaces the Edit — not undoable
 
     // TPL-001 — the recording template. Pure COMPOSITION of existing commands on the
-    // fresh Edit (nothing new in the engine): a Beat track to drop the beat on, a Lead
-    // vocal track with the Tuned Lead chain (Mosh AutoTune first) and its Takes lane
-    // (armed, automatic input monitoring, the same chain), an un-armed Ad-libs track
-    // with the lighter Clean Lead chain, a
+    // fresh Edit (nothing new in the engine). Top to bottom (owner order, 2026-12-13):
+    // "Recording", the loop's takes lane (armed, automatic input monitoring, the Lead's
+    // chain); "Lead vocal" with the Tuned Lead chain (Mosh AutoTune first), where kept
+    // takes go; an un-armed "Ad-libs" track with the lighter Clean Lead chain; and the
+    // "Beat" track to drop the beat on. Then a
     // one-bar count-in, overdub takes (each loop pass stacks a take on the same clip),
     // and a four-bar loop from bar 1 so the rapper can go straight to Record. Every
     // step is the same command the producer could issue by hand, so the JSONL reads as
@@ -1958,52 +2014,71 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
         {
             return r.getProperty ("data", var()).getProperty ("trackId", var()).toString();
         };
-        // The bundled chains, found the way the UI finds them (list_presets names file
-        // stems). A build that does not ship one still gets its tracks: the result says
-        // which chain is missing instead of failing the project.
-        const auto listed = run ("list_presets", obj ({ { "plugin", trackpreset::kLibraryKey } }));
-        const auto presetList = listed.getProperty ("data", var()).getProperty ("presets", var());
-        auto presetFile = [&] (const char* stem) -> String
+        // The chain for each role: this Mac's default when one is set
+        // (set_default_track_preset; defaults.json in the user preset root), else the
+        // bundled one. A default whose file is gone, no longer parses, or is refused by
+        // apply_track_preset falls back to the bundled chain, and the result says so
+        // ("bundled-fallback"). The bundled file is read straight from the bundled root,
+        // so a user file of the same stem cannot stand in for the fallback. A build that
+        // does not ship one still gets its tracks: the result names no chain for it
+        // instead of failing the project.
+        struct Chain { String presetId, source; juce::File file; };
+        auto applyFile = [&] (const String& trackId, const juce::File& file) -> String
         {
-            if (auto* arr = presetList.getArray())
-                for (auto& p : *arr)
-                    if (p.getProperty ("name", var()).toString() == stem)
-                        return p.getProperty ("file", var()).toString();
-            return {};
+            if (trackId.isEmpty() || ! file.existsAsFile())
+                return {};
+            const auto applied = run ("apply_track_preset", obj ({ { "trackId", trackId }, { "file", file.getFullPathName() } }));
+            if (! (bool) applied.getProperty ("ok", false))
+                return {};
+            return applied.getProperty ("data", var()).getProperty ("presetId", var()).toString();
         };
-        auto applyChain = [&] (const String& trackId, const char* stem) -> bool
+        auto applyRoleChain = [&] (const String& trackId, const char* role, const char* bundledStem) -> Chain
         {
-            const auto file = presetFile (stem);
-            if (trackId.isEmpty() || file.isEmpty())
-                return false;
-            return (bool) run ("apply_track_preset", obj ({ { "trackId", trackId }, { "file", file } }))
-                              .getProperty ("ok", false);
+            Chain out;
+            const auto chosen = defaultTrackChain (role);
+            if (chosen.valid)
+                if (const auto id = applyFile (trackId, chosen.file); id.isNotEmpty())
+                    return { id, "user-default", chosen.file };
+            const auto bundled = presetsBundledRoot().getChildFile (trackpreset::kLibraryKey)
+                                                     .getChildFile (String (bundledStem) + ".json");
+            if (const auto id = applyFile (trackId, bundled); id.isNotEmpty())
+                return { id, chosen.stem.isNotEmpty() ? "bundled-fallback" : "bundled", bundled };
+            return out;
         };
 
-        const auto beat  = trackIdOf (run ("create_track", obj ({ { "name", "Beat" },       { "type", "audio" } })));
         const auto lead  = trackIdOf (run ("create_track", obj ({ { "name", "Lead vocal" }, { "type", "audio" } })));
         const auto adlib = trackIdOf (run ("create_track", obj ({ { "name", "Ad-libs" },    { "type", "audio" } })));
+        const auto beat  = trackIdOf (run ("create_track", obj ({ { "name", "Beat" },       { "type", "audio" } })));
         // Chains BEFORE the arm: apply_track_preset refuses while recording, and nothing
         // here should depend on whether an input device answered.
-        const bool leadChain  = applyChain (lead,  "mosh-tuned-lead-v0");
-        const bool adlibChain = applyChain (adlib, "mosh-clean-lead-v0");
-        // The Takes lane (owner decision 2026-11-20): the song starts with "Lead vocal ·
-        // Takes" already under the Lead, made by the same loop_setup the phone remote
-        // uses, so pairing a phone later finds the pair instead of adding a track. The
-        // arm ends where loop_setup leaves it (Takes armed, Lead not): every pass lands
-        // on Takes and a kept one moves up to the Lead. The mic is heard through Takes,
-        // so it carries the Lead's chain too.
-        String takes;
-        bool takesChain = false;
+        const auto leadChain  = applyRoleChain (lead,  "lead",   "mosh-tuned-lead-v0");
+        const auto adlibChain = applyRoleChain (adlib, "adlibs", "mosh-clean-lead-v0");
+        // The takes lane (owner decision 2026-11-20): the song starts with it already
+        // paired to the Lead, made by the same loop_setup the phone remote uses, so
+        // pairing a phone later finds the pair instead of adding a track. The arm ends
+        // where loop_setup leaves it (takes armed, Lead not): every pass lands on the takes
+        // lane and a kept one moves up to the Lead. The mic is heard through the takes
+        // lane, so it carries the Lead's chain too: the very file that went on the Lead.
+        // loop_setup names it "Lead vocal · Takes" under the Lead (its generic rule, kept
+        // for every other lead); the template then renames it "Recording" and moves it to
+        // the top (owner, 2026-12-13). Nothing pairs by name -- loop.takesTrackId is the
+        // pair -- so songs saved with the old name and order keep working.
+        String takes, takesChain;
         if (lead.isNotEmpty())
         {
             run ("arm_track", obj ({ { "trackId", lead }, { "armed", true } }));
             const auto pair = run ("loop_setup", obj ({ { "trackId", lead } }));
             takes = pair.getProperty ("data", var()).getProperty ("takesTrackId", var()).toString();
-            takesChain = applyChain (takes, "mosh-tuned-lead-v0");
+            takesChain = applyFile (takes, leadChain.file);
             // Monitoring belongs to the input the armed track holds: Takes when the pair
             // was made, the Lead itself when it was not.
             run ("set_input_monitor", obj ({ { "trackId", takes.isNotEmpty() ? takes : lead }, { "mode", "automatic" } }));
+            if (takes.isNotEmpty())
+            {
+                // Both BEFORE clearUndoHistory below, so they are part of the starting state.
+                run ("rename_track", obj ({ { "trackId", takes }, { "name", "Recording" } }));
+                run ("move_track",   obj ({ { "trackId", takes }, { "toIndex", 0 } }));
+            }
         }
         // Ad-libs is deliberately NOT armed: two armed tracks on one mic record every
         // pass twice. The rapper arms it when they get to the doubles.
@@ -2012,6 +2087,11 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
         // Four bars from bar 1, in the Edit's own tempo/signature (16 beats in 4/4).
         const auto loopEnd = eng.edit().tempoSequence.toTime (tracktion::BeatPosition::fromBeats (16.0)).inSeconds();
         run ("set_transport", obj ({ { "loop", true }, { "loopStart", 0.0 }, { "loopEnd", loopEnd } }));
+        // Tracktion sorts the Edit's children by track type on its next message-loop turn
+        // (TrackList::handleAsyncUpdate, through the UndoManager). Run that sort now, so it
+        // lands before the history is cleared instead of after it as a phantom undo step;
+        // the deferred one then finds the order already sorted and records nothing.
+        te::TrackList::sortTracksByType (eng.edit().state, &undoManager());
         undoManager().clearUndoHistory();   // the starting state is not a run of edits (see above)
         eng.markDirty();
         data->setProperty ("template", "vocal");
@@ -2023,9 +2103,14 @@ juce::var MoshOps::cmdNewProject (const juce::var& args)
         data->setProperty ("leadTrackId", lead);
         data->setProperty ("adlibTrackId", adlib);
         data->setProperty ("takesTrackId", takes);
-        data->setProperty ("takesPreset", takesChain ? "mosh.tuned-lead" : "");
-        data->setProperty ("leadPreset",  leadChain  ? "mosh.tuned-lead" : "");
-        data->setProperty ("adlibPreset", adlibChain ? "mosh.clean-lead" : "");
+        // The preset id that is on each track ("" when none went on): "mosh.tuned-lead"
+        // and "mosh.clean-lead" unless this Mac has its own default…
+        data->setProperty ("takesPreset", takesChain);
+        data->setProperty ("leadPreset",  leadChain.presetId);
+        data->setProperty ("adlibPreset", adlibChain.presetId);
+        // …and where each came from: "user-default" | "bundled" | "bundled-fallback".
+        data->setProperty ("leadPresetSource",  leadChain.source);
+        data->setProperty ("adlibPresetSource", adlibChain.source);
         data->setProperty ("loopEnd", loopEnd);
     }
     else if (tpl.isNotEmpty())
@@ -2052,6 +2137,7 @@ juce::var MoshOps::openProjectFile (const File& file, const juce::var& args, con
     closeBatchForEditSwap();
     unregisterAllMeterClients();           // old measurers valid here; dead after the swap
     endGestureWindow();                    // the inhibitor must not outlive the Edit it holds
+    closeEditorsForEditSwap();             // an editor holds its plugin; the plugin must not outlive its Edit
     // PRJ-FMT — a newer-format file is refused; the current project stays loaded + saveable.
     if (auto refusal = eng.openProject (file); refusal.isNotEmpty())  // else: stops transport + frees ctx before swap
     {
@@ -2175,6 +2261,106 @@ juce::var MoshOps::cmdSaveAs (const juce::var& args)
     auto* data = new DynamicObject();
     data->setProperty ("file", eng.editFile().getFullPathName());
     return okResult ("save_as", var (data));
+}
+
+// Friends round 2 (2026-12-14): the V3 song title is a rename field. rename_project { name }
+// renames the song's file on disk, next to where it is, keeping its extension (a legacy
+// .tracktionedit stays one): the song is saved under the new name by the save_as path (which
+// carries the render artifacts, the consolidated audio and the agent-memory sidecar), then
+// the old file goes to the Trash. Not an undo step (a file operation, like save_as); the
+// undo history is untouched. Refused: an empty name, a name another file already has, while
+// recording (the save stops the transport, which would cut the take), and during a shared
+// (multiplayer) session, where the song's path is the stem base both sides use.
+//
+// The song's "<name> Recordings" folder is COPIED into "<new name> Recordings" by the save_as
+// path, not moved: the old folder stays where it is, because the undo history can still
+// bring back a take whose WAV lives only there (Again's deleted pass, a deleted track's
+// clips). A take already in the new folder under the same name is reused only when its bytes
+// match (SongRecordings.h carriedTakeDestination), so renaming back to an earlier name never
+// picks up that name's stale take.
+juce::var MoshOps::cmdRenameProject (const juce::var& args)
+{
+    const auto raw = args.getProperty ("name", var()).toString().trim();
+    auto fail = [&] (const String& why)
+    {
+        logLine ("rename_project", args, false, why, false);
+        return errResult ("rename_project", why);
+    };
+    if (raw.isEmpty()) return fail ("give the song a name");
+    if (lockManager_.isActive()) return fail ("leave the shared session before renaming the song");
+    // MoshEngine::saveProjectAs stops the transport first: renaming mid-take would end the
+    // take through a raw stop instead of stop_recording. Same wording as remove_track and
+    // apply_track_preset.
+    if (eng.edit().getTransport().isRecording() || renamePretendRecording_)
+        return fail ("cannot rename the song while recording -- stop recording first");
+
+    const auto oldFile = eng.editFile();
+    const auto legal = File::createLegalFileName (raw).trim();
+    if (legal.isEmpty() || legal == "." || legal == "..") return fail ("that name cannot be a file name");
+    const auto extension = oldFile.getFileExtension().isNotEmpty() ? oldFile.getFileExtension()
+                                                                   : String (projectname::kProjectExtension);
+    const auto target = oldFile.getParentDirectory().getChildFile (legal + extension);
+
+    auto data = [&] (const File& file)
+    {
+        auto* o = new DynamicObject();
+        o->setProperty ("file", file.getFullPathName());
+        o->setProperty ("name", file.getFileNameWithoutExtension());
+        return var (o);
+    };
+    // Exactly the same name: nothing to do. Compared case-SENSITIVELY on purpose:
+    // juce::File::operator== ignores case on macOS, which made "song" -> "Song" a silent
+    // no-op that still answered ok.
+    if (target.getFullPathName() == oldFile.getFullPathName())
+    {
+        logLine ("rename_project", args, true, {}, false);
+        return okResult ("rename_project", data (oldFile));
+    }
+    // A different file already there is never overwritten. A case-only change on a
+    // case-insensitive disk names the song's own file: that one is allowed. Whether the two
+    // spellings ARE one file is asked of the disk, not of the names: on a case-sensitive disk
+    // (Linux, some external drives) "song" and "Song" are two songs.
+    const bool caseOnly = target.getFullPathName().equalsIgnoreCase (oldFile.getFullPathName());
+    auto oneFile = [&] { return caseOnly && target.getFileIdentifier() == oldFile.getFileIdentifier(); };
+    if (target.exists() && ! oneFile())
+        return fail ("a song called \"" + legal + "\" is already there");
+
+    auto saveArgs = new DynamicObject();
+    saveArgs->setProperty ("file", target.getFullPathName());
+    const auto saved = cmdSaveAs (var (saveArgs));
+    if (! (bool) saved.getProperty ("ok", false))
+        return fail ("could not save the song under the new name: " + saved.getProperty ("error", var()).toString());
+
+    // A case-only change: save_as wrote through the old directory entry, which on a
+    // case-insensitive disk (APFS default) keeps its old spelling. Rename the entry itself so
+    // Finder shows the new spelling. The engine already names the song by the new spelling
+    // (saveProjectAs adopted `target`), so only the entry moves. (A failed move leaves the
+    // saved song under its old spelling: logged.)
+    if (caseOnly && oldFile.getFileName() != target.getFileName())
+    {
+        const auto onDisk = target.getParentDirectory().findChildFiles (File::findFiles, false, "*" + extension);
+        bool spelledRight = false;
+        for (const auto& f : onDisk)
+            spelledRight = spelledRight || f.getFileName() == target.getFileName();
+        if (! spelledRight)
+        {
+            const auto via = target.getParentDirectory().getNonexistentChildFile (".mosh-rename", extension, false);
+            if (! (eng.editFile().moveFileTo (via) && via.moveFileTo (target)))
+                logLine ("rename_project", args, true, "the file could not be re-spelled on disk: " + target.getFullPathName(), false);
+        }
+    }
+
+    // The old file goes to the Trash (recoverable), never deleted. A case-only rename on a
+    // case-insensitive disk wrote over the same file: nothing to trash. (juce::File's !=
+    // ignores case on macOS, so it cannot answer this.)
+    if (oldFile.existsAsFile() && ! oneFile())
+        if (! (renameTrash_ ? renameTrash_ (oldFile) : oldFile.moveToTrash()))
+            logLine ("rename_project", args, true, "the old file could not be moved to the Trash: " + oldFile.getFullPathName(), false);
+
+    refreshMpStemDir();
+    emitSnapshotInvalidated();
+    logLine ("rename_project", args, true, {}, false);
+    return okResult ("rename_project", data (eng.editFile()));
 }
 
 } // namespace mosh

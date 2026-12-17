@@ -503,9 +503,57 @@ describe("runAction — arrangement shortcuts", () => {
   });
 });
 
+// Several selected clips (2026-12-16, the selection box): one undo step, and a duplicated
+// group lands after itself.
+describe("runAction — several clips are one edit", () => {
+  const snapshot = { session: {}, tracks: [
+    { id: "t1", isGroup: false, clips: [{ id: "a", start: 2, length: 2 }, { id: "b", start: 4, length: 2 }] },
+    { id: "t2", isGroup: false, clips: [{ id: "c", start: 3, length: 5 }] },
+  ] } as unknown as import("./types").Snapshot;
+  function grouped(ids: string[]) {
+    const calls: string[] = [];
+    let copy = 0;
+    const exec = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      calls.push(`${command} ${JSON.stringify(args ?? {})}`);
+      return { ok: true, command, ...(command === "duplicate_clip" ? { data: { newClipId: `copy${++copy}` } } : {}) };
+    });
+    const runAtomic = vi.fn(async (label: string, body: (e: typeof exec) => Promise<void>) => {
+      calls.push(`begin ${label}`); await body(exec); calls.push("end");
+    });
+    const select = vi.fn();
+    const { ctx } = makeCtx({}, { exec, runAtomic, select, snapshot, selection: new Set(ids) });
+    return { ctx, calls, select };
+  }
+
+  it("delete: one step for several, a bare command for one", async () => {
+    const many = grouped(["a", "c"]);
+    await runAction("delete", many.ctx);
+    expect(many.calls).toEqual(["begin delete clips", 'remove_clip {"clipId":"a"}', 'remove_clip {"clipId":"c"}', "end"]);
+    const one = grouped(["a"]);
+    await runAction("delete", one.ctx);
+    expect(one.calls).toEqual(['remove_clip {"clipId":"a"}']);
+  });
+
+  it("duplicate: the copies keep their spacing after the whole group (2 s to 8 s), and are selected", async () => {
+    const { ctx, calls, select } = grouped(["a", "b", "c"]);
+    await runAction("duplicate", ctx);
+    expect(calls.filter((c) => c.startsWith("move_clip"))).toEqual([
+      'move_clip {"clipId":"copy1","start":8}', 'move_clip {"clipId":"copy2","start":10}', 'move_clip {"clipId":"copy3","start":9}']);
+    expect([calls[0], calls.at(-1)]).toEqual(["begin duplicate clips", "end"]);
+    expect(select).toHaveBeenCalledWith(["copy1", "copy2", "copy3"]);
+  });
+
+  it("duplicate of one clip is the plain command, where the engine puts it", async () => {
+    const { ctx, calls, select } = grouped(["a"]);
+    await runAction("duplicate", ctx);
+    expect(calls).toEqual(['duplicate_clip {"clipId":"a"}']);
+    expect(select).not.toHaveBeenCalled();
+  });
+});
+
 // FU-CLIP-NUDGE — fine clip nudge: fixed-increment move_clip, independent of
 // drag/snap. The increment is one step of the current snap division (default
-// "1/4"), evaluated at each clip's own position over the session's tempo map —
+// "1/4"), evaluated at the earliest selected clip over the session's tempo map —
 // at the default 120bpm 4/4 session a "1/4" step is 0.5s.
 describe("runAction — clip nudge (FU-CLIP-NUDGE)", () => {
   function snapshotWithClips(clips: { id: string; start: number; length?: number }[]) {
@@ -534,11 +582,30 @@ describe("runAction — clip nudge (FU-CLIP-NUDGE)", () => {
     expect(execCalls).toEqual([{ command: "move_clip", args: { clipId: "c1", start: 1.5 } }]);
   });
 
+  it("a group keeps its spacing: the earliest clip stops at 0 and the rest stop with it", async () => {
+    const snapshot = snapshotWithClips([{ id: "c1", start: 0.2 }, { id: "c2", start: 4 }]);
+    const { ctx, execCalls } = makeCtx({}, { selection: new Set(["c1", "c2"]), snapshot });
+    await runAction("nudge_left", ctx);
+    expect(execCalls.map((c) => (c.args as { start: number }).start)).toEqual([0, expect.closeTo(3.8, 9)]);
+  });
+
   it("clamps the new start at 0 instead of going negative", async () => {
     const snapshot = snapshotWithClips([{ id: "c1", start: 0.2 }]);
     const { ctx, execCalls } = makeCtx({}, { selection: new Set(["c1"]), snapshot });
     await runAction("nudge_left", ctx);
     expect(execCalls).toEqual([{ command: "move_clip", args: { clipId: "c1", start: 0 } }]);
+  });
+
+  it("a group keeps its spacing across a tempo change too", async () => {
+    const snapshot = snapshotWithClips([{ id: "c1", start: 0 }, { id: "c2", start: 8 }]);
+    (snapshot as { session: unknown }).session = { tempo: 60, tempoMap: [{ time: 0, bpm: 60 }, { time: 4, bpm: 120 }] };
+    const { ctx, execCalls } = makeCtx({}, { selection: new Set(["c1", "c2"]), snapshot });
+    const starts = () => execCalls.splice(0).map((c) => (c.args as { start: number }).start);
+    await runAction("nudge_right", ctx);
+    expect(starts()).toEqual([1, 9]);
+    await runAction("nudge_left", ctx);
+    const left = starts();
+    expect(left.length === 0 || (left[0] === 0 && left[1] === 8)).toBe(true);
   });
 
   it("is a no-op with nothing selected", async () => {

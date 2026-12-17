@@ -114,7 +114,7 @@ void MoshOps::prepareDirectCommand (const var& command)
     if (name.startsWith ("get_") || name.startsWith ("list_") || name == "set_transport" || name == "bypass_layer") return;
     restoreDirectAuditions();
     if (name == "undo" || name == "redo" || name == "jump_to_history" || name == "open_project"
-        || name == "new_project" || name == "save_as" || name == "reload" || name == "recover_session")
+        || name == "new_project" || name == "save_as" || name == "rename_project" || name == "reload" || name == "recover_session")
     {
         completePendingAcceptDecisions();
         cancelDirectRenders ("Result application cancelled by undo or project change. Inference may continue.");

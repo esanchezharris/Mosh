@@ -47,7 +47,7 @@ test("arrow keys nudge the selected clip through move_clip and one undo restores
 test("a compact 720 px window keeps the rail, the track toolbar, the dock and the inspector reachable", async ({ page }) => {
   await page.setViewportSize({ width: 720, height: 720 });
   await bootV3(page);
-  for (const id of ["v3-rail-mixer", "v3-add-audio", "v3-add-midi", "v3-add-drum-beat", "v3-moshi-field", "v3-moshi-send", "v3-mp-trigger", "v3-history"])
+  for (const id of ["v3-rail-mixer", "v3-add-audio", "v3-add-midi", "v3-add-drum-beat", "v3-moshi-field", "v3-moshi-send", "v3-quick-record-trigger", "v3-mp-trigger", "v3-history"])
     await expect(page.getByTestId(id), id).toBeInViewport();
   const toolbar = page.getByRole("toolbar", { name: "Tracks" });
   const metrics = await toolbar.evaluate((el) => ({ client: el.clientWidth, scroll: el.scrollWidth }));

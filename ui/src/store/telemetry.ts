@@ -6,7 +6,7 @@
 // snapshot for the structural fields (recording / loop region). Pure state — the
 // rails have no actions of their own.
 import type { StateCreator } from "zustand";
-import type { Transport, Level, TunerReading, PluginMeterReading } from "../types";
+import type { Transport, Level, TunerReading, PluginMeterReading, LiveTakeWave, AudioRouteEvent } from "../types";
 // Type-only imports from the store module (erased at compile time — no runtime cycle).
 import type { State, Spectrum } from "../store";
 
@@ -35,6 +35,19 @@ export type TelemetrySlice = {
   // plugins that are on and processed audio since the previous frame are present.
   pluginMeters: Record<string, PluginMeterReading>;
 
+  // The take being recorded on each lane, as far as it has got: fed by the "rec_wave"
+  // event (store/events.ts onRecWave), keyed by trackId. Drawn by v3/LiveTake.tsx, which
+  // subscribes to its own lane so the arrangement does not re-render as the take grows.
+  recWave: Record<string, LiveTakeWave>;
+  // Takes that have stopped growing and are waiting for their clip to show up in a
+  // snapshot (adoptLiveTakes hands the picture over by source file). Newest last, capped.
+  recWaveDone: LiveTakeWave[];
+  /** The latest "audio_route" event (null before the first), and how many have arrived.
+   *  The event is already written into snapshot.audio; these exist so a snapshot fetched
+   *  around the event cannot put the old output back (store.ts refreshSnapshot). */
+  audioRoute: AudioRouteEvent | null;
+  audioRouteSeq: number;
+
   // Live spectral feed (Moshi reactivity) — fed by the 30Hz "spectrum" event (master
   // Goertzel). bands = per-band energy 0..1 (low→high); level/flux 0..1. Pure telemetry
   // like `levels`; never a command, no audio concepts leak across the seam (just numbers).
@@ -54,6 +67,10 @@ export const createTelemetrySlice: StateCreator<State, [], [], TelemetrySlice> =
   muteAutomation: {},
   tuners: {},
   pluginMeters: {},
+  recWave: {},
+  recWaveDone: [],
+  audioRoute: null,
+  audioRouteSeq: 0,
   spectrum: { bands: [], level: 0, flux: 0 },
   transport: { playing: false, recording: false, position: 0, looping: false, loopStart: 0, loopEnd: 0 },
   reconcileTransport: (transport) => set((state) => ({

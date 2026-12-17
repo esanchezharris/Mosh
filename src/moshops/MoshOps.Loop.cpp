@@ -12,9 +12,12 @@
 // normal count-in. KEEP finalizes the pass, moves the clip up onto LEAD, advances the
 // listening start to just before the end of what you kept (the remembered lead-in), and
 // immediately starts recording again — with NO count-in, because you are already singing
-// and a pre-roll here is an interruption, not a courtesy. AGAIN rejects the pass instead:
-// it stays on TAKES, muted, and the loop rewinds to that pass's own entry so the next
-// attempt starts exactly where the last one did. REVIEW plays one pass back; PLAY ALL
+// and a pre-roll here is an interruption, not a courtesy. AGAIN deletes the pass instead
+// (friends round 2, 2026-12-14; before that it was muted and kept on TAKES): the clip
+// leaves the song in one undo step, its WAV stays on disk in the song's Recordings folder
+// so Cmd+Z brings it back, and the loop rewinds to that pass's own entry so the next
+// attempt starts exactly where the last one did. Again applies to whichever pass it is
+// pointed at, a kept one included. REVIEW plays one pass back; PLAY ALL
 // plays the whole arrangement from the listening start. Only the newest unkept pass is
 // audible — everything older is muted on TAKES, so what you hear is always "the keepers
 // plus the thing I just did".
@@ -27,9 +30,14 @@
 //     with a NULL UndoManager (state/Ids.h says so at each id). The phone is holding a
 //     pass id on screen; an Undo that re-minted it would strand the take the producer is
 //     pointing at.
-//   • KEEP and AGAIN are edits. Each opens ONE transaction and writes moshLoopKeeper /
-//     moshLoopRejected, the clip's mute and its track move through &undoManager(), so one
-//     Cmd+Z puts a wrongly-rejected take back exactly as it was.
+//   • KEEP and AGAIN are edits. Keep opens ONE transaction and writes moshLoopKeeper /
+//     moshLoopRejected, the clip's mute and its track move through &undoManager(); Again
+//     opens ONE transaction that removes the clip. Either way one Cmd+Z puts the take back
+//     exactly as it was (same pass id, same clip id). Projects saved before 2026-12-14 can
+//     still hold REJECTED passes (muted on TAKES); loop_state keeps reporting them.
+//   • AGAIN WHILE RECORDING IS TWO STEPS, like Keep: the "loop_capture" landing (below), then
+//     the "loop_again" delete. The first Undo restores the take. Folding both into one
+//     transaction would undo to nothing visible -- a phantom step.
 //   • The listening start, the lead-in and the last/review ids are PREFERENCES. They are
 //     written with a null UndoManager and always AFTER the undoable writes of the same
 //     command. Writing them first — or alone — is the G14 class this repo has been bitten
@@ -55,12 +63,23 @@
 //   • loop_record / loop_hear / loop_play_all, and Keep's resume branch, exist ONLY to
 //     move the transport. Nothing rolled ⇒ applied:false + reason, which is honest.
 //   • loop_keep and loop_again primarily EDIT A CLIP — the keeper moves up to LEAD, the
-//     reject is muted on TAKES — and only then try to roll again. Once that edit has
+//     pass Again names is deleted — and only then try to roll again. Once that edit has
 //     committed, the button did what it said, so applied is TRUE even with no interface
 //     in the building. The restart is reported separately as `restarted`, with its reason
 //     folded into `detail` ("Kept Part 2; recording did not restart: no audio device").
 //     Reporting those as rejected would tell the producer their keep did not happen while
 //     the clip sat on the lead track, which is the worst lie this surface can tell.
+//
+// THE TAKES LANE IS THE ONLY WAVE RECORD TARGET, and a start is VERIFIED. Mosh arms with
+// InputDeviceInstance::setTarget (move = true), which takes the input away from every other
+// track -- so arming the Lead by hand (its R button, the TopBar Record on a selected Lead)
+// silently un-targets Takes. The loop used to roll on whatever was armed, the take landed
+// on the Lead, and Keep / Again answered "Nothing was captured" with the transport stopped
+// (the owner's 2026-11 session). Every loop start now CLAIMS Takes first
+// (loopClaimRecordTarget, planned by LoopRecordTarget.h), then checks that the transport and
+// the Takes input really are recording before it mints a pass. arm_track itself stays
+// literal: recording straight onto the Lead from the workspace still works; the loop
+// corrects it when the loop starts.
 //
 // AUTHORITY. The phone echoes back a fingerprint of everything it had on screen when the
 // producer chose. If the Mac has moved on, the request targets a state nobody saw, so it
@@ -70,12 +89,14 @@
 
 #include "MoshOps.h"
 #include "MoshOpsInternal.h"
+#include "LoopRecordTarget.h"
 #include "RecordingLanding.h"
 #include "state/Ids.h"
 #include "remote/PhoneLoopProtocol.h"
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <vector>
 
 namespace mosh
@@ -123,6 +144,12 @@ bool trackIsArmed (te::Edit& edit, te::AudioTrack& track)
 }
 
 /** A one-line args object for the sub-commands loop_setup composes. */
+const char* monitorModeName (te::InputDevice::MonitorMode mode)
+{
+    return mode == te::InputDevice::MonitorMode::off ? "off"
+         : mode == te::InputDevice::MonitorMode::on  ? "on" : "automatic";
+}
+
 juce::var objectOf (std::initializer_list<std::pair<const char*, juce::var>> fields)
 {
     auto* object = new juce::DynamicObject();
@@ -295,8 +322,8 @@ juce::var MoshOps::loopStateVar()
     state->setProperty ("transport", var (transportOut));
     state->setProperty ("phase",
         ! engaged                                                             ? "setup_required"
-      : recording && transport.getPosition().inSeconds() < loopQnToSeconds (loopCurrent_.entryQn)
-                                                                              ? "count_in"
+      : recording::loopInCountIn (recording, transport.getPosition().inSeconds(),
+                                  loopQnToSeconds (loopCurrent_.entryQn))     ? "count_in"
       : recording                                                             ? "recording"
       : playing && loopAuditionedId_.isNotEmpty()                             ? "auditioning"
       : playing                                                               ? "playing"
@@ -306,8 +333,19 @@ juce::var MoshOps::loopStateVar()
     // toggle) leaves loopCurrent_ set until the next command forgets it, and the Booth must not
     // claim a pass is in flight in between. A pure read -- loopForgetStaleCapture clears it.
     state->setProperty ("currentId", loopCurrentIdVar());
-    state->setProperty ("lastId", optionalId (node.getProperty (ids::loopLastId, var()).toString()));
-    state->setProperty ("reviewId", optionalId (node.getProperty (ids::loopReviewId, var()).toString()));
+    // An id naming a pass that is not in the song (Again deleted it) reads as null; the same
+    // id is live again once an Undo brings the pass back (RecordingLanding.h loopLiveId).
+    // (With no loop pair there are no contributions to check against: reported as stored.)
+    std::vector<recording::LoopPassRef> passes;
+    for (auto& entry : found)
+        passes.push_back ({ entry.clip->state.getProperty (ids::moshLoopPassId, var()).toString(), entry.order });
+    auto liveId = [&] (const juce::Identifier& key)
+    {
+        const auto stored = node.getProperty (key, var()).toString();
+        return optionalId (engaged ? recording::loopLiveId (stored, passes) : stored);
+    };
+    state->setProperty ("lastId", liveId (ids::loopLastId));
+    state->setProperty ("reviewId", liveId (ids::loopReviewId));
     state->setProperty ("auditionedId", optionalId (loopAuditionedId_));
     state->setProperty ("contributions", contributions);
     // The ANSWER, not the evidence. `phoneSeenMs` is a juce::Time::getMillisecondCounterHiRes
@@ -367,8 +405,203 @@ juce::String MoshOps::loopAuthorityRefusal (const juce::String& command, const j
 }
 
 // ── capture lifecycle ────────────────────────────────────────────────────────────────
-bool MoshOps::loopStartCapture (double startQn, bool bypassCountIn, juce::String& reason)
+bool MoshOps::loopClaimRecordTarget (LoopClaim& claim, juce::String& reason)
 {
+    claim = {};
+    auto* takes = loopTakesTrack();
+    auto* lead  = loopLeadTrack();
+    if (takes == nullptr)
+    {
+        reason = kLoopNotEngaged;
+        return false;
+    }
+
+    // A reopened project, or one whose input device was switched off, has no input open at
+    // all: open it exactly as arm_track would (a no-op when one already is). This re-opens
+    // the device, so it has to happen before the instances below are looked at.
+    if (const auto error = eng.activateAudioInput(); error.isNotEmpty())
+    {
+        reason = error;
+        return false;
+    }
+    eng.ensurePlaybackContext();
+
+    // Everything the plan needs, read off the live instances. Only real wave inputs can
+    // feed Takes (track-to-track devices are not a microphone); MIDI destinations are
+    // listed so the plan can be seen to leave them alone.
+    recording::LoopClaimRequest request;
+    request.takesId = takes->itemID.toString();
+    request.leadId  = lead != nullptr ? lead->itemID.toString() : juce::String();
+    request.takesPref = takes->state.getProperty (ids::moshInputDevice, var()).toString();
+    request.leadPref  = lead != nullptr ? lead->state.getProperty (ids::moshInputDevice, var()).toString()
+                                        : juce::String();
+
+    auto isWaveInput = [] (te::InputDeviceInstance& instance)
+    {
+        return instance.getInputDevice().getDeviceType() == te::InputDevice::waveDevice;
+    };
+    auto instanceFor = [this, &isWaveInput] (const juce::String& deviceId) -> te::InputDeviceInstance*
+    {
+        for (auto* instance : eng.edit().getAllInputDevices())
+            if (instance != nullptr && isWaveInput (*instance)
+                && instance->getInputDevice().getDeviceID() == deviceId)
+                return instance;
+        return nullptr;
+    };
+
+    for (auto* instance : eng.edit().getAllInputDevices())
+    {
+        if (instance == nullptr)
+            continue;
+        const bool wave = isWaveInput (*instance);
+        if (! wave && ! instance->getInputDevice().isMidi())
+            continue;
+        const auto deviceId = instance->getInputDevice().getDeviceID();
+        if (wave)
+            request.waveDevices.push_back (deviceId);
+        for (auto target : instance->getTargets())
+            request.targets.push_back ({ target.toString(), deviceId, wave,
+                                         instance->isRecordingEnabled (target) });
+    }
+
+    const auto plan = recording::planLoopClaim (request);
+    auto* chosen = plan.usable() ? instanceFor (plan.takesDevice) : nullptr;
+    if (chosen == nullptr)
+    {
+        reason = recording::loopNoInputReason (takes != nullptr ? takes->getName() : juce::String());
+        return false;   // validated before anything is written
+    }
+
+    const bool queuedMonitor = queuedMonitorModeFor (*takes).has_value();
+    if (! plan.isNoOp())
+    {
+        // Still validation -- nothing has been written. Tracktion cannot move an input that
+        // is recording (setTarget fails), and by then the disarms below would have run.
+        if (plan.needsRetarget && chosen->isRecording())
+        {
+            reason = "Stop recording before starting a take";
+            return false;
+        }
+        // loop_record is Unguarded (the loop is a transport), but the claim reaches tracks:
+        // a peer's lock on a track it would disarm, or on the Takes lane, refuses the start
+        // exactly as arm_track would have.
+        for (auto& trackId : recording::loopClaimTouchedTracks (plan, request.takesId))
+            if (const auto refusal = peerLockRefusal (findTrack (trackId)); refusal.isNotEmpty())
+            {
+                reason = refusal;
+                return false;
+            }
+    }
+
+    claim.trackId  = request.takesId;
+    claim.deviceID = plan.takesDevice;
+    if (plan.isNoOp())
+    {
+        // The Keep / Again restart: nothing to write, nothing to log -- unless a monitor
+        // mode is waiting for this lane's input (asked for before it had one).
+        if (queuedMonitor)
+        {
+            const auto before = chosen->getInputDevice().getMonitorMode();
+            applyQueuedMonitorMode (*takes, *chosen);
+            if (chosen->getInputDevice().getMonitorMode() != before)
+                logLine ("set_input_monitor",
+                         objectOf ({ { "trackId", request.takesId },
+                                     { "mode", monitorModeName (chosen->getInputDevice().getMonitorMode()) } }),
+                         true, {}, false);
+        }
+        return true;
+    }
+
+    // Arm and target changes are monitoring preferences, never session edits: null
+    // UndoManager and no transaction, the posture of arm_track / set_track_input.
+    //
+    // The monitor mode the singer was being heard through, read before anything moves.
+    std::optional<te::InputDevice::MonitorMode> carriedMonitor;
+    if (plan.carryMonitorFrom.isNotEmpty())
+        if (auto* previous = instanceFor (plan.carryMonitorFrom))
+            carriedMonitor = previous->getInputDevice().getMonitorMode();
+
+    // Every other WAVE arm comes off, on the wave instance itself: cmdArmTrack would take
+    // the first instance on the track, which can be a MIDI keyboard. Each still gets its
+    // own arm_track JSONL line, as loop_setup's disarms do, so the log explains why a
+    // track the producer armed is not armed any more.
+    for (auto& trackId : plan.disarm)
+    {
+        const auto itemId = te::EditItemID::fromString (trackId);
+        for (auto* instance : eng.edit().getAllInputDevices())
+            if (instance != nullptr && isWaveInput (*instance) && instance->isRecordingEnabled (itemId))
+                instance->setRecordingEnabled (itemId, false);
+        logLine ("arm_track", objectOf ({ { "trackId", trackId }, { "armed", false } }), true, {}, false);
+        claim.disarmed.add (trackId);
+    }
+
+    for (auto& deviceId : plan.dropTakesFrom)
+        if (auto* other = instanceFor (deviceId))
+            [[maybe_unused]] auto dropped = other->removeTarget (takes->itemID, nullptr);
+
+    if (plan.needsRetarget)
+    {
+        // move = true, as everywhere else in Mosh: one microphone feeds one track, so the
+        // Lead cannot keep a second, monitored copy of the voice under the Takes lane.
+        if (auto targeted = chosen->setTarget (takes->itemID, true, nullptr, 0); ! targeted)
+        {
+            reason = targeted.error();
+            return false;
+        }
+    }
+
+    // Monitor mode is per DEVICE. Nothing is recording here (Keep / Again finalize before
+    // they restart), so setMonitorMode's transport restart cannot end a take. It is settled
+    // BEFORE the arm: on "automatic" the arm is what opens the microphone to the output,
+    // and a mode asked for while this lane had no input (the speaker guard's "off") must
+    // already be in place then.
+    auto& device = chosen->getInputDevice();
+    const auto monitorBefore = device.getMonitorMode();
+    if (carriedMonitor.has_value())
+    {
+        pendingMonitorModes_.remove (device.getDeviceID());
+        if (device.getMonitorMode() != *carriedMonitor)
+            device.setMonitorMode (*carriedMonitor);
+    }
+    applyQueuedMonitorMode (*takes, *chosen);
+    chosen->setRecordingEnabled (takes->itemID, true);
+
+    // The JSONL explains everything the claim changed, as arm_track / set_track_input /
+    // set_input_monitor would have (all preferences: undoable:false). The disarms were
+    // logged above; the no-op path stays silent.
+    if (plan.needsRetarget)
+        logLine ("set_track_input", objectOf ({ { "trackId", request.takesId }, { "deviceID", plan.takesDevice } }), true, {}, false);
+    if (! plan.takesWasArmed)
+        logLine ("arm_track", objectOf ({ { "trackId", request.takesId }, { "armed", true } }), true, {}, false);
+    if (device.getMonitorMode() != monitorBefore)
+        logLine ("set_input_monitor",
+                 objectOf ({ { "trackId", request.takesId },
+                             { "mode", monitorModeName (device.getMonitorMode()) } }),
+                 true, {}, false);
+    return true;
+}
+
+void MoshOps::loopStampClaim (juce::DynamicObject& data, const LoopClaim& claim, bool rolling)
+{
+    if (rolling && claim.trackId.isNotEmpty())
+    {
+        auto* target = new DynamicObject();
+        target->setProperty ("trackId", claim.trackId);
+        target->setProperty ("deviceID", claim.deviceID);
+        data.setProperty ("recordTarget", var (target));
+    }
+    if (! claim.disarmed.isEmpty())
+    {
+        Array<var> disarmed;
+        for (auto& trackId : claim.disarmed)
+            disarmed.add (trackId);
+        data.setProperty ("disarmed", disarmed);
+    }
+}
+
+bool MoshOps::loopStartCapture (double startQn, bool bypassCountIn, juce::String& reason, LoopClaim& claim)
+{
+    claim = {};
     auto& transport = eng.edit().getTransport();
 
     // Looping OFF, always. A WaveInputDevice adds a landed pass as a TAKE inside the clip
@@ -386,6 +619,11 @@ bool MoshOps::loopStartCapture (double startQn, bool bypassCountIn, juce::String
         return false;
     }
 
+    // The Takes lane becomes the sole wave record target BEFORE anything rolls. This is the
+    // root fix for "Keep just stops": see the file header.
+    if (! loopClaimRecordTarget (claim, reason))
+        return false;
+
     // Keep and Again pass bypassCountIn: the producer never stopped playing, so a pre-roll
     // would be an interruption. TransportControl::performRecord reads getNumCountInBeats
     // SYNCHRONOUSLY inside record(), so the override is set here and restored immediately
@@ -398,21 +636,25 @@ bool MoshOps::loopStartCapture (double startQn, bool bypassCountIn, juce::String
     applyRecordOptionsToDevices();
     eng.ensurePlaybackContext();
 
-    // REC-NO-INPUT (cmdSetTransport's record branch): refuse a record that can capture
-    // NOTHING rather than sit inert. Same sentence, deliberately — a producer who has hit
-    // this from the transport bar should read the same words from the phone.
-    bool anyRecordActive = false;
-    for (auto* instance : eng.edit().getAllInputDevices())
-        if (instance != nullptr && instance->isRecordingActive())
-        {
-            anyRecordActive = true;
-            break;
-        }
-
-    if (! anyRecordActive)
+    // The claim can have rebuilt nothing and still be wrong about one thing: whether the
+    // instance it armed is the one this playback context holds. Ask the instance, on the
+    // Takes lane specifically -- "some input somewhere is record-active" is the test that
+    // let a pass roll on the Lead.
+    auto takesInput = [this, &claim]() -> te::InputDeviceInstance*
+    {
+        for (auto* instance : eng.edit().getAllInputDevices())
+            if (instance != nullptr
+                && instance->getInputDevice().getDeviceType() == te::InputDevice::waveDevice
+                && instance->getInputDevice().getDeviceID() == claim.deviceID)
+                return instance;
+        return nullptr;
+    };
+    auto* takes = loopTakesTrack();
+    if (auto* input = takesInput();
+        takes == nullptr || input == nullptr || ! input->isRecordingActive (takes->itemID))
     {
         applyCountInToEdit();
-        reason = juce::String (juce::CharPointer_UTF8 ("no armed track with a usable input \xe2\x80\x94 arm a track and pick an input in Settings > Audio"));
+        reason = recording::loopNoInputReason (takes != nullptr ? takes->getName() : juce::String());
         return false;
     }
 
@@ -421,6 +663,20 @@ bool MoshOps::loopStartCapture (double startQn, bool bypassCountIn, juce::String
     insertMarkerSec = startSec;      // a stop returns the playhead to where the pass began
     eng.startRecord();
     applyCountInToEdit();            // restore the project's own pre-roll for the next start
+
+    // VERIFIED, not assumed. record() runs performRecord() inline and drops `recording`
+    // back to false when it fails (tracktion_TransportControl.cpp), and a wave input has a
+    // recording context for a target the moment it starts -- so both answers are in by here.
+    // A pass minted for a capture that is not happening on Takes is the lie this checks for.
+    auto* input = takesInput();
+    if (! transport.isRecording() || input == nullptr || ! input->isRecording (takes->itemID))
+    {
+        if (transport.isRecording() || transport.isPlaying())
+            transport.stop (/*discardRecordings=*/ true, /*clearDevices=*/ false);
+        transport.setPosition (tracktion::TimePosition::fromSeconds (startSec));
+        reason = recording::loopStartFailedReason (takes != nullptr ? takes->getName() : juce::String());
+        return false;
+    }
 
     loopCurrent_ = { juce::Uuid().toDashedString(), startQn, true };
     loopAuditionedId_.clear();
@@ -502,7 +758,15 @@ MoshOps::LoopFinalized MoshOps::loopFinalizeCapture (const juce::var& stopArgs)
     if (auto* landed = clips.getArray())
         for (auto& landedClip : *landed)
             if (auto* clip = findClip (landedClip.getProperty ("id", var()).toString()))
-                if (clip->getTrack() == takes)
+            {
+                if (clip->getTrack() != takes)
+                {
+                    // Cannot happen while the claim holds. If it does, the take is left
+                    // exactly where it landed and the caller says where that is.
+                    if (dynamic_cast<te::WaveAudioClip*> (clip) != nullptr && clip->getTrack() != nullptr)
+                        out.strayTrackName = clip->getTrack()->getName();
+                    continue;
+                }
                 {
                     // Identity, null UndoManager — see the file header. The entry is the
                     // qn the capture STARTED at, not where the clip happens to sit: a
@@ -515,7 +779,10 @@ MoshOps::LoopFinalized MoshOps::loopFinalizeCapture (const juce::var& stopArgs)
                     out.clipId = clip->itemID.toString();
                     out.landed = true;
                 }
+            }
 
+    if (out.landed)
+        out.strayTrackName.clear();   // the pass is on Takes; anything else was not the pass
     if (! out.landed)
         return out;   // a stop during the count-in: no contribution, nothing written
 
@@ -627,6 +894,37 @@ juce::var MoshOps::loopWriteCursor (const juce::String& command, const juce::var
     data->setProperty ("listening", var (listening));
     return loopOk (command, data, loopActionId (args),
                    "Listening from bar " + String (loopQnToBar (cursorQn)));
+}
+
+void MoshOps::loopFollowSeek (double seconds)
+{
+    // Called by cmdSetTransport after a seek that moved the insert marker. The loop's cursor
+    // used to move only on Keep, Again and the phone's navigate/home, so after deleting
+    // every take and clicking bar 1 on the Mac, the strip's Record still started where the
+    // last pass had left it (the owner's 2026-12-13 report). A preference write: null
+    // UndoManager, no transaction (a transaction here would be an empty one, the G14 class).
+    // The phone's authority fingerprint includes listeningQn, so a stale phone tap made
+    // before this seek is refused, which is intended.
+    if (! recording::loopCursorFollowsSeek (eng.edit().getTransport().isRecording(),
+                                            loopLeadTrack() != nullptr && loopTakesTrack() != nullptr,
+                                            /*markerMoved=*/ true))
+        return;
+
+    const double qn = juce::jmax (0.0, loopSecondsToQn (juce::jmax (0.0, seconds)));
+    auto existing = eng.edit().state.getChildWithName (ids::MOSH_PROJECT);
+    const bool unchanged = existing.hasProperty (ids::loopListeningQn)
+                        && existing.hasProperty (ids::loopEntryQn)
+                        && std::abs ((double) existing.getProperty (ids::loopListeningQn) - qn) < 1.0e-9
+                        && std::abs ((double) existing.getProperty (ids::loopEntryQn) - qn) < 1.0e-9;
+    if (unchanged)
+        return;
+
+    auto node = projectSettingsTree();
+    node.setProperty (ids::loopListeningQn, qn, nullptr);
+    node.setProperty (ids::loopEntryQn, qn, nullptr);
+    eng.markDirty();
+    emitSnapshotInvalidated();
+    emit ("loop", loopStateVar());
 }
 
 // ── loop_state ───────────────────────────────────────────────────────────────────────
@@ -782,7 +1080,8 @@ juce::var MoshOps::cmdLoopRecord (const juce::var& args)
     const double startQn = loopPrefDouble (node, ids::loopListeningQn, 0.0);
 
     juce::String reason;
-    const bool applied = loopStartCapture (startQn, /*bypassCountIn=*/ false, reason);
+    LoopClaim claim;
+    const bool applied = loopStartCapture (startQn, /*bypassCountIn=*/ false, reason, claim);
 
     logLine (kName, args, true, {}, false);   // recording LIFECYCLE, never an undoable edit
     emitSnapshotInvalidated();                // loopCurrent_ rides the snapshot's loop.currentId
@@ -794,6 +1093,7 @@ juce::var MoshOps::cmdLoopRecord (const juce::var& args)
     if (! applied) data->setProperty ("reason", reason);
     data->setProperty ("currentId", loopCurrentIdVar());
     data->setProperty ("entryQn", startQn);
+    loopStampClaim (*data, claim, applied);
     // The Booth and the phone show `detail` as-is, so it must never claim a take is
     // rolling when the transport never started (e.g. no audio device).
     return loopOk (kName, data, actionId,
@@ -825,15 +1125,25 @@ juce::var MoshOps::cmdLoopKeep (const juce::var& args)
     if (! wasRecording && loopFindContribution (targetId) == nullptr)
         return errResult (kName, kLoopNoTarget);
 
+    // Inside the count-in there is no take yet. Stopping here would end the pass the
+    // producer is about to sing and answer "Nothing was captured"; refuse instead and leave
+    // the transport exactly as it is (the phone already gates this as `busy`).
+    if (recording::loopInCountIn (wasRecording && loopCurrent_.active, transport.getPosition().inSeconds(),
+                                  loopQnToSeconds (loopCurrent_.entryQn)))
+        return errResult (kName, recording::loopCountInRefusal());
+
     if (wasRecording)
     {
         const auto finalized = loopFinalizeCapture();
         if (! finalized.landed)
         {
-            logLine (kName, args, false, "Nothing was captured", false);
+            auto* lane = loopTakesTrack();
+            const auto error = recording::loopLandingError (finalized.strayTrackName, lane != nullptr ? lane->getName() : juce::String());
+            logLine (kName, args, false, error, false);
+            emitSnapshotInvalidated();   // a take that landed elsewhere is still a new clip
             emit ("transport", transportToVar());
             emit ("loop", loopStateVar());
-            return errResult (kName, "Nothing was captured");
+            return errResult (kName, error);
         }
     }
 
@@ -850,7 +1160,8 @@ juce::var MoshOps::cmdLoopKeep (const juce::var& args)
     if (! wasRecording && (bool) clip->state.getProperty (ids::moshLoopKeeper, false))
     {
         const double resumeQn = loopPrefDouble (node, ids::loopListeningQn, 0.0);
-        const bool applied = loopStartCapture (resumeQn, /*bypassCountIn=*/ false, reason);
+        LoopClaim claim;
+        const bool applied = loopStartCapture (resumeQn, /*bypassCountIn=*/ false, reason, claim);
 
         logLine (kName, args, true, {}, false);
         emitSnapshotInvalidated();   // loopCurrent_ rides the snapshot's loop.currentId
@@ -864,6 +1175,7 @@ juce::var MoshOps::cmdLoopKeep (const juce::var& args)
         data->setProperty ("currentId", loopCurrentIdVar());
         data->setProperty ("applied", applied);
         if (! applied) data->setProperty ("reason", reason);
+        loopStampClaim (*data, claim, applied);
         return loopOk (kName, data, actionId,
                        applied ? "Resumed recording from bar " + String (loopQnToBar (resumeQn))
                                : "Not recording: " + reason);
@@ -897,7 +1209,8 @@ juce::var MoshOps::cmdLoopKeep (const juce::var& args)
     eng.markDirty();
 
     // Straight back in, with NO count-in: the producer is still singing.
-    const bool restarted = loopStartCapture (listeningQn, /*bypassCountIn=*/ true, reason);
+    LoopClaim claim;
+    const bool restarted = loopStartCapture (listeningQn, /*bypassCountIn=*/ true, reason, claim);
 
     logLine (kName, args, true, {}, true);
     emitSnapshotInvalidated();
@@ -913,6 +1226,8 @@ juce::var MoshOps::cmdLoopKeep (const juce::var& args)
     data->setProperty ("currentId", loopCurrentIdVar());
     data->setProperty ("applied", true);
     data->setProperty ("restarted", restarted);
+    if (! restarted) data->setProperty ("reason", reason);
+    loopStampClaim (*data, claim, restarted);
     return loopOk (kName, data, actionId,
                    restarted ? "Kept " + label + "; recording from bar " + String (loopQnToBar (listeningQn))
                              : "Kept " + label + "; recording did not restart: " + reason);
@@ -939,15 +1254,25 @@ juce::var MoshOps::cmdLoopAgain (const juce::var& args)
     if (! wasRecording && loopFindContribution (targetId) == nullptr)
         return errResult (kName, kLoopNoTarget);
 
+    // Inside the count-in there is no take yet. Stopping here would end the pass the
+    // producer is about to sing and answer "Nothing was captured"; refuse instead and leave
+    // the transport exactly as it is (the phone already gates this as `busy`).
+    if (recording::loopInCountIn (wasRecording && loopCurrent_.active, transport.getPosition().inSeconds(),
+                                  loopQnToSeconds (loopCurrent_.entryQn)))
+        return errResult (kName, recording::loopCountInRefusal());
+
     if (wasRecording)
     {
         const auto finalized = loopFinalizeCapture();
         if (! finalized.landed)
         {
-            logLine (kName, args, false, "Nothing was captured", false);
+            auto* lane = loopTakesTrack();
+            const auto error = recording::loopLandingError (finalized.strayTrackName, lane != nullptr ? lane->getName() : juce::String());
+            logLine (kName, args, false, error, false);
+            emitSnapshotInvalidated();   // a take that landed elsewhere is still a new clip
             emit ("transport", transportToVar());
             emit ("loop", loopStateVar());
-            return errResult (kName, "Nothing was captured");
+            return errResult (kName, error);
         }
     }
 
@@ -957,52 +1282,60 @@ juce::var MoshOps::cmdLoopAgain (const juce::var& args)
 
     const auto label = loopLabelFor (targetId);
     const double entryQn = (double) clip->state.getProperty (ids::moshLoopEntryQn, 0.0);
+    const auto clipId = clip->itemID.toString();
+    // The WAV stays on disk (in the song's Recordings folder): removing a clip never deletes
+    // its source, and Undo needs that file to bring the take back. Never the discard route
+    // (transport.stop with discardRecordings deletes the file), which would make Again
+    // impossible to undo.
+    juce::String file;
+    if (auto* wave = dynamic_cast<te::WaveAudioClip*> (clip))
+        file = wave->getCurrentSourceFile().getFullPathName();
 
-    // Already rejected, already muted, already on takes? Then Again has nothing to edit
-    // and opening a transaction for it would put an empty step in the producer's history.
-    const bool changes = ! (bool) clip->state.getProperty (ids::moshLoopRejected, false)
-                      || (bool) clip->state.getProperty (ids::moshLoopKeeper, false)
-                      || ! clip->isMuted()
-                      || clip->getTrack() != takes;
+    // DELETE, in ONE transaction. Whatever the pass was -- the newest unkept take, a keeper
+    // on the Lead, an old rejected one -- Again removes it. The target always exists by here,
+    // so this transaction always has content: never an empty undo step.
+    beginTxn (kName);
+    clip->removeFromParent();
+    clip = nullptr;
 
-    if (changes)
-    {
-        beginTxn (kName);
-        clip->state.setProperty (ids::moshLoopRejected, true, &undoManager());
-        clip->state.setProperty (ids::moshLoopKeeper, false, &undoManager());
-        if (! clip->isMuted())
-            clip->setMuted (true);
-        if (clip->getTrack() != takes)
-            clip->moveTo (*takes);
-    }
-
-    // Preferences, after the undoable writes. Rewinding to the pass's OWN entry is what
-    // makes "again" mean again: the next attempt starts exactly where the last one did.
+    // Preferences, after the undoable write (the G14 rule). Rewinding to the pass's OWN entry
+    // is what makes "again" mean again: the next attempt starts exactly where that one did.
+    // lastId / reviewId are left naming the deleted pass: loop_state reports them as null
+    // while it is gone (recording::loopLiveId), and an Undo that brings the clip back makes
+    // it the target again. Re-pointing them here would survive the Undo (these writes have no
+    // UndoManager) and leave an older pass, often a keeper, as what Again deletes next.
     auto node = projectSettingsTree();
     node.setProperty (ids::loopListeningQn, entryQn, nullptr);
     node.setProperty (ids::loopEntryQn, entryQn, nullptr);
-    node.setProperty (ids::loopReviewId, targetId, nullptr);
+    if (loopAuditionedId_ == targetId)
+        loopAuditionedId_.clear();
     eng.markDirty();
 
     juce::String reason;
-    const bool restarted = loopStartCapture (entryQn, /*bypassCountIn=*/ true, reason);
+    LoopClaim claim;
+    const bool restarted = loopStartCapture (entryQn, /*bypassCountIn=*/ true, reason, claim);
 
-    logLine (kName, args, true, {}, changes);   // honest: no transaction ⇒ nothing to undo
+    logLine (kName, args, true, {}, true);   // the removal is one undo step
     emitSnapshotInvalidated();
     emit ("transport", transportToVar());
     emit ("loop", loopStateVar());
 
-    // applied:true for the same reason Keep is — the REJECT is the primary effect, and by
-    // here it has committed (or was already true, which is the same outcome).
+    // applied:true for the same reason Keep is -- the DELETE is the primary effect, and by
+    // here it has committed. rejectedId stays for existing consumers (it names the same pass).
     auto* data = new DynamicObject();
+    data->setProperty ("deletedId", targetId);
     data->setProperty ("rejectedId", targetId);
+    data->setProperty ("clipId", clipId);
+    data->setProperty ("file", file);
     data->setProperty ("listeningQn", entryQn);
     data->setProperty ("currentId", loopCurrentIdVar());
     data->setProperty ("applied", true);
     data->setProperty ("restarted", restarted);
+    if (! restarted) data->setProperty ("reason", reason);
+    loopStampClaim (*data, claim, restarted);
     return loopOk (kName, data, actionId,
-                   restarted ? "Redoing " + label + " from bar " + String (loopQnToBar (entryQn))
-                             : "Rejected " + label + "; recording did not restart: " + reason);
+                   restarted ? "Deleted " + label + "; recording from bar " + String (loopQnToBar (entryQn))
+                             : "Deleted " + label + "; recording did not restart: " + reason);
 }
 
 // ── loop_hear ────────────────────────────────────────────────────────────────────────
