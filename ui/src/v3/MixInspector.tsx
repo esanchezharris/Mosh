@@ -83,6 +83,11 @@ function PluginRow({ plugin, chain, track, sampleRate, scope, prevIndex, nextInd
   const collapsed = usePanelState((s) => !!s.collapsed[key]);
   const toggle = usePanelState((s) => s.toggle);
   const [dropSide, setDropSide] = useState<PluginDropSide | null>(null);
+  // The card settles in once (the 140 ms pop-in it gets from mosh.css's `.pr` rule). A
+  // reorder moves the card's DOM node, and a moved node restarts its CSS animation: the
+  // card blinked out and back, and for those 140 ms it was a moving drop target. Once the
+  // first run has ended the card says so and shell.css turns the animation off for it.
+  const [settled, setSettled] = useState(false);
   const acceptsDrag = () => draggingPlugin !== null && draggingPlugin.chainId === chainId;
   const sideUnder = (e: DragEvent<HTMLDivElement>): PluginDropSide => {
     const box = e.currentTarget.getBoundingClientRect();
@@ -119,6 +124,8 @@ function PluginRow({ plugin, chain, track, sampleRate, scope, prevIndex, nextInd
       data-plain={plain ? "" : undefined}
       data-drop={dropSide ?? undefined}
       data-collapsed={collapsed ? "" : undefined}
+      data-settled={settled ? "" : undefined}
+      onAnimationEnd={(e) => { if (e.target === e.currentTarget) setSettled(true); }}
       onDragOver={(e) => {
         if (!acceptsDrag()) return;
         e.preventDefault();
